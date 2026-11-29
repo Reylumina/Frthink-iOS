@@ -214,17 +214,23 @@ struct ProviderEditorView: View {
             }
             .pickerStyle(.menu)
 
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack {
                     Text("温度")
                     Spacer(minLength: 0)
                     Text(String(format: "%.2f", draft.temperature))
                         .font(Theme.numeric)
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                 }
-                Slider(value: $draft.temperature, in: 0...2, step: 0.05)
-                    .tint(Theme.accent)
+                TactileSlider(
+                    value: $draft.temperature,
+                    in: 0...2,
+                    step: 0.05,
+                    showTicks: false
+                )
             }
+            .padding(.vertical, Theme.Spacing.xs)
         } header: {
             AppSectionHeader(title: "生成")
         }

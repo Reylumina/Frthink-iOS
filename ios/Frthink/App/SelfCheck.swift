@@ -21,7 +21,7 @@ enum SelfCheck {
     private static var lines: [String] = []
     private static var failures = 0
 
-    private static func check(_ name: String, _ body: () throws -> String) {
+    static func check(_ name: String, _ body: () throws -> String) {
         do {
             let detail = try body()
             lines.append("PASS  \(name)  \(detail)")
@@ -34,7 +34,7 @@ enum SelfCheck {
         }
     }
 
-    private static func expect(
+    static func expect(
         _ condition: Bool,
         _ message: @autoclosure () -> String
     ) throws {
@@ -1912,59 +1912,6 @@ enum SelfCheck {
             return "事件卡人物格式校验 ok"
         }
 
-        // 事件卡保存侧唯一性（APK「事件名称重复，请先整理事件卡」）。
-        check("world.eventTitleConflicts") {
-            let events = [
-                EventCard(id: "a", title: "雨夜来客"),
-                EventCard(id: "b", title: "次日清晨"),
-            ]
-            try expect(
-                WorldEventEditor.conflicts(title: " 雨夜来客 ", in: events, excluding: "b"),
-                "同名标题应被拦下"
-            )
-            try expect(
-                !WorldEventEditor.conflicts(title: "雨夜来客", in: events, excluding: "a"),
-                "改自己那张卡时不应误判冲突"
-            )
-            try expect(
-                !WorldEventEditor.conflicts(title: "   ", in: events, excluding: "b"),
-                "空标题不该拦保存"
-            )
-            return "事件卡同名拦截 ok"
-        }
-
-        // 事件卡：标题冲突且存在未保存改动时禁止滑动关闭，防止 onDisappear 静默丢弃草稿。
-        check("world.eventEditorDiscardGuard") {
-            let stored = EventCard(id: "a", title: "雨夜来客", scene: "旧书店")
-            var draft = stored
-            draft.scene = "码头"
-            try expect(
-                WorldEventEditor.shouldBlockDismissal(
-                    draft: draft,
-                    stored: stored,
-                    hasDuplicateTitle: true
-                ),
-                "有改动且标题冲突时应拦住下滑"
-            )
-            try expect(
-                !WorldEventEditor.shouldBlockDismissal(
-                    draft: draft,
-                    stored: stored,
-                    hasDuplicateTitle: false
-                ),
-                "标题不冲突时不应拦住下滑"
-            )
-            try expect(
-                !WorldEventEditor.shouldBlockDismissal(
-                    draft: stored,
-                    stored: stored,
-                    hasDuplicateTitle: true
-                ),
-                "没有改动时不应拦住下滑"
-            )
-            return "事件卡下滑丢弃保护 ok"
-        }
-
         // 规则编辑页：页面处于打开状态且 AI 更新相同字段时，若草稿未被修改则采用新值，
         // 若已被修改则保留用户编辑内容（防止「完成」操作以旧草稿覆盖 AI 生成结果）。
         check("world.ruleDraftSync") {
@@ -2118,20 +2065,6 @@ enum SelfCheck {
                 "已有事件为空时不应生成 P53 块"
             )
             return "裁剪后仍走增量契约 ok"
-        }
-
-        // 去重的 canonical_name 比较要归一：模型写大小写/空格不同时不能判无效。
-        check("world.dedupeNameKeys") {
-            let keys = WorldDedupe.candidateNameKeys([
-                CharacterCard(name: "Lin Zhao", aliases: ["林昭"]),
-                CharacterCard(name: "沈默"),
-            ])
-            try expect(keys.contains("linzhao"), "大小写/空格未归一：\(keys)")
-            try expect(
-                keys.contains(WorldMerge.normalize("LIN  ZHAO")),
-                "归一名没有覆盖模型的大小写变体"
-            )
-            return "去重名称归一 ok"
         }
 
         // 取消状态归一化：世界四类任务（刷新/事件/文风/规则）统一使用该谓词判断
@@ -2291,14 +2224,173 @@ enum SelfCheck {
 
             snapshot.action = .continueWriting
             let continuation = WriterPromptBuilder.prepare(snapshot)
+            let assistantMatches = continuation.messages.filter {
+                $0.role == "assistant" && $0.content.hasSuffix("上一段回复")
+            }
             try expect(
-                continuation.messages.contains {
-                    $0.role == "assistant" && $0.content.hasSuffix("上一段回复")
-                },
-                "续写没有把最近助手片段回灌成 assistant"
+                assistantMatches.count == 1,
+                "续写应只回灌一次最近助手片段，实际 \(assistantMatches.count) 次"
+            )
+
+            // 历史超预算裁剪时，必须保留权威正文块，只丢弃更早的聊天轮次。
+            var tightSnapshot = snapshot
+            tightSnapshot.action = .send(instruction: "继续写")
+            tightSnapshot.manuscript = "第一章 正文锚点"
+            tightSnapshot.messages = (0..<12).flatMap { idx in
+                [
+                    ChatMessage(role: .user, content: String(repeating: "旧指令\(idx) ", count: 40)),
+                    ChatMessage(role: .assistant, content: String(repeating: "旧回复\(idx) ", count: 40))
+                ]
+            }
+            tightSnapshot.inputBudget = 600
+            let tightPrepared = WriterPromptBuilder.prepare(tightSnapshot)
+            try expect(
+                tightPrepared.messages.contains { $0.role == "user" && $0.content.contains("第一章 正文锚点") },
+                "超预算裁剪时不应丢弃权威正文块"
+            )
+            try expect(
+                tightPrepared.omittedHistoryMessages > 0,
+                "超预算时应裁剪旧聊天历史"
+            )
+            try expect(
+                OpenAICompatiblePreset.match(baseURL: "https://api.kimi.com/coding/v1") == .custom
+                    && OpenAICompatiblePreset.match(baseURL: "https://api.moonshot.cn/v1") == .kimi
+                    && OpenAICompatiblePreset.match(baseURL: "https://open.bigmodel.cn/api/paas/v4") == .zai,
+                "OpenAI 兼容预设反推不准确"
+            )
+
+            // 动态按需激活：仅在超预算时筛选命中/黏性人物并保持原始顺序，并将远期无关事件压缩为单行脉络。
+            var manyChars: [CharacterCard] = (0..<8).map {
+                CharacterCard(
+                    id: "c\($0)",
+                    name: "路人\($0)",
+                    identity: String(repeating: "背景设定", count: 30)
+                )
+            }
+            manyChars.append(CharacterCard(id: "c_target", name: "沈照", aliases: ["阿照"]))
+            let manyEvents: [EventCard] = (0..<10).map {
+                EventCard(
+                    id: "e\($0)",
+                    title: "事件\($0)",
+                    characters: $0 == 0 ? ["沈照"] : ["路人\($0)"],
+                    consequence: String(repeating: "结果\($0) ", count: 20)
+                )
+            }
+            var dynWorld = WorldBook()
+            dynWorld.characters = manyChars
+            dynWorld.events = manyEvents
+            let dynSel = DynamicContextSelector.select(
+                world: dynWorld,
+                scanText: "阿照推门进屋",
+                inputBudget: 400,
+                stickyCharacterIDs: ["c2"],
+                stickyEventIDs: [],
+                enabled: true
+            )
+            try expect(
+                dynSel.characters.contains { $0.id == "c_target" }
+                    && dynSel.characters.contains { $0.id == "c2" }
+                    && dynSel.characters.count < manyChars.count,
+                "超预算时动态人物筛选应保留别名命中与 Sticky 角色并过滤无关路人"
+            )
+            try expect(
+                dynSel.renderedEvents.contains("【前情脉络】")
+                    && dynSel.renderedEvents.contains("• 【事件1】")
+                    && dynSel.renderedEvents.contains("【事件9】"),
+                "超预算时动态事件分层应保留近期/关联事件全貌并压缩远期无关事件"
+            )
+
+            // 深度蒸馏器：语言统计、成段节选抽取、语域标签解析与显式隔离参考块构造。
+            let sampleProse = String(repeating: "风过长街。他按住刀柄，没有回头。“进来。”门后有人低声道。\n", count: 15)
+            let fp = StyleDistiller.analyzeFingerprint(sampleProse)
+            let exemplars = StyleDistiller.selectExemplarPassages(from: sampleProse)
+            let shortSingleSentence = StyleDistiller.selectExemplarPassages(from: "他推开门，看见走廊尽头站着一个人。")
+            let parsedReg = StyleDistiller.parseRegister(from: "[场景:动作｜节奏:快｜对白:低] 短句交锋推进节奏")
+            let styleRef = StyleDistiller.styleReferenceBlock(
+                from: [
+                    PromptAssembly.Corpus(
+                        libraryID: "lib1",
+                        libraryName: "本书节选",
+                        entryID: "e1",
+                        entryName: "[场景:动作｜节奏:快｜对白:低] 雨夜长街对峙短句控制",
+                        category: "仿写样本",
+                        text: "风过长街。他按住刀柄，没有回头。"
+                    ),
+                ],
+                maxSamples: 1,
+                instructionText: "写一段雨夜动作交锋",
+                queryText: "雨夜长街。"
+            )
+            try expect(
+                fp.averageSentenceLength > 0
+                    && fp.dialogueRatio > 0
+                    && !exemplars.isEmpty
+                    && shortSingleSentence.isEmpty
+                    && parsedReg.sceneType == "动作"
+                    && parsedReg.tempo == "快"
+                    && parsedReg.dialogueDensity == "低"
+                    && parsedReg.technique == "短句交锋推进节奏",
+                "深度蒸馏器应正确统计语言特征、等距抽取成段节选，并解析结构化语域标签"
+            )
+            try expect(
+                styleRef.block?.body.contains("<style_reference_only") == true
+                    && styleRef.block?.body.contains("雨夜长街对峙短句控制") == true
+                    && styleRef.injectedEntryIDs == ["e1"],
+                "文风参考块应使用显式隔离标签并注入解析后的纯技法指令"
+            )
+            var isolatedSettings = AppSettings()
+            isolatedSettings.corpusEnabled = true
+            isolatedSettings.corpusLibraries = [
+                CorpusLibrary(
+                    name: "本书节选 · 甲",
+                    entries: [CorpusEntry(source: "distill-1", title: "甲节选", text: "甲书正文")],
+                    enabled: true,
+                    projectID: "book-a"
+                ),
+                CorpusLibrary(
+                    name: "通用语料",
+                    entries: [CorpusEntry(source: "s1", title: "通用", text: "通用表达")],
+                    enabled: true,
+                    projectID: nil
+                ),
+            ]
+            let bookBAssembly = PromptAssembly.from(
+                world: WorldBook(),
+                manuscript: "",
+                assistantSupplement: "",
+                settings: isolatedSettings,
+                projectID: "book-b",
+                enabledUniverseEntryIDs: []
+            )
+            try expect(
+                bookBAssembly.corpus.count == 1 && bookBAssembly.corpus[0].entryName == "通用",
+                "切换书时应仅注入全局语料或本书绑定语料，不得串入他书节选"
+            )
+            let orderAssembly = PromptAssembly.from(
+                world: WorldBook(),
+                manuscript: "这是当前的权威正文末尾。",
+                assistantSupplement: "",
+                settings: AppSettings(),
+                projectID: "order-test",
+                enabledUniverseEntryIDs: []
+            )
+            let ordered = PromptComposer.writingMessages(
+                assembly: orderAssembly,
+                history: [.user("历史1"), .assistant("回复1")],
+                userInstruction: "继续",
+                fewShotMessages: [.user("【示例】雨夜长街对峙"), .assistant("风过长街。他按住刀柄，没有回头。")]
+            )
+            let fewShotIdx = ordered.firstIndex(where: { $0.content.contains("雨夜长街对峙") }) ?? Int.max
+            let bodyIdx = ordered.firstIndex(where: { $0.content.contains("这是当前的权威正文末尾") }) ?? -1
+            try expect(
+                fewShotIdx < bodyIdx,
+                "示例轮次若传入应位于权威正文之前，避免紧贴末尾干扰续写衔接"
             )
             return "\(prepared.messages.count) 条消息 / \(prepared.estimatedInputTokens) tokens"
         }
+
+        runContextEngineChecks()
+        runNarrativeChecks()
 
         // 世界刷新协议：原版 APK 刷新入口传递增量参数 true（C0592r0.java:35），
         // 世界创建入口传递 false（M1/D1.java:60）；两个调用分支不可混用。

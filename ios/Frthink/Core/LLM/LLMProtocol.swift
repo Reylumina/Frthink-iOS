@@ -5,10 +5,35 @@ import Foundation
 struct LLMMessage: Codable, Hashable {
     var role: String
     var content: String
+    var reasoningContent: String? = nil
+    /// 模型发起的函数调用清单（工具对话轮次序列化用）。
+    var toolCalls: [LLMToolCall]? = nil
+    /// 工具返回消息关联的调用 ID（`role == "tool"` 时附带）。
+    var toolCallID: String? = nil
 
     static func system(_ s: String) -> LLMMessage { .init(role: "system", content: s) }
     static func user(_ s: String) -> LLMMessage { .init(role: "user", content: s) }
-    static func assistant(_ s: String) -> LLMMessage { .init(role: "assistant", content: s) }
+    static func assistant(
+        _ s: String,
+        reasoningContent: String? = nil
+    ) -> LLMMessage {
+        .init(role: "assistant", content: s, reasoningContent: reasoningContent)
+    }
+    static func assistantToolCalls(
+        _ calls: [LLMToolCall],
+        content: String = "",
+        reasoningContent: String? = nil
+    ) -> LLMMessage {
+        .init(
+            role: "assistant",
+            content: content,
+            reasoningContent: reasoningContent,
+            toolCalls: calls.isEmpty ? nil : calls
+        )
+    }
+    static func toolResult(callID: String, content: String) -> LLMMessage {
+        .init(role: "tool", content: content, toolCallID: callID)
+    }
 }
 
 /// 发给 `tools` 的函数定义（OpenAI function calling）。
@@ -19,10 +44,37 @@ struct LLMToolDefinition: Sendable, Hashable {
 }
 
 /// 模型在 `choices[0].message.tool_calls` 中返回的函数调用。
-struct LLMToolCall: Equatable, Sendable {
+struct LLMToolCall: Codable, Hashable, Sendable {
     var id: String
     var functionName: String
     var arguments: String
+}
+
+/// 推理方言：统一封装不同服务商/模型对 `reasoning_content` 字段的差异。
+enum ReasoningDialect {
+    case deepseek
+    case kimi
+    case glm
+    case standard
+
+    init(isDeepSeek: Bool, model: String) {
+        if isDeepSeek {
+            self = .deepseek
+            return
+        }
+        let lower = model.lowercased()
+        if lower.contains("deepseek") {
+            self = .deepseek
+        } else if lower.contains("kimi") || lower.contains("moonshot") {
+            self = .kimi
+        } else if lower.contains("glm") {
+            self = .glm
+        } else {
+            self = .standard
+        }
+    }
+
+    var supportsReasoningContent: Bool { self != .standard }
 }
 
 /// 一次请求。
@@ -54,6 +106,8 @@ struct LLMRequest {
     var omitThinking: Bool
     /// 400 重试时无条件附带 `"thinking": {"type": "disabled"}`。
     var forceThinkingDisabledLiteral: Bool
+    /// 可选 `min_p` 截断参数（仅对支持 OpenRouter / 兼容推理引擎生效，防止高温长文尾部噪声）。
+    var minP: Double?
 
     init(
         model: String,
@@ -69,7 +123,8 @@ struct LLMRequest {
         toolChoiceName: String? = nil,
         parallelToolCalls: Bool? = nil,
         omitThinking: Bool = false,
-        forceThinkingDisabledLiteral: Bool = false
+        forceThinkingDisabledLiteral: Bool = false,
+        minP: Double? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -85,6 +140,7 @@ struct LLMRequest {
         self.parallelToolCalls = parallelToolCalls
         self.omitThinking = omitThinking
         self.forceThinkingDisabledLiteral = forceThinkingDisabledLiteral
+        self.minP = minP
     }
 
     /// 按原版顺序组装；思考档位非关闭时按AI服务商能力追加字段。
@@ -94,54 +150,25 @@ struct LLMRequest {
         providerLevel: ThinkingLevel,
         offStyle: ReasoningOffStyle = .none
     ) -> Data {
+        let dialect = ReasoningDialect(isDeepSeek: isDeepSeek, model: model)
+        let serializedMessages = messages.map { serializeMessage($0, dialect: dialect) }
+
         var body: [String: Any] = [
             "model": model,
-            "messages": messages.map { ["role": $0.role, "content": $0.content] },
+            "messages": serializedMessages,
             "stream": stream,
         ]
-
         if stream, !isDeepSeek, sendStreamOptions, kind != .openCodeGo {
             body["stream_options"] = ["include_usage": true]
         }
 
-        if forceThinkingDisabledLiteral {
-            body["thinking"] = ["type": "disabled"]
-            body["temperature"] = temperature
-        } else if omitThinking {
-            body["temperature"] = temperature
-        } else {
-            let level = effectiveLevel(providerLevel: providerLevel)
-            if level == .off {
-                if isDeepSeek {
-                    body["thinking"] = ["type": "disabled"]
-                } else {
-                    // 关闭思考模式下默认不传递额外字段（与原版行为一致）；仅当用户为特定供应方指定字段时才追加，
-                    // 防止服务端默认启用推理导致无法关闭。
-                    switch offStyle {
-                    case .none:
-                        break
-                    case .reasoningEffortNone:
-                        body["reasoning_effort"] = "none"
-                    case .thinkingDisabled:
-                        body["thinking"] = ["type": "disabled"]
-                    case .reasoningDisabled:
-                        body["reasoning"] = ["enabled": false]
-                    case .enableThinkingFalse:
-                        body["enable_thinking"] = false
-                    }
-                }
-                body["temperature"] = temperature
-            } else {
-                if isDeepSeek {
-                    body["thinking"] = ["type": "enabled"]
-                    body["reasoning_effort"] = level.rawValue
-                } else if kind == .openRouter {
-                    body["reasoning"] = ["effort": level.rawValue]
-                } else {
-                    body["reasoning_effort"] = level.rawValue
-                }
-            }
-        }
+        applyThinkingConfig(
+            to: &body,
+            isDeepSeek: isDeepSeek,
+            kind: kind,
+            providerLevel: providerLevel,
+            offStyle: offStyle
+        )
 
         let mappedTools: [[String: Any]] = (tools ?? []).compactMap { tool in
             guard let data = tool.parametersJSON.data(using: .utf8),
@@ -172,7 +199,8 @@ struct LLMRequest {
 
         body["max_tokens"] = maxTokens
 
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+        // 固定键序序列化，避免嵌套字典 hash 抖动破坏服务端 KV Cache 前缀匹配。
+        return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
     private func effectiveLevel(providerLevel: ThinkingLevel) -> ThinkingLevel {
@@ -185,13 +213,95 @@ struct LLMRequest {
             return providerLevel
         }
     }
+
+    private func serializeMessage(_ msg: LLMMessage, dialect: ReasoningDialect) -> [String: Any] {
+        var dict: [String: Any] = ["role": msg.role, "content": msg.content]
+        if msg.role == "tool", let callID = msg.toolCallID, !callID.isEmpty {
+            dict["tool_call_id"] = callID
+            return dict
+        }
+        guard msg.role == "assistant" else { return dict }
+        if dialect.supportsReasoningContent,
+           let reasoning = msg.reasoningContent,
+           !reasoning.isEmpty {
+            dict["reasoning_content"] = reasoning
+        }
+        if let calls = msg.toolCalls, !calls.isEmpty {
+            dict["tool_calls"] = calls.map { call in
+                [
+                    "id": call.id,
+                    "type": "function",
+                    "function": [
+                        "name": call.functionName,
+                        "arguments": call.arguments,
+                    ],
+                ] as [String: Any]
+            }
+        }
+        return dict
+    }
+
+    private func applyThinkingConfig(
+        to body: inout [String: Any],
+        isDeepSeek: Bool,
+        kind: ProviderKind,
+        providerLevel: ThinkingLevel,
+        offStyle: ReasoningOffStyle
+    ) {
+        if forceThinkingDisabledLiteral {
+            body["thinking"] = ["type": "disabled"]
+            body["temperature"] = temperature
+            applyOptionalMinP(to: &body, isDeepSeek: isDeepSeek, kind: kind)
+            return
+        }
+        if omitThinking {
+            body["temperature"] = temperature
+            applyOptionalMinP(to: &body, isDeepSeek: isDeepSeek, kind: kind)
+            return
+        }
+        let level = effectiveLevel(providerLevel: providerLevel)
+        guard level != .off else {
+            let resolvedOffStyle: ReasoningOffStyle = isDeepSeek ? .thinkingDisabled : offStyle
+            switch resolvedOffStyle {
+            case .none: break
+            case .reasoningEffortNone: body["reasoning_effort"] = "none"
+            case .thinkingDisabled: body["thinking"] = ["type": "disabled"]
+            case .reasoningDisabled: body["reasoning"] = ["enabled": false]
+            case .enableThinkingFalse: body["enable_thinking"] = false
+            }
+            body["temperature"] = temperature
+            applyOptionalMinP(to: &body, isDeepSeek: isDeepSeek, kind: kind)
+            return
+        }
+        if isDeepSeek {
+            body["thinking"] = ["type": "enabled"]
+            body["reasoning_effort"] = level.rawValue
+        } else if kind == .openRouter {
+            body["reasoning"] = ["effort": level.rawValue]
+        } else {
+            body["reasoning_effort"] = level.rawValue
+        }
+    }
+
+    private func applyOptionalMinP(
+        to body: inout [String: Any],
+        isDeepSeek: Bool,
+        kind: ProviderKind
+    ) {
+        guard let minP, minP > 0, minP < 1,
+              !isDeepSeek,
+              kind == .openRouter
+        else { return }
+        body["min_p"] = minP
+    }
 }
 
-/// 流式事件枚举。除正文增量外，支持携带「思考过程」与「结束原因」：
+/// 流式事件枚举。除正文增量外，支持携带「思考过程」「只读工具调用」与「结束原因」：
 /// DeepSeek 等推理模型会优先输出 `reasoning_content`。
 enum LLMStreamEvent: Equatable {
     case delta(String)
     case reasoning(String)
+    case toolCalls([LLMToolCall])
     case finished(reason: String?)
 }
 
@@ -250,6 +360,49 @@ extension Error {
 
 /// 单次 LLM 请求的 Token 用量统计与本地估算回退。
 enum LLMTokenUsage {
+    struct CacheStats: Sendable, Equatable {
+        var requestsWithUsage: Int = 0
+        var totalPromptTokens: Int = 0
+        var totalCachedPromptTokens: Int = 0
+        var lastProvider: String = ""
+        var lastPromptTokens: Int = 0
+        var lastCachedTokens: Int = 0
+
+        var hitRate: Double {
+            totalPromptTokens > 0 ? Double(totalCachedPromptTokens) / Double(totalPromptTokens) : 0
+        }
+    }
+
+    private final class CacheStatsBox: @unchecked Sendable {
+        let lock = NSLock()
+        var stats = CacheStats()
+    }
+
+    private static let cacheBox = CacheStatsBox()
+
+    static func recordCacheObservation(
+        provider: String,
+        promptTokens: Int,
+        cachedTokens: Int
+    ) {
+        guard promptTokens > 0 || cachedTokens > 0 else { return }
+        let safePrompt = max(0, promptTokens)
+        let safeCached = safePrompt > 0 ? min(safePrompt, max(0, cachedTokens)) : max(0, cachedTokens)
+        cacheBox.lock.lock()
+        cacheBox.stats.requestsWithUsage += 1
+        cacheBox.stats.totalPromptTokens += safePrompt
+        cacheBox.stats.totalCachedPromptTokens += safeCached
+        cacheBox.stats.lastProvider = provider
+        cacheBox.stats.lastPromptTokens = safePrompt
+        cacheBox.stats.lastCachedTokens = safeCached
+        cacheBox.lock.unlock()
+    }
+
+    static func currentCacheStats() -> CacheStats {
+        cacheBox.lock.lock()
+        defer { cacheBox.lock.unlock() }
+        return cacheBox.stats
+    }
     /// 优先采用服务端返回的 `usage` 总量；若仅返回一侧或未返回（如部分流式网关或中途停止），
     /// 则在已产生有效输出时按 `TokenEstimator` 补齐缺失侧或估算完整输入+输出消耗。
     static func resolveTotal(
@@ -283,7 +436,15 @@ enum LLMTokenUsage {
 
     static func estimatePromptTokens(for request: LLMRequest) -> Int {
         var total = request.messages.reduce(0) { acc, msg in
-            let count = msg.content.isEmpty ? 4 : TokenEstimator.estimate(msg.content)
+            var count = msg.content.isEmpty ? 4 : TokenEstimator.estimate(msg.content)
+            if let reasoning = msg.reasoningContent, !reasoning.isEmpty {
+                count += TokenEstimator.estimate(reasoning)
+            }
+            if let calls = msg.toolCalls, !calls.isEmpty {
+                for call in calls {
+                    count += TokenEstimator.estimate(call.functionName + "\n" + call.arguments)
+                }
+            }
             return acc + count
         }
         if let tools = request.tools, !tools.isEmpty {

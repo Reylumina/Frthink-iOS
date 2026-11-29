@@ -1,5 +1,13 @@
 import Foundation
 
+/// 世界流程里需要把原始响应交给 UI 展示时用的错误。
+struct WorldRunError: LocalizedError {
+    let message: String
+    var rawResponse: String? = nil
+
+    var errorDescription: String? { message }
+}
+
 /// 世界任务共用的一次性请求上下文：当前服务商、客户端与统一请求参数。
 ///
 /// 统一构建 `LLMRequest` 与获取 activeProvider，各工作流专注于上下文消息与截断控制。
@@ -16,20 +24,33 @@ struct WorldRequestContext {
         return Self(client: client, provider: provider)
     }
 
-    /// 世界任务统一的请求参数：输出预算至少 4096，截断按 `failOnLength` 处理。
+    @MainActor
+    static func makeForNarrativeSync(store: AppStore) throws -> Self {
+        guard let provider = store.narrativeSyncProvider else {
+            throw LLMError.notConfigured
+        }
+        let client = try store.clientForNarrativeSync()
+        return Self(client: client, provider: provider)
+    }
+
+    static let structuredTaskTemperature: Double = 0.2
+
+    /// 世界任务统一的请求参数：输出预算至少 4096，固定低温采样，截断按 `failOnLength` 处理。
     ///
     /// 统一调用此处，确保 `maxTokens` 满足大批量 JSON 结构输出需求。
     static func request(
         provider: ProviderSetting,
         messages: [LLMMessage],
-        failOnLength: Bool
+        failOnLength: Bool,
+        thinking: Bool? = nil
     ) -> LLMRequest {
         LLMRequest(
             model: provider.resolvedModel,
             messages: messages,
             stream: false,
-            temperature: provider.temperature,
+            temperature: Self.structuredTaskTemperature,
             maxTokens: max(provider.maxTokens, 4_096),
+            thinking: thinking,
             failOnLength: failOnLength
         )
     }
@@ -38,14 +59,16 @@ struct WorldRequestContext {
     func complete(
         _ messages: [LLMMessage],
         provider providerOverride: ProviderSetting? = nil,
-        failOnLength: Bool = false
+        failOnLength: Bool = false,
+        thinking: Bool? = nil
     ) async throws -> String {
         let target = providerOverride ?? provider
         return try await client.complete(
             Self.request(
                 provider: target,
                 messages: messages,
-                failOnLength: failOnLength
+                failOnLength: failOnLength,
+                thinking: thinking
             )
         )
     }

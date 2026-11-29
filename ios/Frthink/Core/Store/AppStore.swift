@@ -80,7 +80,7 @@ final class AppStore {
     /// iOS 切入后台可能立即终止进程，2 秒防抖延迟可能导致未落盘内容丢失。
     /// 此处等待写盘完成后再行返回，确保数据完整持久化。
     func flushDirtySessions() async {
-        for session in sessions.values where session.isDirty {
+        for session in sessions.values where session.isDirty || session.hasPendingNarrativeSave {
             await session.saveNowAndWait()
         }
     }
@@ -114,7 +114,7 @@ final class AppStore {
         let evicted = sessions.keys.filter { !keepIDs.contains($0) }
         for id in evicted {
             guard let session = sessions[id] else { continue }
-            if session.isDirty {
+            if session.isDirty || session.hasPendingNarrativeSave {
                 await session.saveNowAndWait()
             }
             sessions.removeValue(forKey: id)
@@ -341,6 +341,15 @@ final class AppStore {
         reload()
     }
 
+    /// 重置指定书目的设定、剧情、规则与对话状态，正文、章节与译文保持不变。
+    func resetBookState(_ project: Project) {
+        cancelWorldTask(for: project.id)
+        let session = openSession(for: project)
+        session.resetBookState()
+        touch(project)
+        toast = "已重置「\(project.shelfTitle)」"
+    }
+
     private func persistProject(_ project: Project) {
         do {
             try fileStore.saveProject(project)
@@ -499,7 +508,7 @@ final class AppStore {
             kind: .deepseek,
             baseURL: "http://127.0.0.1:8765/v1",
             model: "mock-stream",
-            temperature: 0.7,
+            temperature: 0.2,
             maxTokens: 8192,
             stream: true
         )
@@ -524,6 +533,28 @@ final class AppStore {
 
     func clientForTranslation() throws -> any LLMClient {
         try client(for: translationProvider)
+    }
+
+    /// 自动世界更新与档案提取使用的供应方；未单独指定时复用当前供应方。
+    var narrativeSyncProvider: ProviderSetting? {
+        if !settings.narrativeSyncProviderID.isEmpty,
+           let picked = settings.providers.first(where: { $0.id == settings.narrativeSyncProviderID }) {
+            return picked
+        }
+        return settings.activeProvider
+    }
+
+    func clientForNarrativeSync() throws -> any LLMClient {
+        try client(for: narrativeSyncProvider)
+    }
+
+    @MainActor
+    func syncCorpusChangesIntoOpenSessions() {
+        for session in sessions.values {
+            session.syncWorldChangesIntoNarrativeWorkspace(
+                settingsCorpusLibraries: settings.corpusLibraries
+            )
+        }
     }
 
     func recordTokenUsage(_ tokens: Int) {

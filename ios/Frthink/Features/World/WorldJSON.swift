@@ -25,14 +25,15 @@ enum WorldJSON {
 
     /// 从模型响应里截出首个有效闭合的 JSON 对象或对象数组；空数组作回退候选。
     static func extractJSON(from raw: String) -> String? {
+        let openBrace = Character(UnicodeScalar(0x7B))
         var emptyArrayFallback: String?
         var attempts = 0
         var searchStart = raw.startIndex
 
         while attempts < maxStartAttempts,
-              let start = raw[searchStart...].firstIndex(where: { $0 == "{" || $0 == "[" }) {
+              let start = raw[searchStart...].firstIndex(where: { $0 == openBrace || $0 == "[" }) {
             attempts += 1
-            if let candidate = balancedJSON(in: raw, from: start),
+            if let candidate = NarrativeJSONScanner.balancedJSONSlice(in: raw, from: start),
                let data = candidate.data(using: .utf8),
                let value = try? JSONDecoder().decode(JSONValue.self, from: data) {
                 switch value {
@@ -49,44 +50,6 @@ enum WorldJSON {
             searchStart = raw.index(after: start)
         }
         return emptyArrayFallback
-    }
-
-    /// 从 `start` 起做括号配对，返回第一个完整的对象/数组；括号不配对返回 nil。
-    private static func balancedJSON(in raw: String, from start: String.Index) -> String? {
-        var expectedClosers: [Character] = []
-        var inString = false
-        var escaping = false
-
-        for index in raw[start...].indices {
-            let character = raw[index]
-            if inString {
-                if escaping {
-                    escaping = false
-                } else if character == "\\" {
-                    escaping = true
-                } else if character == "\"" {
-                    inString = false
-                }
-                continue
-            }
-            switch character {
-            case "\"":
-                inString = true
-            case "{":
-                expectedClosers.append("}")
-            case "[":
-                expectedClosers.append("]")
-            case "}", "]":
-                guard expectedClosers.last == character else { return nil }
-                expectedClosers.removeLast()
-                if expectedClosers.isEmpty {
-                    return String(raw[start...index])
-                }
-            default:
-                break
-            }
-        }
-        return nil
     }
 
     private static func decodeRoot(_ raw: String) throws -> JSONValue {
@@ -208,6 +171,124 @@ enum WorldJSON {
             throw WorldJSONError.invalidJSON("事件卡缺少标题或事件内容")
         }
         return events
+    }
+
+    // MARK: - 增量状态同步（WorldBook v2）
+
+    struct StateSyncPayload {
+        var snapshotUpdates: [WorldMerge.SnapshotUpdateInput] = []
+        var newThreads: [PlotThread] = []
+        var resolvedThreads: [String] = []
+        var epistemicGaps: [String] = []
+    }
+
+    /// 解析单段状态同步响应：支持 `character_snapshots` / `new_threads` / `resolved_threads`。
+    static func parseStateSync(_ raw: String) throws -> StateSyncPayload {
+        guard case .object(let object) = try decodeRoot(raw) else {
+            throw WorldJSONError.invalidJSON("状态同步结果顶层不是 JSON 对象")
+        }
+        var payload = StateSyncPayload()
+
+        if case .array(let rawSnapshots) = object.firstNonNull(["character_snapshots", "characterSnapshots"]) {
+            for case .object(let obj) in rawSnapshots {
+                let name = obj.firstNonNull(["name", "character"])?.proseString ?? ""
+                guard !name.isEmpty else { continue }
+                let snap = CharacterDynamicSnapshot(
+                    location: obj.firstNonNull(["location"])?.proseString ?? "",
+                    condition: obj.firstNonNull(["condition", "status"])?.proseString ?? "",
+                    possessions: obj.firstNonNull(["possessions", "items"])?.stringList ?? []
+                )
+                let currentGoal = obj.firstNonNull(["current_goal", "currentGoal", "goal"])?.proseString ?? ""
+                let knownFacts = obj.firstNonNull(["known_facts", "knownFacts"])?.stringList ?? []
+                let relationshipUpdate = obj.firstNonNull(["relationship_notes", "relationshipNotes", "relationships"])?.proseString ?? ""
+                let conflictNote = obj.firstNonNull(["conflict_note", "conflictNote", "conflict"])?.proseString ?? ""
+                let hasUpdate = !snap.isEmpty || !currentGoal.isEmpty || !knownFacts.isEmpty
+                    || !relationshipUpdate.isEmpty || !conflictNote.isEmpty
+                guard hasUpdate else { continue }
+                payload.snapshotUpdates.append(WorldMerge.SnapshotUpdateInput(
+                    characterName: name,
+                    snapshot: snap,
+                    currentGoal: currentGoal,
+                    newKnownFacts: knownFacts,
+                    relationshipUpdate: relationshipUpdate,
+                    conflictNote: conflictNote.isEmpty ? nil : conflictNote
+                ))
+            }
+        }
+
+        if case .array(let rawThreads) = object.firstNonNull(["new_threads", "newThreads", "open_threads"]) {
+            for case .object(let obj) in rawThreads {
+                let title = obj.firstNonNull(["title", "name"])?.proseString ?? ""
+                guard !title.isEmpty else { continue }
+                let obligation = WorldProseNormalizer.normalizeProse(
+                    obj.firstNonNull(["obligation", "description", "detail"])?.proseString ?? ""
+                )
+                let planted = obj.firstNonNull(["planted_context", "plantedContext"])?.proseString ?? ""
+                let chars = obj.firstNonNull(["related_characters", "relatedCharacters", "characters"])?.stringList ?? []
+                payload.newThreads.append(PlotThread(
+                    title: title,
+                    obligation: obligation,
+                    plantedContext: planted,
+                    relatedCharacters: chars,
+                    status: .open
+                ))
+            }
+        }
+
+        payload.resolvedThreads = object.firstNonNull(["resolved_threads", "resolvedThreads"])?.stringList ?? []
+        payload.epistemicGaps = object.firstNonNull(["epistemic_gaps", "epistemicGaps"])?.stringList ?? []
+        return payload
+    }
+
+    // MARK: - 一致性审校（ConStory-Checker 五维证据链）
+
+    struct ConsistencyIssue: Identifiable, Equatable {
+        let id: String
+        let category: String
+        let severity: String
+        let factQuote: String
+        let contradictionQuote: String
+        let reason: String
+    }
+
+    static func parseConsistencyIssues(_ raw: String) throws -> [ConsistencyIssue] {
+        let root = try decodeRoot(raw)
+        let items: [JSONValue]
+        switch root {
+        case .array(let array):
+            items = array
+        case .object(let obj):
+            guard case .array(let array) = obj.firstNonNull(["issues", "contradictions", "results"]) else {
+                throw WorldJSONError.invalidJSON("一致性审校结果缺少 issues 数组")
+            }
+            items = array
+        default:
+            throw WorldJSONError.invalidJSON("一致性审校结果缺少 issues 数组")
+        }
+
+        return items.enumerated().compactMap { index, item in
+            guard case .object(let obj) = item else { return nil }
+            let category = obj.firstNonNull(["category", "type"])?.proseString ?? ""
+            let severity = obj.firstNonNull(["severity", "level"])?.proseString ?? ""
+            let factQuote = WorldProseNormalizer.normalizeProse(
+                obj.firstNonNull(["fact_quote", "factQuote", "fact"])?.proseString ?? ""
+            )
+            let contradictionQuote = WorldProseNormalizer.normalizeProse(
+                obj.firstNonNull(["contradiction_quote", "contradictionQuote", "quote"])?.proseString ?? ""
+            )
+            let reason = WorldProseNormalizer.normalizeProse(
+                obj.firstNonNull(["reason", "explanation", "suggestion"])?.proseString ?? ""
+            )
+            guard !reason.isEmpty || !contradictionQuote.isEmpty else { return nil }
+            return ConsistencyIssue(
+                id: "issue-\(index)",
+                category: category.isEmpty ? "事实与细节" : category,
+                severity: severity.isEmpty ? "中" : severity,
+                factQuote: factQuote,
+                contradictionQuote: contradictionQuote,
+                reason: reason
+            )
+        }
     }
 
     // MARK: - 人物卡

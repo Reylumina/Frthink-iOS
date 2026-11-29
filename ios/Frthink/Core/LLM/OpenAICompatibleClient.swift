@@ -73,6 +73,9 @@ final class OpenAICompatibleClient: LLMClient {
         request.setValue(accept, forHTTPHeaderField: "Accept")
         if provider.isOpenCode {
             request.setValue(openCodeSessionID, forHTTPHeaderField: "x-opencode-session")
+        } else if !provider.isDeepSeek {
+            // 为支持 Session Affinity 的兼容网关提供稳定会话亲和键，提升前缀 KV Cache 路由命中率。
+            request.setValue(openCodeSessionID, forHTTPHeaderField: "X-Session-Affinity")
         }
         // 幂等键：一次「尝试」的稳定标识，重试时原版会加后缀。
         if let attemptId, !attemptId.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -110,28 +113,39 @@ final class OpenAICompatibleClient: LLMClient {
         do {
             var req = request
             req.stream = true
-            let (bytes, http) = try await openStream(for: req)
-            if (400..<500).contains(http.statusCode) {
+            var (bytes, http) = try await openStream(for: req)
+
+            // 最多按顺序回退两次：剥离不支持的 stream_options 或 tools。
+            for _ in 0..<2 where (400..<500).contains(http.statusCode) {
                 let body = try await Self.drain(bytes)
                 if !provider.isDeepSeek,
                    req.sendStreamOptions,
                    Self.isUnsupportedStreamOptions(status: http.statusCode, body: body) {
                     req.sendStreamOptions = false
-                    let (retryBytes, retryHTTP) = try await openStream(for: req)
-                    guard (200..<300).contains(retryHTTP.statusCode) else {
-                        let retryBody = try await Self.drain(retryBytes)
-                        throw LLMError.http(status: retryHTTP.statusCode, body: retryBody)
-                    }
-                    try await consumeStream(retryBytes, request: req, continuation: continuation)
-                    return
+                    (bytes, http) = try await openStream(for: req)
+                    continue
+                }
+                if !(req.tools?.isEmpty ?? true),
+                   Self.isUnsupportedTools(status: http.statusCode, body: body) {
+                    req.tools = nil
+                    req.toolChoiceName = nil
+                    req.parallelToolCalls = nil
+                    (bytes, http) = try await openStream(for: req)
+                    continue
                 }
                 throw LLMError.http(status: http.statusCode, body: body)
             }
+
             guard (200..<300).contains(http.statusCode) else {
                 let body = try await Self.drain(bytes)
                 throw LLMError.http(status: http.statusCode, body: body)
             }
-            try await consumeStream(bytes, request: req, continuation: continuation)
+            try await consumeStream(
+                bytes,
+                request: req,
+                startsInsideThink: false,
+                continuation: continuation
+            )
         } catch is CancellationError {
             continuation.finish(throwing: LLMError.cancelled)
         } catch let urlError as URLError where urlError.code == .cancelled {
@@ -172,9 +186,23 @@ final class OpenAICompatibleClient: LLMClient {
         return markers.contains { lower.contains($0) }
     }
 
+    static func isUnsupportedTools(status: Int, body: String) -> Bool {
+        guard status == 400 || status == 422 else { return false }
+        let lower = body.lowercased()
+        let mentionsTools = lower.contains("tool") || lower.contains("function")
+        guard mentionsTools else { return false }
+        let markers = [
+            "unsupported", "not supported", "unknown", "unrecognized",
+            "not allowed", "not permitted", "invalid", "disabled",
+            "不支持", "不允许",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     private func consumeStream(
         _ bytes: URLSession.AsyncBytes,
         request: LLMRequest,
+        startsInsideThink: Bool,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
         var finishReason: String?
@@ -182,11 +210,20 @@ final class OpenAICompatibleClient: LLMClient {
         var sawDone = false
         var undecodableLines = 0
         var reportedPromptTokens = 0
+        var reportedCachedTokens = 0
         var reportedCompletionTokens = 0
         var reportedTotalTokens = 0
         var accumulatedOutput = ""
         var accumulatedReasoning = ""
+        var emittedToolCalls: [LLMToolCall] = []
         defer {
+            if reportedPromptTokens > 0 || reportedCachedTokens > 0 {
+                LLMTokenUsage.recordCacheObservation(
+                    provider: provider.kind.rawValue,
+                    promptTokens: reportedPromptTokens,
+                    cachedTokens: reportedCachedTokens
+                )
+            }
             let tokens = LLMTokenUsage.resolveTotal(
                 reportedPrompt: reportedPromptTokens,
                 reportedCompletion: reportedCompletionTokens,
@@ -194,6 +231,7 @@ final class OpenAICompatibleClient: LLMClient {
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
+                toolCalls: emittedToolCalls,
                 emittedAnything: emittedAnything
                     || reportedTotalTokens > 0
                     || reportedPromptTokens > 0
@@ -208,7 +246,9 @@ final class OpenAICompatibleClient: LLMClient {
         var rawLog: [String] = []
         // 单条数据流复用同一个解码器实例，避免为每个 chunk 重复创建 JSONDecoder。
         let chunkDecoder = JSONDecoder()
-        var splitter = ThinkTagStreamSplitter(startsInsideThink: false)
+        var splitter = ThinkTagStreamSplitter(startsInsideThink: startsInsideThink)
+        var pendingToolCalls: [Int: (id: String, name: String, arguments: String)] = [:]
+        var maxToolIndex = -1
 
         for try await line in bytes.lines {
             if Task.isCancelled {
@@ -244,7 +284,10 @@ final class OpenAICompatibleClient: LLMClient {
                 continuation: continuation,
                 finishReason: &finishReason,
                 emittedAnything: &emittedAnything,
+                pendingToolCalls: &pendingToolCalls,
+                maxToolIndex: &maxToolIndex,
                 reportedPromptTokens: &reportedPromptTokens,
+                reportedCachedTokens: &reportedCachedTokens,
                 reportedCompletionTokens: &reportedCompletionTokens,
                 reportedTotalTokens: &reportedTotalTokens,
                 accumulatedOutput: &accumulatedOutput,
@@ -255,14 +298,34 @@ final class OpenAICompatibleClient: LLMClient {
         for event in splitter.finish() {
             emittedAnything = true
             switch event {
-            case .delta(let deltaText):
-                accumulatedOutput += deltaText
-            case .reasoning(let deltaReasoning):
-                accumulatedReasoning += deltaReasoning
-            case .finished:
+            case .delta(let delta):
+                accumulatedOutput += delta
+            case .reasoning(let delta):
+                accumulatedReasoning += delta
+            case .toolCalls, .finished:
                 break
             }
             continuation.yield(event)
+        }
+
+        if !pendingToolCalls.isEmpty {
+            let calls: [LLMToolCall] = pendingToolCalls.keys.sorted().compactMap { idx in
+                guard let builder = pendingToolCalls[idx] else { return nil }
+                let cleanName = builder.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanName.isEmpty else { return nil }
+                let callID = builder.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawArgs = builder.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+                return LLMToolCall(
+                    id: callID.isEmpty ? UUID().uuidString : callID,
+                    functionName: cleanName,
+                    arguments: rawArgs.isEmpty ? "{}" : builder.arguments
+                )
+            }
+            if !calls.isEmpty {
+                emittedAnything = true
+                emittedToolCalls = calls
+                continuation.yield(.toolCalls(calls))
+            }
         }
 
         if emittedAnything, undecodableLines > 0, finishReason == nil, !sawDone {
@@ -290,7 +353,10 @@ final class OpenAICompatibleClient: LLMClient {
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
         finishReason: inout String?,
         emittedAnything: inout Bool,
+        pendingToolCalls: inout [Int: (id: String, name: String, arguments: String)],
+        maxToolIndex: inout Int,
         reportedPromptTokens: inout Int,
+        reportedCachedTokens: inout Int,
         reportedCompletionTokens: inout Int,
         reportedTotalTokens: inout Int,
         accumulatedOutput: inout String,
@@ -305,6 +371,9 @@ final class OpenAICompatibleClient: LLMClient {
         if let usage = chunk.usage ?? chunk.response?.usage {
             if let p = usage.resolvedPromptTokens, p > 0 {
                 reportedPromptTokens = p
+            }
+            if let cached = usage.resolvedCachedTokens, cached > 0 {
+                reportedCachedTokens = max(reportedCachedTokens, cached)
             }
             if let c = usage.resolvedCompletionTokens, c > 0 {
                 reportedCompletionTokens = c
@@ -329,6 +398,18 @@ final class OpenAICompatibleClient: LLMClient {
                 accumulatedReasoning += reasoning
                 continuation.yield(.reasoning(reasoning))
             }
+            if let toolDeltas = delta?.tool_calls, !toolDeltas.isEmpty {
+                emittedAnything = true
+                for tc in toolDeltas {
+                    let idx = tc.index ?? (maxToolIndex + 1)
+                    maxToolIndex = max(maxToolIndex, idx)
+                    var current = pendingToolCalls[idx] ?? (id: "", name: "", arguments: "")
+                    if let id = tc.id, !id.isEmpty { current.id = id }
+                    if let name = tc.function?.name, !name.isEmpty { current.name = name }
+                    if let args = tc.function?.arguments, !args.isEmpty { current.arguments += args }
+                    pendingToolCalls[idx] = current
+                }
+            }
             if let content, !content.isEmpty {
                 emittedAnything = true
                 for event in splitter.push(content) {
@@ -337,7 +418,7 @@ final class OpenAICompatibleClient: LLMClient {
                         accumulatedOutput += deltaText
                     case .reasoning(let deltaReasoning):
                         accumulatedReasoning += deltaReasoning
-                    case .finished:
+                    case .toolCalls, .finished:
                         break
                     }
                     continuation.yield(event)
@@ -355,7 +436,7 @@ final class OpenAICompatibleClient: LLMClient {
                     accumulatedOutput += deltaText
                 case .reasoning(let deltaReasoning):
                     accumulatedReasoning += deltaReasoning
-                case .finished:
+                case .toolCalls, .finished:
                     break
                 }
                 continuation.yield(event)
@@ -395,7 +476,25 @@ final class OpenAICompatibleClient: LLMClient {
                 offStyle: provider.effectiveReasoningOffStyle
             )
         )
-        let (data, _) = try await send(urlRequest)
+        let data: Data
+        do {
+            (data, _) = try await send(urlRequest)
+        } catch let LLMError.http(status, body) where !(req.tools?.isEmpty ?? true)
+            && Self.isUnsupportedTools(status: status, body: body) {
+            req.tools = nil
+            req.toolChoiceName = nil
+            req.parallelToolCalls = nil
+            let retryRequest = try makeRequest(
+                path: "/chat/completions",
+                body: req.jsonBody(
+                    isDeepSeek: provider.isDeepSeek,
+                    kind: provider.kind,
+                    providerLevel: provider.effectiveThinkingLevel,
+                    offStyle: provider.effectiveReasoningOffStyle
+                )
+            )
+            (data, _) = try await send(retryRequest)
+        }
         let raw = String(data: data, encoding: .utf8) ?? ""
         guard let decoded = try? JSONDecoder().decode(CompletionResponse.self, from: data) else {
             throw LLMError.emptyResponse(detail: Self.clip(raw))
@@ -437,6 +536,13 @@ final class OpenAICompatibleClient: LLMClient {
             toolCalls: toolCalls,
             emittedAnything: hasPayload
         )
+        if let promptTokens = usage?.resolvedPromptTokens, promptTokens > 0 {
+            LLMTokenUsage.recordCacheObservation(
+                provider: provider.kind.rawValue,
+                promptTokens: promptTokens,
+                cachedTokens: usage?.resolvedCachedTokens ?? 0
+            )
+        }
         if tokens > 0 {
             onUsage?(tokens)
         }
@@ -451,16 +557,20 @@ final class OpenAICompatibleClient: LLMClient {
             throw LLMError.truncated(detail: "finish_reason=length")
         }
         let message = choice?.message
-        let text = message?.content ?? message?.text ?? message?.output_text ?? ""
+        let rawText = message?.content ?? message?.text ?? message?.output_text ?? ""
+        let split = ThinkTagStreamSplitter.stripThinkTags(
+            from: rawText,
+            startsInsideThink: false
+        )
+        let text = split.prose
         if text.isEmpty {
-            // 推理型模型可能仅返回 reasoning_content。此情况属于正文通道未输出内容而非响应异常，
-            // 需在提示信息中明确说明。
+            // 推理型模型可能仅返回 reasoning_content 或未闭合的 <think>。
             let reasoning = message?.reasoning_content
                 ?? message?.reasoning
                 ?? message?.analysis
                 ?? message?.thinking
                 ?? message?.thought
-                ?? ""
+                ?? split.reasoning
             if !reasoning.isEmpty {
                 throw LLMError.emptyResponse(
                     detail: "仅返回思考内容（\(reasoning.count) 字），正文为空；通常由 thinking / max_tokens 配置所致。"
@@ -594,6 +704,16 @@ final class OpenAICompatibleClient: LLMClient {
     private struct StreamChunk: Decodable {
         struct Choice: Decodable {
             struct Delta: Decodable {
+                struct ToolCallDelta: Decodable {
+                    struct FunctionDelta: Decodable {
+                        let name: String?
+                        let arguments: String?
+                    }
+                    let index: Int?
+                    let id: String?
+                    let function: FunctionDelta?
+                }
+
                 let content: String?
                 let text: String?
                 let output_text: String?
@@ -603,6 +723,7 @@ final class OpenAICompatibleClient: LLMClient {
                 let thinking: String?
                 let thought: String?
                 let stop_reason: String?
+                let tool_calls: [ToolCallDelta]?
 
                 var contentText: String? {
                     content ?? text ?? output_text
@@ -642,14 +763,21 @@ final class OpenAICompatibleClient: LLMClient {
     }
 
     private struct UsagePayload: Decodable {
+        struct PromptTokensDetails: Decodable {
+            let cached_tokens: Int?
+        }
+
         let prompt_tokens: Int?
         let completion_tokens: Int?
         let total_tokens: Int?
         let input_tokens: Int?
         let output_tokens: Int?
+        let prompt_tokens_details: PromptTokensDetails?
+        let prompt_cache_hit_tokens: Int?
 
         var resolvedPromptTokens: Int? { prompt_tokens ?? input_tokens }
         var resolvedCompletionTokens: Int? { completion_tokens ?? output_tokens }
+        var resolvedCachedTokens: Int? { prompt_tokens_details?.cached_tokens ?? prompt_cache_hit_tokens }
         var resolvedTotalTokens: Int? {
             if let total_tokens, total_tokens > 0 { return total_tokens }
             let p = resolvedPromptTokens ?? 0

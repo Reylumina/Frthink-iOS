@@ -20,6 +20,12 @@ struct WorldBook: Codable {
     /// 人物分组。原版人物卡可编组，关掉一组就不把该组人物发进提示词。
     var characterGroups: [CharacterGroup]
     var events: [EventCard]
+    /// 未决伏笔与叙事承诺清单（WorldBook v2：支持 open / resolved 流转）。
+    var openThreads: [PlotThread]
+    /// 当前生效的叙事认知信息差（谁已知而谁未知，用于制造戏剧张力）。
+    var activeEpistemicGaps: [String]
+    /// 状态与伏笔增量同步已扫描到的正文偏移（Unicode 标量数）；nil 表示尚未做过全书扫描。
+    var lastStateSyncOffset: Int?
     /// 语料收集库。
     var corpus: [CorpusEntry]
     /// 本书自带的世界书词条（P10），只属于当前书项目。
@@ -82,6 +88,9 @@ struct WorldBook: Codable {
         characters: [CharacterCard] = [],
         characterGroups: [CharacterGroup] = [],
         events: [EventCard] = [],
+        openThreads: [PlotThread] = [],
+        activeEpistemicGaps: [String] = [],
+        lastStateSyncOffset: Int? = nil,
         corpus: [CorpusEntry] = [],
         worldbookEntries: [WorldbookEntry] = [],
         plotOutline: String = "",
@@ -117,6 +126,9 @@ struct WorldBook: Codable {
         self.characters = characters
         self.characterGroups = characterGroups
         self.events = events
+        self.openThreads = openThreads
+        self.activeEpistemicGaps = activeEpistemicGaps
+        self.lastStateSyncOffset = lastStateSyncOffset
         self.corpus = corpus
         self.lastRefreshedAt = lastRefreshedAt
         self.refreshedUpTo = refreshedUpTo
@@ -165,6 +177,9 @@ struct WorldBook: Codable {
         } else {
             events = objectEvents
         }
+        openThreads = (try? c.decode([PlotThread].self, forKey: .openThreads)) ?? []
+        activeEpistemicGaps = (try? c.decode([String].self, forKey: .activeEpistemicGaps)) ?? []
+        lastStateSyncOffset = try? c.decodeIfPresent(Int.self, forKey: .lastStateSyncOffset)
         corpus = (try? c.decode([CorpusEntry].self, forKey: .corpus)) ?? []
         worldbookEntries =
             (try? c.decode([WorldbookEntry].self, forKey: .worldbookEntries)) ?? []
@@ -379,6 +394,89 @@ struct SummaryRevision: Codable, Hashable {
     }
 }
 
+/// 角色场次瞬态快照（仅记录 P11 静态卡片不含的当前位置/伤势状态/随身物品，覆盖式更新）。
+struct CharacterDynamicSnapshot: Codable, Hashable {
+    var location: String
+    var condition: String
+    var possessions: [String]
+    var updatedAt: Date
+
+    init(
+        location: String = "",
+        condition: String = "",
+        possessions: [String] = [],
+        updatedAt: Date = Date()
+    ) {
+        self.location = location
+        self.condition = condition
+        self.possessions = possessions
+        self.updatedAt = updatedAt
+    }
+
+    var isEmpty: Bool {
+        location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && condition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && possessions.isEmpty
+    }
+
+    /// 按 NWM Appendix H 拍平为自然语言短句，避免机械符号标签污染文风。
+    func renderedSummary(characterName: String) -> String? {
+        var clauses: [String] = []
+        let loc = location.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cond = condition.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !loc.isEmpty { clauses.append("现处\(loc)") }
+        if !cond.isEmpty { clauses.append("状态为\(cond)") }
+        if !possessions.isEmpty { clauses.append("随身持有\(possessions.joined(separator: "、"))") }
+        guard !clauses.isEmpty else { return nil }
+        return "• \(characterName)" + clauses.joined(separator: "，") + "。"
+    }
+}
+
+/// 未决伏笔状态。
+enum PlotThreadStatus: String, Codable, Hashable {
+    case open
+    case resolved
+}
+
+/// 未决伏笔 / 未来叙事承诺（Prospective State）。
+struct PlotThread: Identifiable, Codable, Hashable {
+    var id: String
+    var title: String
+    var obligation: String
+    var plantedContext: String
+    var relatedCharacters: [String]
+    var status: PlotThreadStatus
+    var updatedAt: Date
+
+    init(
+        id: String = UUID().uuidString,
+        title: String,
+        obligation: String = "",
+        plantedContext: String = "",
+        relatedCharacters: [String] = [],
+        status: PlotThreadStatus = .open,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.obligation = obligation
+        self.plantedContext = plantedContext
+        self.relatedCharacters = relatedCharacters
+        self.status = status
+        self.updatedAt = updatedAt
+    }
+
+    var renderedLine: String {
+        let head = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = obligation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chars = relatedCharacters.isEmpty ? "" : "（涉及\(relatedCharacters.joined(separator: "、"))）"
+        if body.isEmpty {
+            return "• \(head)\(chars)。"
+        }
+        return "• \(head)\(chars)：\(body)"
+    }
+}
+
 /// 人物卡。
 ///
 /// 字段名严格对齐 Android 端 LLM 输出 schema：`name` / `identity` /
@@ -401,6 +499,10 @@ struct CharacterCard: Identifiable, Codable, Hashable {
     var customEntries: [CustomEntry]
     /// 人物记忆条目。原版 `memories`；可能缺键，缺省按无记忆处理。
     var memories: [CharacterMemory]?
+    /// 实时动态快照（位置/目标/状态/持有物/知情边界），增量同步时覆盖更新。
+    var dynamicSnapshot: CharacterDynamicSnapshot?
+    /// 状态同步检测到与既有设定冲突时的待确认提示，防止错误被状态机锁死。
+    var snapshotConflicts: [String]?
     var updatedAt: Date
     /// 是否进入写作提示词。原版 `enabled`，历史数据缺失时按启用处理。
     var enabled: Bool?
@@ -420,6 +522,8 @@ struct CharacterCard: Identifiable, Codable, Hashable {
         relationshipAttitudes: String = "",
         customEntries: [CustomEntry] = [],
         memories: [CharacterMemory]? = nil,
+        dynamicSnapshot: CharacterDynamicSnapshot? = nil,
+        snapshotConflicts: [String]? = nil,
         updatedAt: Date = Date(),
         enabled: Bool? = nil,
         groupId: String? = nil
@@ -436,6 +540,8 @@ struct CharacterCard: Identifiable, Codable, Hashable {
         self.relationshipAttitudes = relationshipAttitudes
         self.customEntries = customEntries
         self.memories = memories
+        self.dynamicSnapshot = dynamicSnapshot
+        self.snapshotConflicts = snapshotConflicts
         self.updatedAt = updatedAt
         self.enabled = enabled
         self.groupId = groupId

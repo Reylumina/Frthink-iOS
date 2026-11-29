@@ -36,7 +36,7 @@ targets:
         PRODUCT_NAME: Frthink
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Info.plist
-        INFOPLIST_KEY_CFBundleDisplayName: Frthink
+        INFOPLIST_KEY_CFBundleDisplayName: Trama
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait

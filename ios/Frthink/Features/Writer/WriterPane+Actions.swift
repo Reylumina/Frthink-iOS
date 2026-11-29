@@ -17,6 +17,7 @@ extension WriterPane {
         let copyAction = UIAction(title: "复制", image: UIImage(systemName: "doc.on.doc")) { _ in
             copyToClipboard(message.content)
         }
+        let pruneActions = contextPruningMenuActions(for: message)
         let withdrawAction = UIAction(
             title: "撤回",
             image: UIImage(systemName: "arrow.uturn.backward"),
@@ -31,7 +32,7 @@ extension WriterPane {
         ) { _ in
             messageAction = .deleteMessage(message)
         }
-        return [[copyAction], [withdrawAction, deleteAction]]
+        return [[copyAction], pruneActions, [withdrawAction, deleteAction]]
     }
 
     private func assistantMenuSections(for message: ChatMessage) -> [[UIMenuElement]] {
@@ -41,7 +42,7 @@ extension WriterPane {
                 copyToClipboard(message.content)
             },
             UIAction(title: "插入到光标处", image: UIImage(systemName: "text.insert")) { _ in
-                insertIntoManuscript(message.content)
+                insertIntoManuscript(message.content, sourceMessageID: message.id)
             },
             UIAction(title: "追加到正文末尾", image: UIImage(systemName: "text.append")) { _ in
                 messageAction = .append(message)
@@ -50,14 +51,16 @@ extension WriterPane {
         if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             primary.append(
                 UIAction(
-                    title: "提取为人物卡",
-                    image: UIImage(systemName: "person.crop.rectangle.badge.plus"),
+                    title: "提取设定",
+                    image: UIImage(systemName: "person.text.rectangle"),
                     attributes: isBusy ? .disabled : []
                 ) { _ in
-                    ingestCharacter(from: message.content)
+                    extractEntities(from: message.content)
                 }
             )
         }
+
+        let pruneActions = contextPruningMenuActions(for: message)
 
         var secondary: [UIMenuElement] = [
             UIAction(
@@ -90,36 +93,102 @@ extension WriterPane {
         ) { _ in
             messageAction = .delete(message)
         }
-        return [primary, secondary, [deleteAction]]
+        return [primary, pruneActions, secondary, [deleteAction]]
+    }
+
+    private func contextPruningMenuActions(for message: ChatMessage) -> [UIMenuElement] {
+        let isBusy = controller.isBusy
+        let disabled: UIMenuElement.Attributes = isBusy ? .disabled : []
+        switch message.contextMode {
+        case .normal:
+            return [
+                UIAction(
+                    title: "折叠为摘要…",
+                    image: UIImage(systemName: "arrow.down.right.and.arrow.up.left"),
+                    attributes: disabled
+                ) { _ in
+                    openPruneSheet(for: message)
+                },
+                UIAction(
+                    title: "不发给模型",
+                    image: UIImage(systemName: "eye.slash"),
+                    attributes: disabled
+                ) { _ in
+                    session.setMessageContextMode(.excluded, for: message.id)
+                    store.toast = "已设为此条不发给模型"
+                },
+            ]
+        case .summaryOnly:
+            return [
+                UIAction(
+                    title: "编辑摘要…",
+                    image: UIImage(systemName: "text.badge.checkmark"),
+                    attributes: disabled
+                ) { _ in
+                    openPruneSheet(for: message)
+                },
+                UIAction(
+                    title: "恢复发送原文",
+                    image: UIImage(systemName: "arrow.uturn.backward.circle"),
+                    attributes: disabled
+                ) { _ in
+                    session.setMessageContextMode(.normal, for: message.id)
+                    store.toast = "已恢复发送原文"
+                },
+            ]
+        case .excluded:
+            return [
+                UIAction(
+                    title: "恢复发送原文",
+                    image: UIImage(systemName: "eye"),
+                    attributes: disabled
+                ) { _ in
+                    session.setMessageContextMode(.normal, for: message.id)
+                    store.toast = "已恢复发送原文"
+                },
+            ]
+        }
     }
 
     private func withdrawUserMessage(_ message: ChatMessage) {
         if controller.isBusy { controller.stop() }
+        NarrativeCommitCoordinator.cancelPendingSync(projectID: session.project.id)
         let previousDraft = composer.text
         let withdrawnText = message.content
         composer.text = withdrawnText
         session.payload.composerDraft = withdrawnText
         let index = session.payload.messages.firstIndex { $0.id == message.id }
         let removed = session.withdraw(from: message.id)
+        let removedIDs = Set(removed.map(\.id))
+        let removedUserContents = removed.filter { $0.role == .user }.map(\.content)
+        let previousSnapshot = session.pruneStoryNodes(
+            forMessageIDs: removedIDs,
+            removedUserContents: removedUserContents
+        )
         presentUndoPrompt("已撤销指令") {
             session.restore(removed, at: index)
+            if let previousSnapshot {
+                session.restoreStoryRollback(previousSnapshot)
+            }
             guard composer.text == withdrawnText else { return }
             composer.text = previousDraft
             session.payload.composerDraft = previousDraft
         }
     }
 
-    private func ingestCharacter(from text: String) {
+    private func extractEntities(from text: String) {
         Task { @MainActor in
             do {
-                let result = try await WorldWorkflow.ingestCharacterFromBubble(
+                let result = try await NarrativeViewSupport.refreshEntitiesFromText(
                     text,
                     session: session,
                     store: store
                 )
-                store.toast = result.isNew
-                    ? "已新建人物卡：\(result.cardName)"
-                    : "已更新人物卡：\(result.cardName)"
+                if result.added == 0 && result.updated == 0 {
+                    store.toast = "未发现可更新的新设定"
+                } else {
+                    store.toast = "已提取设定：新增 \(result.added) 项，更新 \(result.updated) 项"
+                }
             } catch {
                 guard !error.isLLMCancellation else { return }
                 store.errorMessage = error.localizedDescription
@@ -140,7 +209,7 @@ extension WriterPane {
         store.toast = "已复制"
     }
 
-    func insertIntoManuscript(_ text: String) {
+    func insertIntoManuscript(_ text: String, sourceMessageID: String? = nil) {
         guard !text.isEmpty else { return }
         dismissKeyboard()
         let length = session.manuscriptLength
@@ -150,26 +219,69 @@ extension WriterPane {
         let receipt = session.insertIntoManuscript(block, at: base)
         cursorOffset = base + (block as NSString).length
         cursorPlaced = true
-        let action = registerBodyUndo(receipt, actionName: "插入正文")
-        presentUndoPrompt("已插入正文") { action.undoViaButton() }
+        registerCommittedBodyUndo(
+            receipt: receipt,
+            committedText: block,
+            sourceMessageID: sourceMessageID,
+            actionName: "插入正文",
+            toastTitle: "已插入正文"
+        )
     }
 
     /// 应用级动作登记进窗口的 UndoManager（§5.8）。
+    @discardableResult
     func registerBodyUndo(
         _ receipt: BodyAppendReceipt,
-        actionName: String
+        actionName: String,
+        onUndo: (() -> Void)? = nil,
+        onRedo: (() -> Void)? = nil
     ) -> WriterBodyUndoAction {
         let action = WriterBodyUndoAction(
             receipt: receipt,
             actionName: actionName,
             undoManager: undoManager,
             session: session,
-            store: store
+            store: store,
+            onUndo: onUndo,
+            onRedo: onRedo
         )
         undoActions.append(action)
         action.registerInitialUndo()
         undoState.refresh()
         return action
+    }
+
+    private func registerCommittedBodyUndo(
+        receipt: BodyAppendReceipt,
+        committedText: String,
+        sourceMessageID: String?,
+        actionName: String,
+        toastTitle: String
+    ) {
+        let commitReceipt = NarrativeCommitCoordinator.commitAcceptedProse(
+            committedText,
+            sourceMessageID: sourceMessageID,
+            insertionUTF16Offset: receipt.location,
+            session: session,
+            store: store
+        )
+        let action = registerBodyUndo(
+            receipt,
+            actionName: actionName,
+            onUndo: {
+                if let commitReceipt {
+                    NarrativeCommitCoordinator.undoCommit(commitReceipt, session: session)
+                }
+            },
+            onRedo: {
+                if let commitReceipt {
+                    NarrativeCommitCoordinator.redoCommit(commitReceipt, session: session)
+                }
+            }
+        )
+        presentUndoPrompt(toastTitle) {
+            action.undoViaButton()
+        }
     }
 
     /// 页面离开时注销所有撤销动作，避免跨项目误触发与悬挂引用。
@@ -218,6 +330,9 @@ extension WriterPane {
         let messages = session.payload.messages
         guard let index = messages.firstIndex(where: { $0.id == target.id }) else { return }
 
+        if controller.isBusy { controller.stop() }
+        NarrativeCommitCoordinator.cancelPendingSync(projectID: session.project.id)
+
         var cutIndex = index
         var restoredInstruction = false
         if let userIndex = messages[..<index].lastIndex(where: { $0.role == .user }) {
@@ -227,7 +342,12 @@ extension WriterPane {
             cutIndex = userIndex
             restoredInstruction = true
         }
+        let removedSlice = Array(messages[cutIndex...])
         session.rollbackToMessage(messages[cutIndex].id)
+        _ = session.pruneStoryNodes(
+            forMessageIDs: Set(removedSlice.map(\.id)),
+            removedUserContents: removedSlice.filter { $0.role == .user }.map(\.content)
+        )
         store.toast = restoredInstruction
             ? "已回退指令，指令已放回输入框"
             : "已删除此气泡及后续对话"
@@ -257,8 +377,13 @@ extension WriterPane {
             let receipt = session.appendToManuscript(message.content)
             cursorOffset = session.manuscriptLength
             cursorPlaced = true
-            let undoAction = registerBodyUndo(receipt, actionName: "追加到正文")
-            presentUndoPrompt("已追加到正文") { undoAction.undoViaButton() }
+            registerCommittedBodyUndo(
+                receipt: receipt,
+                committedText: receipt.text,
+                sourceMessageID: message.id,
+                actionName: "追加到正文",
+                toastTitle: "已追加到正文"
+            )
         case .rollback(let message):
             performRollback(to: message)
         case .cleanup(let message):

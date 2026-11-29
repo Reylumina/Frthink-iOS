@@ -72,13 +72,66 @@ final class AnthropicClient: LLMClient {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
 
-        // Anthropic 要求非 system 消息从 user 开始且角色交替；连续同角色合并。
+        // Anthropic 要求非 system 消息从 user 开始且角色交替；连续同角色合并，同时支持工具调用与结果块。
         var chatMessages: [[String: Any]] = []
         for msg in request.messages where msg.role != "system" {
+            if msg.role == "tool" {
+                let toolResultBlock: [String: Any] = [
+                    "type": "tool_result",
+                    "tool_use_id": msg.toolCallID ?? "",
+                    "content": msg.content,
+                ]
+                if let lastRole = chatMessages.last?["role"] as? String, lastRole == "user" {
+                    var blocks: [[String: Any]]
+                    if let existingBlocks = chatMessages.last?["content"] as? [[String: Any]] {
+                        blocks = existingBlocks
+                    } else if let prev = chatMessages.last?["content"] as? String {
+                        blocks = prev.isEmpty ? [] : [["type": "text", "text": prev]]
+                    } else {
+                        blocks = []
+                    }
+                    blocks.append(toolResultBlock)
+                    chatMessages[chatMessages.count - 1]["content"] = blocks
+                } else {
+                    chatMessages.append(["role": "user", "content": [toolResultBlock]])
+                }
+                continue
+            }
+
+            if msg.role == "assistant", let toolCalls = msg.toolCalls, !toolCalls.isEmpty {
+                var blocks: [[String: Any]] = []
+                if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    blocks.append(["type": "text", "text": msg.content])
+                }
+                for call in toolCalls {
+                    let parsedInput: Any
+                    if let data = call.arguments.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) {
+                        parsedInput = obj
+                    } else {
+                        parsedInput = [String: Any]()
+                    }
+                    blocks.append([
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.functionName,
+                        "input": parsedInput,
+                    ])
+                }
+                chatMessages.append(["role": "assistant", "content": blocks])
+                continue
+            }
+
             let role = msg.role == "assistant" ? "assistant" : "user"
             if let lastRole = chatMessages.last?["role"] as? String, lastRole == role,
                let prev = chatMessages.last?["content"] as? String {
                 chatMessages[chatMessages.count - 1]["content"] = prev + "\n\n" + msg.content
+            } else if let lastRole = chatMessages.last?["role"] as? String, lastRole == role,
+                      var blocks = chatMessages.last?["content"] as? [[String: Any]] {
+                if !msg.content.isEmpty {
+                    blocks.append(["type": "text", "text": msg.content])
+                }
+                chatMessages[chatMessages.count - 1]["content"] = blocks
             } else {
                 chatMessages.append(["role": role, "content": msg.content])
             }
@@ -97,10 +150,19 @@ final class AnthropicClient: LLMClient {
             "stream": request.stream,
         ]
         if !systemText.isEmpty {
-            body["system"] = systemText
+            // Anthropic 默认不自动缓存；system 达到 1024 tokens 门槛时显式挂 ephemeral 断点。
+            if TokenEstimator.estimate(systemText) >= 1024 {
+                body["system"] = [[
+                    "type": "text",
+                    "text": systemText,
+                    "cache_control": ["type": "ephemeral"],
+                ]]
+            } else {
+                body["system"] = systemText
+            }
         }
 
-        let mappedTools: [[String: Any]] = (request.tools ?? []).compactMap { tool in
+        var mappedTools: [[String: Any]] = (request.tools ?? []).compactMap { tool in
             guard let data = tool.parametersJSON.data(using: .utf8),
                   let params = try? JSONSerialization.jsonObject(with: data) else {
                 return nil
@@ -110,6 +172,28 @@ final class AnthropicClient: LLMClient {
                 "description": tool.description,
                 "input_schema": params,
             ]
+        }
+        if !mappedTools.isEmpty, TokenEstimator.estimate(systemText) >= 1024 {
+            mappedTools[mappedTools.count - 1]["cache_control"] = ["type": "ephemeral"]
+        }
+        // 第二缓存断点挂在动态尾部工作区之前最后一条稳定的 assistant 历史消息上，
+        // 避免开启工具时落在每轮变化的尾部工作区上导致前缀缓存失效。
+        if chatMessages.count >= 2,
+           let stableBreakpointIdx = chatMessages.dropLast().lastIndex(where: {
+               ($0["role"] as? String) == "assistant" && ($0["content"] as? String) != nil
+           }) {
+            let prefixTokens = chatMessages[...stableBreakpointIdx].reduce(0) { sum, msg in
+                sum + TokenEstimator.estimate(msg["content"] as? String ?? "")
+            }
+            if prefixTokens >= 1024,
+               let text = chatMessages[stableBreakpointIdx]["content"] as? String {
+                chatMessages[stableBreakpointIdx]["content"] = [[
+                    "type": "text",
+                    "text": text,
+                    "cache_control": ["type": "ephemeral"],
+                ]]
+                body["messages"] = chatMessages
+            }
         }
         let forcesTool = !mappedTools.isEmpty
             && !(request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -149,7 +233,7 @@ final class AnthropicClient: LLMClient {
             }
         }
 
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+        return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
     private static func effectiveThinkingLevel(
@@ -195,13 +279,19 @@ final class AnthropicClient: LLMClient {
                 accept: "text/event-stream"
             )
             let bytes = try await LLMHTTPTransport.openBytes(urlRequest, session: session)
-            try await consumeStream(bytes, request: req, continuation: continuation)
+            try await consumeStream(
+                bytes,
+                request: req,
+                startsInsideThink: false,
+                continuation: continuation
+            )
         }
     }
 
     private func consumeStream(
         _ bytes: URLSession.AsyncBytes,
         request: LLMRequest,
+        startsInsideThink: Bool,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
         var stopReason: String?
@@ -209,10 +299,19 @@ final class AnthropicClient: LLMClient {
         var sawStop = false
         var undecodableLines = 0
         var inputTokens = 0
+        var cachedReadTokens = 0
         var outputTokens = 0
         var accumulatedOutput = ""
         var accumulatedReasoning = ""
+        var emittedToolCalls: [LLMToolCall] = []
         defer {
+            if inputTokens > 0 || cachedReadTokens > 0 {
+                LLMTokenUsage.recordCacheObservation(
+                    provider: provider.kind.rawValue,
+                    promptTokens: inputTokens,
+                    cachedTokens: cachedReadTokens
+                )
+            }
             let tokens = LLMTokenUsage.resolveTotal(
                 reportedPrompt: inputTokens,
                 reportedCompletion: outputTokens,
@@ -220,6 +319,7 @@ final class AnthropicClient: LLMClient {
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
+                toolCalls: emittedToolCalls,
                 emittedAnything: emittedAnything || inputTokens > 0 || outputTokens > 0
             )
             if tokens > 0 {
@@ -228,7 +328,8 @@ final class AnthropicClient: LLMClient {
         }
         var rawLog: [String] = []
         let decoder = JSONDecoder()
-        var splitter = ThinkTagStreamSplitter(startsInsideThink: false)
+        var splitter = ThinkTagStreamSplitter(startsInsideThink: startsInsideThink)
+        var pendingToolCalls: [Int: (id: String, name: String, json: String)] = [:]
 
         for try await line in bytes.lines {
             if Task.isCancelled {
@@ -257,11 +358,22 @@ final class AnthropicClient: LLMClient {
                 if promptSum > 0 {
                     inputTokens = max(inputTokens, promptSum)
                 }
+                if let cachedRead = usage.cache_read_input_tokens, cachedRead > 0 {
+                    cachedReadTokens = max(cachedReadTokens, cachedRead)
+                }
                 if let out = usage.output_tokens, out > 0 {
                     outputTokens = max(outputTokens, out)
                 }
             }
             switch event.type {
+            case "content_block_start":
+                if event.content_block?.type == "tool_use" {
+                    let idx = event.index ?? pendingToolCalls.count
+                    let id = event.content_block?.id ?? UUID().uuidString
+                    let name = event.content_block?.name ?? ""
+                    pendingToolCalls[idx] = (id: id, name: name, json: "")
+                    emittedAnything = true
+                }
             case "content_block_delta":
                 if let thinking = event.delta?.thinking, !thinking.isEmpty {
                     emittedAnything = true
@@ -272,15 +384,23 @@ final class AnthropicClient: LLMClient {
                     emittedAnything = true
                     for splitEvent in splitter.push(text) {
                         switch splitEvent {
-                        case .delta(let deltaText):
-                            accumulatedOutput += deltaText
-                        case .reasoning(let deltaReasoning):
-                            accumulatedReasoning += deltaReasoning
-                        case .finished:
+                        case .delta(let delta):
+                            accumulatedOutput += delta
+                        case .reasoning(let delta):
+                            accumulatedReasoning += delta
+                        case .toolCalls, .finished:
                             break
                         }
                         continuation.yield(splitEvent)
                     }
+                }
+                if let partial = event.delta?.partial_json, !partial.isEmpty {
+                    let idx = event.index ?? 0
+                    if var current = pendingToolCalls[idx] {
+                        current.json += partial
+                        pendingToolCalls[idx] = current
+                    }
+                    emittedAnything = true
                 }
             case "message_delta":
                 if let reason = event.delta?.stop_reason, !reason.isEmpty {
@@ -296,14 +416,31 @@ final class AnthropicClient: LLMClient {
         for splitEvent in splitter.finish() {
             emittedAnything = true
             switch splitEvent {
-            case .delta(let deltaText):
-                accumulatedOutput += deltaText
-            case .reasoning(let deltaReasoning):
-                accumulatedReasoning += deltaReasoning
-            case .finished:
+            case .delta(let delta):
+                accumulatedOutput += delta
+            case .reasoning(let delta):
+                accumulatedReasoning += delta
+            case .toolCalls, .finished:
                 break
             }
             continuation.yield(splitEvent)
+        }
+
+        if !pendingToolCalls.isEmpty {
+            let calls: [LLMToolCall] = pendingToolCalls.keys.sorted().compactMap { idx in
+                guard let item = pendingToolCalls[idx], !item.name.isEmpty else { return nil }
+                let trimmed = item.json.trimmingCharacters(in: .whitespacesAndNewlines)
+                return LLMToolCall(
+                    id: item.id,
+                    functionName: item.name,
+                    arguments: trimmed.isEmpty ? "{}" : item.json
+                )
+            }
+            if !calls.isEmpty {
+                emittedAnything = true
+                emittedToolCalls = calls
+                continuation.yield(.toolCalls(calls))
+            }
         }
 
         if emittedAnything, undecodableLines > 0, stopReason == nil, !sawStop {
@@ -337,7 +474,10 @@ final class AnthropicClient: LLMClient {
             .filter { $0.type == "text" }
             .compactMap(\.text)
             .joined() ?? ""
-        let split = ThinkTagStreamSplitter.stripThinkTags(from: rawText, startsInsideThink: false)
+        let split = ThinkTagStreamSplitter.stripThinkTags(
+            from: rawText,
+            startsInsideThink: false
+        )
         let text = split.prose
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !split.reasoning.isEmpty {
@@ -431,6 +571,13 @@ final class AnthropicClient: LLMClient {
             toolCalls: toolCalls,
             emittedAnything: hasPayload
         )
+        if promptTokens > 0 {
+            LLMTokenUsage.recordCacheObservation(
+                provider: provider.kind.rawValue,
+                promptTokens: promptTokens,
+                cachedTokens: u?.cache_read_input_tokens ?? 0
+            )
+        }
         if tokens > 0 {
             onUsage?(tokens)
         }
@@ -495,16 +642,24 @@ final class AnthropicClient: LLMClient {
     }
 
     private struct StreamEvent: Decodable {
+        struct ContentBlock: Decodable {
+            let type: String?
+            let id: String?
+            let name: String?
+        }
         struct Delta: Decodable {
             let type: String?
             let text: String?
             let thinking: String?
+            let partial_json: String?
             let stop_reason: String?
         }
         struct MessageStartPayload: Decodable {
             let usage: UsagePayload?
         }
         let type: String?
+        let index: Int?
+        let content_block: ContentBlock?
         let delta: Delta?
         let message: MessageStartPayload?
         let usage: UsagePayload?

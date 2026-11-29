@@ -70,13 +70,30 @@ struct WriterPane: View {
         _undoState = State(initialValue: WriterUndoState(manager: manager))
     }
 
-    private enum WriterSheet: String, Identifiable {
+    private enum WriterSheet: Identifiable, Hashable {
         case manuscript
         case materials
         case snapshots
         case bodyRange
+        case sceneBoundary
+        case styleLint
+        case storyGraph
+        case storyChoices
+        case pruneMessage(ChatMessage)
 
-        var id: String { rawValue }
+        var id: String {
+            switch self {
+            case .manuscript: return "manuscript"
+            case .materials: return "materials"
+            case .snapshots: return "snapshots"
+            case .bodyRange: return "bodyRange"
+            case .sceneBoundary: return "sceneBoundary"
+            case .styleLint: return "styleLint"
+            case .storyGraph: return "storyGraph"
+            case .storyChoices: return "storyChoices"
+            case .pruneMessage(let message): return "prune-\(message.id)"
+            }
+        }
     }
 
     /// 已经读进内存、等着确认替换正文的文件。
@@ -178,12 +195,15 @@ struct WriterPane: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                bottomBar
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.height
-                    } action: { height in
-                        updateBottomBarHeight(height)
-                    }
+                VStack(spacing: Theme.Spacing.xs) {
+                    WriterToolStatusLine(controller: controller)
+                    bottomBar
+                }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    updateBottomBarHeight(height)
+                }
             }
             // 撤销提示条以浮层展示于输入条上方，不影响对话内容高度。
             .overlay(alignment: .bottom) {
@@ -267,6 +287,9 @@ struct WriterPane: View {
     }
 
     private func handleAppear() {
+        _ = session.ensureNarrativeWorkspace(
+            settingsCorpusLibraries: store.settings.corpusLibraries
+        )
         if composer.text.isEmpty, !session.payload.composerDraft.isEmpty {
             composer.text = session.payload.composerDraft
         }
@@ -360,10 +383,45 @@ struct WriterPane: View {
             Label("写作资料", systemImage: "book.closed")
         }
         Button {
+            openSheet(.styleLint)
+        } label: {
+            Label("行文观感", systemImage: "wand.and.stars")
+        }
+        Button {
+            openSheet(.storyGraph)
+        } label: {
+            Label("剧情线", systemImage: "arrow.triangle.branch")
+        }
+        Button {
+            openSheet(.storyChoices)
+        } label: {
+            Label("剧情走向", systemImage: "sparkles")
+        }
+        .disabled(controller.isBusy)
+
+        Menu {
+            Picker("叙事视角", selection: activePOVBinding) {
+                Text("全知（不限）").tag(String?.none)
+                ForEach(povCharacterOptions) { character in
+                    Text(character.name).tag(String?.some(character.id))
+                }
+            }
+        } label: {
+            Label("叙事视角：\(activePOVLabel)", systemImage: "eye")
+        }
+        .disabled(controller.isBusy)
+
+        Button {
             openSheet(.bodyRange)
         } label: {
             Label("正文发送范围…", systemImage: "text.alignleft")
         }
+        Button {
+            openSheet(.sceneBoundary)
+        } label: {
+            Label("换场起点…", systemImage: "scope")
+        }
+        .disabled(controller.isBusy)
         // 多选操作模式入口。
         Button {
             if let last = windowedMessages.last {
@@ -414,6 +472,48 @@ struct WriterPane: View {
             }
             .disabled(controller.isBusy)
         }
+    }
+
+    private var povCharacterOptions: [EntityPage] {
+        _ = session.narrativeRevision
+        guard let state = session.narrativeWorkspace?.currentState() else { return [] }
+        return state.entityPages.values
+            .filter { $0.enabled && $0.kind == .character }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private var activePOVLabel: String {
+        _ = session.narrativeRevision
+        guard let povID = session.narrativeWorkspace?.activePOVCharacterID,
+              let page = session.narrativeWorkspace?.entityPages[povID],
+              page.enabled else {
+            return "全知"
+        }
+        return page.name
+    }
+
+    private var activePOVBinding: Binding<String?> {
+        Binding(
+            get: {
+                _ = session.narrativeRevision
+                guard let povID = session.narrativeWorkspace?.activePOVCharacterID,
+                      session.narrativeWorkspace?.entityPages[povID]?.enabled == true else {
+                    return nil
+                }
+                return povID
+            },
+            set: { newID in
+                session.setActivePOVCharacter(
+                    newID,
+                    settingsCorpusLibraries: store.settings.corpusLibraries
+                )
+                if let newID, let name = session.narrativeWorkspace?.entityPages[newID]?.name {
+                    store.toast = "已切换视角：\(name)"
+                } else {
+                    store.toast = "已切换为全知视角"
+                }
+            }
+        )
     }
 
     // MARK: - 对话
@@ -471,7 +571,7 @@ struct WriterPane: View {
                     updateColumnWidth(width)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, Theme.Spacing.l)
+                .padding(.horizontal, Theme.Layout.readingMargin)
                 .padding(.vertical, Theme.Spacing.m)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.height
@@ -757,7 +857,7 @@ struct WriterPane: View {
     private func bubble(for message: ChatMessage) -> some View {
         let actions = WriterMessageActions(
             copy: { copyToClipboard(message.content) },
-            insert: { insertIntoManuscript(message.content) },
+            insert: { insertIntoManuscript(message.content, sourceMessageID: message.id) },
             append: { messageAction = .append(message) },
             regenerate: {
                 controller.regenerate(messageID: message.id, session: session, store: store)
@@ -930,6 +1030,11 @@ struct WriterPane: View {
 
     // MARK: - 浮层与锚点
 
+    func openPruneSheet(for message: ChatMessage) {
+        dismissKeyboard()
+        activeSheet = .pruneMessage(message)
+    }
+
     private func openSheet(_ sheet: WriterSheet) {
         dismissKeyboard()
         // 呈现全屏正文前初始化窗口编辑状态，避免全量正文提前加载。
@@ -954,6 +1059,44 @@ struct WriterPane: View {
             RequestSnapshotsSheet(session: session)
         case .bodyRange:
             WriterBodyRangeSheet(session: session)
+        case .sceneBoundary:
+            SceneBoundarySheet(
+                session: session,
+                cursorOffset: cursorOffset,
+                cursorPlaced: cursorPlaced
+            )
+        case .styleLint:
+            NavigationStack {
+                StyleLintCardView(session: session)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { activeSheet = nil }
+                        }
+                    }
+            }
+        case .storyGraph:
+            NavigationStack {
+                StoryGraphView(session: session)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { activeSheet = nil }
+                        }
+                    }
+            }
+        case .storyChoices:
+            StoryChoicesSheet(
+                session: session,
+                onFillInstruction: { instruction in
+                    composer.text = instruction
+                    session.payload.composerDraft = instruction
+                },
+                onSendInstruction: { instruction in
+                    dismissKeyboard()
+                    _ = controller.send(instruction, session: session, store: store)
+                }
+            )
+        case .pruneMessage(let message):
+            MessagePruneSummarySheet(session: session, message: message)
         }
     }
 
@@ -991,5 +1134,16 @@ struct WriterPane: View {
             get: { messageAction != nil },
             set: { if !$0 { messageAction = nil } }
         )
+    }
+}
+
+private struct WriterToolStatusLine: View {
+    let controller: WriterController
+
+    var body: some View {
+        if let status = controller.activeToolStatus, !status.isEmpty {
+            AppStatusLine(kind: .progress, text: status)
+                .padding(.horizontal, Theme.Spacing.l)
+        }
     }
 }

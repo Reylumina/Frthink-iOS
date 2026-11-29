@@ -74,7 +74,6 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
             (["z.ai", "bigmodel.cn", "zhipuai"], "ProviderZai"),
             (["hunyuan", "huanyuan", "lkeap.cloud.tencent", "tencentcloudapi"], "ProviderHuanyuan"),
             (["dashscope", "qwen"], "ProviderQwen"),
-            (["volces.com", "volcengine", "doubao"], "ProviderDoubao"),
             (["minimaxi", "minimax"], "ProviderMiniMax"),
             (["opencode.ai", "opencode"], "ProviderOpenCode"),
             (["commandcode", "command-code"], "ProviderCommandCode"),
@@ -82,7 +81,6 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
             (["ollama"], "ProviderOllama"),
             (["generativelanguage.googleapis", "aiplatform.googleapis", "gemini"], "ProviderGemini"),
             (["x.ai", "grok"], "ProviderGrok"),
-            (["mistral.ai", "mistral"], "ProviderMistral"),
             (["openai.com", "openai"], "ProviderOpenAI"),
         ]
         for rule in rules where rule.keywords.contains(where: { target.contains($0) }) {
@@ -243,6 +241,26 @@ enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// 历史思维链在多轮对话中的回灌策略（对齐 SillyTavern Reasoning Context 机制）。
+enum ReasoningContextPolicy: String, Codable, CaseIterable, Identifiable, Hashable {
+    /// 不回灌历史轮次思维链，仅保留当前轮思考（最省上下文、防止长历史文风跑偏）。
+    case none
+    /// 仅回灌最近 2 轮助手回复的思维链（兼顾连续推理与 KV Cache 稳定）。
+    case recentTwo
+    /// 全部回灌。
+    case all
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "不回灌历史"
+        case .recentTwo: return "最近 2 轮（推荐）"
+        case .all: return "全部保留"
+        }
+    }
+}
+
 /// 「关闭思考」时向服务端声明禁用推理的字段策略。
 ///
 /// 原版请求体仅包含 7 个基础键，关闭思考即不传递任何推理参数。但部分 OpenAI 兼容服务
@@ -289,7 +307,7 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
     var thinkingLevel: ThinkingLevel?
     /// 关闭思考时发什么字段；nil 等同 `.none`（原版行为）。
     var reasoningOffStyle: ReasoningOffStyle?
-    /// OpenAI 兼容服务商的显式预设；历史数据 nil 时由 `baseURL` 推断。
+    /// 绑定的「OpenAI 兼容」预设供应商，nil 时按地址反推。
     var preset: OpenAICompatiblePreset?
 
     init(
@@ -337,15 +355,21 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.preset = try? c.decodeIfPresent(OpenAICompatiblePreset.self, forKey: .preset)
     }
 
-    /// 实际生效的 OpenAI 兼容预设；历史记录缺失时按服务地址反推。
+    /// 解析当前生效的预设；非 OpenAI 兼容服务商返回 nil。
     var resolvedPreset: OpenAICompatiblePreset? {
-        guard kind == .openAICompatible else { return nil }
-        return preset ?? OpenAICompatiblePreset.match(baseURL: baseURLForDisplay)
+        switch kind {
+        case .openAICompatible:
+            return preset ?? OpenAICompatiblePreset.match(baseURL: baseURLForDisplay)
+        case .openCodeGo:
+            return .openCodeGo
+        case .deepseek, .openRouter, .anthropic, .gemini:
+            return nil
+        }
     }
 
-    /// 供连接页与模型选择器展示的服务商标题。
+    /// 列表与编辑页展示用名称：OpenAI 兼容且绑定了具名预设时显示预设名。
     var displayTitle: String {
-        if let resolved = resolvedPreset, resolved != .custom {
+        if kind == .openAICompatible, let resolved = resolvedPreset, resolved != .custom {
             return resolved.title
         }
         return kind.displayName
@@ -460,6 +484,25 @@ struct AppSettings: Codable {
     var globalPreset: String
     /// 去 AI 味规则（P05）。渲染成「用户确认的写作偏好：\n<内容>」。
     var aiFlavorRules: String
+    /// 出厂默认去 AI 味规则。
+    static let defaultAIFlavorRules: String = """
+    去AI味约束
+    1. 对话：控制对白比例，非正面交锋以动作、神态与叙述推进为主；避免连续三轮以上无动作承托的一问一答，不借人物台词硬塞背景，能以画面和细节传达的信息不必说破。
+    2. 语感：避免“我的意思是”“哦，得了吧”等翻译腔表达；减少被动句、冗长定语与连续“的/地”修饰，优先以连贯动词与自然汉语语序推进。
+    3. 数字与量词：除必要设定与账目外，避免“两秒”“半寸”等机械精确刻度，亦勿反复堆砌“片刻、半晌、微微、两下、几步”等陈旧模糊词，以具体动作与环境变化交代时间与距离。
+    4. 断句：避免“没停、没躲”“不退、不避”“快、准、狠”等刻意堆砌紧张感的破碎短句，使句长随场景节奏自然变化，保持行文连贯。
+    5. 心理：避免“他感到一阵复杂的情绪”“空气仿佛凝固了”等抽离画面的总结式旁白，以具体举动、感官细节与即时反应呈现内心变化。
+    """
+    /// 是否在末尾注入「尾段风格锚定」（保留该字段以兼容既有配置解码）。
+    var reinforceStyleAtTail: Bool
+    /// 采纳正文后是否在后台静默运行 Sleep-Time 状态与伏笔同步子 Agent。
+    var sleepTimeStateSync: Bool
+    /// 后台检测到换场或叙事层切换时，自动收起前场正文与旧气泡（保留本地历史并可一键还原）。
+    var autoSceneContextPruning: Bool
+    /// 历史思维链回灌策略。
+    var reasoningContextPolicy: ReasoningContextPolicy
+    /// 是否按注意力/关键词动态激活人物卡与事件卡（含 3 轮 Sticky 黏性）。
+    var dynamicContextActivation: Bool
     /// 技能列表（P04）。启用的每条渲染成 `# <技能名>\n<内容>`。
     var skills: [Skill]
     /// 语料收集库。原版存 `universe-corpus-v1.enc`，库可以嵌套；这里平铺多库。
@@ -502,6 +545,8 @@ struct AppSettings: Codable {
     var tokenUsageTotal: Int
     /// 「翻译模型」：翻译任务单独指定一个供应方；空串表示复用当前供应方。
     var translationProviderID: String
+    /// 「世界更新模型」：为自动世界更新与档案提取单独指定供应方，留空则复用当前供应方。
+    var narrativeSyncProviderID: String
     /// 「摘要模型」：空串表示复用当前供应方的模型。
     var summaryModel: String
     /// 「世界建立」：改写 P18「世界建立要求」的正文；空串表示用出厂值。
@@ -526,8 +571,8 @@ struct AppSettings: Codable {
         universeEntries: [UniverseEntry] = [],
         enabledUniverseEntryIDs: [String] = [],
         theme: AppTheme = .system,
-        bodyFontSize: Double = 18,
-        defaultTemperature: Double = 1.0,
+        bodyFontSize: Double = 17,
+        defaultTemperature: Double = 0.2,
         defaultMaxTokens: Int = 30000,
         contextWindowTokens: Int = 0,
         inputBudgetTokens: Int = 32_768,
@@ -536,6 +581,7 @@ struct AppSettings: Codable {
         hapticsEnabled: Bool = true,
         tokenUsageTotal: Int = 0,
         translationProviderID: String = "",
+        narrativeSyncProviderID: String = "",
         summaryModel: String = "",
         worldBuildInstruction: String = "",
         plotOutlineInstruction: String = "",
@@ -544,9 +590,14 @@ struct AppSettings: Codable {
         conversationSummaryThresholdPercent: Int = 95,
         excludeAssistantChatHistory: Bool = false,
         globalPreset: String = "",
-        aiFlavorRules: String = "",
+        aiFlavorRules: String = AppSettings.defaultAIFlavorRules,
         skills: [Skill]? = nil,
-        corpusLibraries: [CorpusLibrary] = []
+        corpusLibraries: [CorpusLibrary] = [],
+        reinforceStyleAtTail: Bool = true,
+        sleepTimeStateSync: Bool = true,
+        autoSceneContextPruning: Bool = true,
+        reasoningContextPolicy: ReasoningContextPolicy = .recentTwo,
+        dynamicContextActivation: Bool = true
     ) {
         let defaults = providers ?? ProviderKind.selectableCases.map { ProviderSetting(kind: $0) }
         self.providers = defaults
@@ -569,6 +620,7 @@ struct AppSettings: Codable {
         self.hapticsEnabled = hapticsEnabled
         self.tokenUsageTotal = tokenUsageTotal
         self.translationProviderID = translationProviderID
+        self.narrativeSyncProviderID = narrativeSyncProviderID
         self.summaryModel = summaryModel
         self.worldBuildInstruction = worldBuildInstruction
         self.plotOutlineInstruction = plotOutlineInstruction
@@ -580,6 +632,11 @@ struct AppSettings: Codable {
         self.aiFlavorRules = aiFlavorRules
         self.skills = skills ?? Skill.defaults
         self.corpusLibraries = corpusLibraries
+        self.reinforceStyleAtTail = reinforceStyleAtTail
+        self.sleepTimeStateSync = sleepTimeStateSync
+        self.autoSceneContextPruning = autoSceneContextPruning
+        self.reasoningContextPolicy = reasoningContextPolicy
+        self.dynamicContextActivation = dynamicContextActivation
     }
 
     /// 提示词能用的预算：上下文窗口 − 预留输出，再留一成安全空间。
@@ -621,8 +678,8 @@ struct AppSettings: Codable {
         enabledUniverseEntryIDs =
             (try? c.decode([String].self, forKey: .enabledUniverseEntryIDs)) ?? []
         theme = (try? c.decode(AppTheme.self, forKey: .theme)) ?? .system
-        bodyFontSize = (try? c.decode(Double.self, forKey: .bodyFontSize)) ?? 18
-        defaultTemperature = (try? c.decode(Double.self, forKey: .defaultTemperature)) ?? 1.0
+        bodyFontSize = (try? c.decode(Double.self, forKey: .bodyFontSize)) ?? 17
+        defaultTemperature = (try? c.decode(Double.self, forKey: .defaultTemperature)) ?? 0.2
         defaultMaxTokens = (try? c.decode(Int.self, forKey: .defaultMaxTokens)) ?? 30000
         contextWindowTokens =
             (try? c.decode(Int.self, forKey: .contextWindowTokens)) ?? 0
@@ -635,6 +692,8 @@ struct AppSettings: Codable {
         tokenUsageTotal = (try? c.decode(Int.self, forKey: .tokenUsageTotal)) ?? 0
         translationProviderID =
             (try? c.decode(String.self, forKey: .translationProviderID)) ?? ""
+        narrativeSyncProviderID =
+            (try? c.decode(String.self, forKey: .narrativeSyncProviderID)) ?? ""
         summaryModel = (try? c.decode(String.self, forKey: .summaryModel)) ?? ""
         worldBuildInstruction =
             (try? c.decode(String.self, forKey: .worldBuildInstruction)) ?? ""
@@ -649,10 +708,21 @@ struct AppSettings: Codable {
         excludeAssistantChatHistory =
             (try? c.decode(Bool.self, forKey: .excludeAssistantChatHistory)) ?? false
         globalPreset = (try? c.decode(String.self, forKey: .globalPreset)) ?? ""
-        aiFlavorRules = (try? c.decode(String.self, forKey: .aiFlavorRules)) ?? ""
+        aiFlavorRules = (try? c.decode(String.self, forKey: .aiFlavorRules)) ?? AppSettings.defaultAIFlavorRules
         skills = (try? c.decode([Skill].self, forKey: .skills)) ?? Skill.defaults
         corpusLibraries =
             (try? c.decode([CorpusLibrary].self, forKey: .corpusLibraries)) ?? []
+        reinforceStyleAtTail =
+            (try? c.decode(Bool.self, forKey: .reinforceStyleAtTail)) ?? true
+        sleepTimeStateSync =
+            (try? c.decode(Bool.self, forKey: .sleepTimeStateSync)) ?? true
+        autoSceneContextPruning =
+            (try? c.decode(Bool.self, forKey: .autoSceneContextPruning)) ?? true
+        reasoningContextPolicy =
+            (try? c.decode(ReasoningContextPolicy.self, forKey: .reasoningContextPolicy))
+            ?? .recentTwo
+        dynamicContextActivation =
+            (try? c.decode(Bool.self, forKey: .dynamicContextActivation)) ?? true
         if activeProviderID.isEmpty, let first = providers.first {
             activeProviderID = first.id
         }

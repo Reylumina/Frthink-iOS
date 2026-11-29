@@ -12,6 +12,10 @@ final class ProjectSession {
     var payload: ProjectPayload
     var sourceText: String
     var translations: [TranslationSegment]
+    /// 叙事工作区：从项目独立加密目录惰性挂载，与既有防抖存储互不干扰。
+    var narrativeWorkspace: NarrativeWorkspace?
+    /// 叙事工作区变更版本号，供轻量视图与详情页感知最新提交而不拷全量状态。
+    private(set) var narrativeRevision = 0
     /// 有未落盘的改动时为 true，UI 可以显示「保存中」。
     private(set) var isDirty = false
     /// 解密/解码失败时只读打开；所有保存入口直接返回，避免覆盖原文件。
@@ -33,6 +37,12 @@ final class ProjectSession {
     private let store: FileStore
     private var saveTask: Task<Void, Never>?
     private var sourceSaveTask: Task<Void, Never>?
+    private var narrativeSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var narrativeSaveInFlight = false
+    @ObservationIgnored private var narrativeSaveQueued = false
+    @ObservationIgnored private var narrativeSaveWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var lastSavedNarrativeWorkspace: NarrativeWorkspace?
+    @ObservationIgnored private var incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
     /// 同一时间只允许一次编码/写盘，避免多个编码任务并发抢占 CPU 与内存峰值导致输入或滚动卡顿。
     private enum SaveKind: Equatable {
         /// 只写正文页和 body.meta，payload.json 不动。
@@ -59,6 +69,8 @@ final class ProjectSession {
     private var chapterScanTask: Task<Void, Never>?
     /// 章节扫描的代号。后发起的扫描结果才允许写回，避免慢任务覆盖新书。
     private var chapterScanGeneration = 0
+    /// 叙事工作区保存代号：`saveNarrativeWorkspaceNow` 或 `replaceLoadedState` 递增后，旧后台保存不得回写状态。
+    @ObservationIgnored private var narrativeSaveGeneration = 0
     /// 保存代号：replaceLoadedState 递增后，旧后台保存任务不得回写当前会话状态。
     @ObservationIgnored private var saveGeneration = 0
     /// 防抖窗口。正文是边打边存的，2 秒足够合并连续输入，也给背景编码留出空档。
@@ -73,6 +85,7 @@ final class ProjectSession {
     @ObservationIgnored private(set) var bodyBlocks: [BodyBlock]?
     @ObservationIgnored private(set) var bodyPageCount = 0
     @ObservationIgnored private(set) var bodyUTF16Length = 0
+    @ObservationIgnored private(set) var bodyPageStartOffsets: [Int] = []
 
     /// 编辑器窗口状态：仅保留正文末尾指定页数，起止均对齐分页边界。
     /// 避免编辑与保存时将全量文本加载至内存。
@@ -127,7 +140,9 @@ final class ProjectSession {
         }
         let pageSize = meta.pageSize ?? FileStore.bodyPageSize
         let startPage = max(0, pageCount - 2)
-        let start = startPage * pageSize
+        let start = (meta.pageStartOffsets?.indices.contains(startPage) == true)
+            ? meta.pageStartOffsets![startPage]
+            : startPage * pageSize
         guard let text = loadBodyPageRange(startPage..<pageCount) else {
             loadManuscriptIfNeeded()
             return
@@ -217,9 +232,10 @@ final class ProjectSession {
     /// 外部需要整本正文时，把窗口拼回全文并退出窗口模式。
     private func collapseEditorWindow() {
         guard let window = editorWindow else { return }
-        guard let full = store.loadBody(project.id)?.text,
-              (full as NSString).length >= window.start
-        else { return }
+        let loaded = store.loadBody(project.id)?.text
+        if loaded == nil && window.start > 0 { return }
+        let full = loaded ?? ""
+        guard (full as NSString).length >= window.start else { return }
         let prefix = (full as NSString).substring(to: window.start)
         payload.manuscript = prefix + window.text
         bodyLoaded = true
@@ -232,15 +248,27 @@ final class ProjectSession {
         scheduleBodySave()
     }
 
-    /// 阅读页分页来源是否可用。正文一旦解密/编辑过就回退全文，
-    /// 避免拿旧块索引去切新文本。
+    /// 阅读页分页来源是否可用。一旦正在窗口编辑、待落盘或刚进入全文态就回退全文，
+    /// 避免拿旧块索引去切正在重写的新页。
     var canReadByPage: Bool {
-        !bodyLoaded && bodyPageCount > 0 && !(bodyBlocks?.isEmpty ?? true)
+        !bodyLoaded
+            && editorWindow == nil
+            && !bodyDirty
+            && !saveInFlight
+            && bodyPageCount > 0
+            && !(bodyBlocks?.isEmpty ?? true)
     }
 
     /// 阅读页单页解密。只在主线程、按需调用。
     func bodyPage(_ index: Int) -> String? {
         store.loadBodyPage(project.id, index: index)
+    }
+
+    func pageStartOffset(for pageIndex: Int) -> Int {
+        if bodyPageStartOffsets.indices.contains(pageIndex) {
+            return bodyPageStartOffsets[pageIndex]
+        }
+        return max(0, pageIndex) * FileStore.bodyPageSize
     }
 
     init(
@@ -268,6 +296,7 @@ final class ProjectSession {
         self.bodyBlocks = meta?.blocks
         self.bodyPageCount = meta?.pageCount ?? 0
         self.bodyUTF16Length = meta?.utf16Length ?? project.bodyUTF16Length ?? 0
+        self.bodyPageStartOffsets = meta?.pageStartOffsets ?? []
         if payload.manuscript.isEmpty, let meta {
             self.manuscriptCharacterCount = meta.characterCount
             self.project.bodyCharacterCount = meta.characterCount
@@ -279,6 +308,450 @@ final class ProjectSession {
         if payload.chapters.isEmpty, !payload.manuscript.isEmpty {
             scanChaptersIfNeeded(payload.manuscript)
         }
+        if case .loaded(let workspace) = store.narrative.loadWorkspaceState(projectID: project.id) {
+            self.narrativeWorkspace = workspace
+            self.lastSavedNarrativeWorkspace = workspace
+        }
+    }
+
+    // MARK: - 叙事工作区
+
+    private var hasUnsavedNarrativeWorkspace: Bool {
+        guard let current = narrativeWorkspace else { return false }
+        return !current.hasSameRevision(as: lastSavedNarrativeWorkspace)
+    }
+
+    var hasPendingNarrativeSave: Bool {
+        narrativeSaveTask != nil
+            || narrativeSaveInFlight
+            || hasUnsavedNarrativeWorkspace
+    }
+
+    @discardableResult
+    func ensureNarrativeWorkspace(
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) -> NarrativeWorkspace {
+        if let narrativeWorkspace {
+            return narrativeWorkspace
+        }
+        let (workspace, _) = LegacyArchiveImporter.importFromPayload(
+            payload,
+            projectID: project.id,
+            projectTitle: project.title,
+            settingsCorpusLibraries: settingsCorpusLibraries
+        )
+        self.narrativeWorkspace = workspace
+        self.narrativeRevision &+= 1
+        return workspace
+    }
+
+    /// 标记叙事工作区已变更，按需立即落盘或走防抖后台增量写盘。
+    func noteNarrativeWorkspaceUpdated(
+        _ workspace: NarrativeWorkspace,
+        persistSynchronously: Bool = false
+    ) {
+        self.narrativeWorkspace = workspace
+        narrativeRevision &+= 1
+        if persistSynchronously {
+            try? saveNarrativeWorkspaceNow()
+        } else {
+            scheduleNarrativeWorkspaceSave()
+        }
+    }
+
+    @discardableResult
+    func commitNarrativeDelta(
+        _ delta: PlotNodeDelta,
+        summary _: String,
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) throws -> MaterializedNarrativeState {
+        var workspace = ensureNarrativeWorkspace(settingsCorpusLibraries: settingsCorpusLibraries)
+        let sourceNodeID = workspace.storyGraph.headNodeID
+        let state = workspace.applyLedgerDelta(delta, sourceNodeID: sourceNodeID)
+        noteNarrativeWorkspaceUpdated(workspace)
+        return state
+    }
+
+    func checkoutNarrativeNode(
+        _ nodeID: String,
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) throws {
+        var workspace = ensureNarrativeWorkspace(settingsCorpusLibraries: settingsCorpusLibraries)
+        _ = try workspace.checkoutBranch(to: nodeID)
+        noteNarrativeWorkspaceUpdated(workspace)
+    }
+
+    func setActivePOVCharacter(
+        _ entityID: String?,
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) {
+        var workspace = ensureNarrativeWorkspace(settingsCorpusLibraries: settingsCorpusLibraries)
+        guard workspace.activePOVCharacterID != entityID else { return }
+        workspace.activePOVCharacterID = entityID
+        noteNarrativeWorkspaceUpdated(workspace)
+    }
+
+    func addPlotBeat(
+        summary: String,
+        branchLabel: String? = nil,
+        parentID: String? = nil,
+        secondaryCausalParentIDs: [String] = [],
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) throws {
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSummary.isEmpty else { return }
+        var workspace = ensureNarrativeWorkspace(settingsCorpusLibraries: settingsCorpusLibraries)
+        let resolvedParentID = parentID ?? workspace.storyGraph.headNodeID
+        let resolvedBranch = branchLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackBranch = workspace.storyGraph.nodes[resolvedParentID]?.branchLabel ?? "主线"
+        let node = PlotNode(
+            parentID: resolvedParentID,
+            secondaryCausalParentIDs: secondaryCausalParentIDs,
+            branchLabel: (resolvedBranch?.isEmpty == false ? resolvedBranch : nil) ?? fallbackBranch,
+            summary: cleanSummary
+        )
+        try workspace.storyGraph.appendNode(node, moveHead: false)
+        _ = try workspace.checkoutBranch(to: node.id)
+        noteNarrativeWorkspaceUpdated(workspace)
+    }
+
+    func saveEntityPage(
+        _ page: EntityPage,
+        isReplacement: Bool = true,
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) {
+        var workspace = ensureNarrativeWorkspace(settingsCorpusLibraries: settingsCorpusLibraries)
+        let delta = isReplacement
+            ? PlotNodeDelta(entityPageReplacements: [page])
+            : PlotNodeDelta(entityPageUpserts: [page])
+        workspace.applyLedgerDelta(delta, sourceNodeID: workspace.storyGraph.headNodeID)
+        noteNarrativeWorkspaceUpdated(workspace)
+    }
+
+    func deleteEntityPage(
+        id: String,
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) {
+        var workspace = ensureNarrativeWorkspace(settingsCorpusLibraries: settingsCorpusLibraries)
+        if workspace.deleteEntityPage(id: id) {
+            noteNarrativeWorkspaceUpdated(workspace)
+        }
+    }
+
+    struct StoryRollbackSnapshot {
+        let storyGraph: StoryGraph
+        let directives: AuthorDirectiveLedger
+        let activeFacts: [String: WorldFactEvent]
+        let epistemicBeliefs: [String: EpistemicBelief]
+        let threads: [String: ProspectiveThread]
+        let episodicEvents: [String: EpisodicEvent]
+        let conflictWarnings: [StateConflictWarning]
+        let pyramid: NarrativePyramid
+        let hasLiveLedgers: Bool
+        let pendingSyncNodeIDs: [String]
+    }
+
+    /// 随撤回或回退对话修剪关联剧情节拍与未绑定正文的同指令规划节拍，同步重对齐支线账本并保存完整快照供撤销恢复。
+    @discardableResult
+    func pruneStoryNodes(
+        forMessageIDs messageIDs: Set<String>,
+        removedUserContents: [String] = []
+    ) -> StoryRollbackSnapshot? {
+        guard var workspace = narrativeWorkspace,
+              !messageIDs.isEmpty || !removedUserContents.isEmpty else { return nil }
+        let previousSnapshot = StoryRollbackSnapshot(
+            storyGraph: workspace.storyGraph,
+            directives: workspace.directives,
+            activeFacts: workspace.activeFacts,
+            epistemicBeliefs: workspace.epistemicBeliefs,
+            threads: workspace.threads,
+            episodicEvents: workspace.episodicEvents,
+            conflictWarnings: workspace.conflictWarnings,
+            pyramid: workspace.pyramid,
+            hasLiveLedgers: workspace.hasLiveLedgers,
+            pendingSyncNodeIDs: workspace.pendingSyncNodeIDs
+        )
+        let headID = previousSnapshot.storyGraph.headNodeID
+        let trimmedInstructions = removedUserContents
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let removed = workspace.storyGraph.pruneSubtree { node in
+            if let sourceID = node.sourceMessageID, messageIDs.contains(sourceID) {
+                return true
+            }
+            if node.id == headID, node.manuscriptAnchor == nil {
+                let summary = node.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !summary.isEmpty && trimmedInstructions.contains(where: { $0 == summary || $0.hasPrefix(summary) }) {
+                    return true
+                }
+            }
+            return false
+        }
+        guard !removed.isEmpty else { return nil }
+        let remainingNodes = workspace.storyGraph.nodes
+        workspace.pendingSyncNodeIDs.removeAll { remainingNodes[$0] == nil }
+        workspace.realignBranchLedgersToHead()
+        noteNarrativeWorkspaceUpdated(workspace)
+        return previousSnapshot
+    }
+
+    /// 撤销撤回或回退时完整还原剧情图谱与支线三账本，并保留全局实体档案与全局规则的当前状态。
+    func restoreStoryRollback(_ snapshot: StoryRollbackSnapshot) {
+        var workspace = ensureNarrativeWorkspace()
+        let currentGlobalDirectives = workspace.directives.directives.filter { $0.scope == .global }
+        let snapshotNonGlobalDirectives = snapshot.directives.directives.filter { $0.scope != .global }
+
+        workspace.storyGraph = snapshot.storyGraph
+        workspace.directives = AuthorDirectiveLedger(directives: currentGlobalDirectives + snapshotNonGlobalDirectives)
+        workspace.activeFacts = snapshot.activeFacts
+        workspace.epistemicBeliefs = snapshot.epistemicBeliefs
+        workspace.threads = snapshot.threads
+        workspace.episodicEvents = snapshot.episodicEvents
+        workspace.conflictWarnings = snapshot.conflictWarnings
+        workspace.pyramid = snapshot.pyramid
+        workspace.hasLiveLedgers = snapshot.hasLiveLedgers
+        workspace.pendingSyncNodeIDs = snapshot.pendingSyncNodeIDs
+        noteNarrativeWorkspaceUpdated(workspace)
+    }
+
+    func restoreStoryGraph(_ graph: StoryGraph) {
+        var workspace = ensureNarrativeWorkspace()
+        workspace.storyGraph = graph
+        workspace.realignBranchLedgersToHead()
+        noteNarrativeWorkspaceUpdated(workspace)
+    }
+
+    func cachedBM25Index() -> ManuscriptIndex.IncrementalBM25Index {
+        incrementalBM25
+    }
+
+    func storeBM25Index(_ index: ManuscriptIndex.IncrementalBM25Index) {
+        incrementalBM25 = index
+    }
+
+    /// 跨线程分页读取正文切片（优先逐页加载已加密页面），统一供 BM25 索引与工具正文检索复用。
+    nonisolated static func loadManuscriptPages(
+        projectID: String,
+        canReadByPage: Bool,
+        bodyPageCount: Int,
+        fileStore: FileStore,
+        fallbackManuscript: String?,
+        forceFallbackText: Bool = false
+    ) -> [String] {
+        if !forceFallbackText, canReadByPage, bodyPageCount > 0 {
+            return (0..<bodyPageCount).compactMap { fileStore.loadBodyPage(projectID, index: $0) }
+        }
+        let source = fallbackManuscript ?? ""
+        guard !source.isEmpty else { return [] }
+        let pageSize = max(1, FileStore.bodyPageSize)
+        let ns = source as NSString
+        var pages: [String] = []
+        var offset = 0
+        while offset < ns.length {
+            let length = min(pageSize, ns.length - offset)
+            pages.append(ns.substring(with: NSRange(location: offset, length: length)))
+            offset += length
+        }
+        return pages
+    }
+
+    /// 跨线程纯值类型分页增量同步 BM25 索引，避免长篇场景阻塞主线程。
+    nonisolated static func syncBM25Index(
+        _ base: ManuscriptIndex.IncrementalBM25Index,
+        projectID: String,
+        canReadByPage: Bool,
+        bodyPageCount: Int,
+        fileStore: FileStore,
+        fallbackManuscript: String?,
+        forceFallbackText: Bool = false
+    ) -> ManuscriptIndex.IncrementalBM25Index {
+        var index = base
+        let pages = loadManuscriptPages(
+            projectID: projectID,
+            canReadByPage: canReadByPage,
+            bodyPageCount: bodyPageCount,
+            fileStore: fileStore,
+            fallbackManuscript: fallbackManuscript,
+            forceFallbackText: forceFallbackText
+        )
+        var offset = 0
+        for (pageIndex, page) in pages.enumerated() {
+            _ = index.updatePage(index: pageIndex, text: page, utf16Start: offset)
+            offset += (page as NSString).length
+        }
+        index.removePages(from: pages.count)
+        return index
+    }
+
+    /// 增量同步分页 BM25 索引并返回值拷贝，供无工具通道复用而跳过未改动页分词。
+    func updatedBM25Index(for manuscriptText: String? = nil) -> ManuscriptIndex.IncrementalBM25Index {
+        incrementalBM25 = Self.syncBM25Index(
+            incrementalBM25,
+            projectID: project.id,
+            canReadByPage: canReadByPage,
+            bodyPageCount: bodyPageCount,
+            fileStore: store,
+            fallbackManuscript: manuscriptText ?? (canReadByPage && bodyPageCount > 0 ? nil : manuscript),
+            forceFallbackText: manuscriptText != nil
+        )
+        return incrementalBM25
+    }
+
+    /// 将世界书流程更新后的文风、人物与长期规则委托给导出导入层增量并入已挂载的 `NarrativeWorkspace`。
+    func syncWorldChangesIntoNarrativeWorkspace(
+        settingsCorpusLibraries: [CorpusLibrary] = [],
+        syncLegacyCharacters: Bool = false,
+        syncLongTermRules: Bool = false
+    ) {
+        guard var workspace = narrativeWorkspace else { return }
+        let changed = LegacyArchiveImporter.syncWorldChanges(
+            from: payload,
+            projectID: project.id,
+            projectTitle: project.title,
+            settingsCorpusLibraries: settingsCorpusLibraries,
+            syncLegacyCharacters: syncLegacyCharacters,
+            syncLongTermRules: syncLongTermRules,
+            into: &workspace
+        )
+        if changed {
+            noteNarrativeWorkspaceUpdated(workspace)
+        }
+    }
+
+    private func invalidateReFoldBoundary(fromTurnIndex turnIndex: Int) {
+        guard var workspace = narrativeWorkspace else { return }
+        let before = workspace.reFoldBoundary
+        workspace.reFoldBoundary.invalidate(fromTurnIndex: turnIndex)
+        if workspace.reFoldBoundary != before {
+            noteNarrativeWorkspaceUpdated(workspace)
+        }
+    }
+
+    func scheduleNarrativeWorkspaceSave() {
+        guard !isReadOnly, !savesQuiesced, narrativeWorkspace != nil else { return }
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self else { return }
+            self.flushNarrativeWorkspaceSave()
+        }
+    }
+
+    func saveNarrativeWorkspaceNow() throws {
+        guard !isReadOnly, !savesQuiesced, let narrativeWorkspace else { return }
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = nil
+        narrativeSaveQueued = false
+        let hadInFlight = narrativeSaveInFlight
+        NarrativeStore.advanceWriteToken(for: project.id)
+        narrativeSaveGeneration &+= 1
+        defer {
+            narrativeSaveInFlight = false
+            resumeNarrativeSaveWaiters()
+        }
+        do {
+            try store.narrative.saveWorkspace(
+                narrativeWorkspace,
+                previous: hadInFlight ? nil : lastSavedNarrativeWorkspace,
+                projectID: project.id
+            )
+            lastSavedNarrativeWorkspace = narrativeWorkspace
+        } catch {
+            if hadInFlight {
+                lastSavedNarrativeWorkspace = nil
+            }
+            throw error
+        }
+    }
+
+    func saveNarrativeWorkspaceAndWait() async {
+        guard !isReadOnly, !savesQuiesced, narrativeWorkspace != nil else { return }
+        flushNarrativeWorkspaceSave()
+        for _ in 0..<3 {
+            if !narrativeSaveInFlight { break }
+            await waitForNarrativeSaveCompletion()
+        }
+    }
+
+    private func flushNarrativeWorkspaceSave(bypassQuiesce: Bool = false) {
+        guard !isReadOnly, (!savesQuiesced || bypassQuiesce), let snapshot = narrativeWorkspace else { return }
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = nil
+
+        guard !narrativeSaveInFlight else {
+            narrativeSaveQueued = true
+            return
+        }
+        guard !snapshot.hasSameRevision(as: lastSavedNarrativeWorkspace) else {
+            resumeNarrativeSaveWaiters()
+            return
+        }
+
+        narrativeSaveInFlight = true
+        let previous = lastSavedNarrativeWorkspace
+        let projectID = project.id
+        let store = self.store
+        let generation = saveGeneration
+        let narrativeGen = narrativeSaveGeneration
+        let writeToken = NarrativeStore.currentWriteToken(for: projectID)
+
+        Task { [weak self] in
+            let writeError: Error? = await Task.detached(priority: .utility) {
+                do {
+                    try store.narrative.saveWorkspace(
+                        snapshot,
+                        previous: previous,
+                        projectID: projectID,
+                        expectedWriteToken: writeToken
+                    )
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+            self?.finishNarrativeSave(
+                snapshot: snapshot,
+                error: writeError,
+                generation: generation,
+                narrativeGeneration: narrativeGen
+            )
+        }
+    }
+
+    private func finishNarrativeSave(
+        snapshot: NarrativeWorkspace,
+        error: Error?,
+        generation: Int,
+        narrativeGeneration: Int
+    ) {
+        guard saveGeneration == generation, narrativeSaveGeneration == narrativeGeneration else { return }
+        narrativeSaveInFlight = false
+        resumeNarrativeSaveWaiters()
+        if let error {
+            narrativeSaveQueued = false
+            onSaveError?("叙事工作区保存失败：\(error.localizedDescription)")
+            return
+        }
+        lastSavedNarrativeWorkspace = snapshot
+        if !savesQuiesced, narrativeSaveQueued {
+            narrativeSaveQueued = false
+            flushNarrativeWorkspaceSave()
+        }
+    }
+
+    private func waitForNarrativeSaveCompletion() async {
+        guard narrativeSaveInFlight else { return }
+        await withCheckedContinuation { continuation in
+            narrativeSaveWaiters.append(continuation)
+        }
+    }
+
+    private func resumeNarrativeSaveWaiters() {
+        guard !narrativeSaveWaiters.isEmpty else { return }
+        let waiters = narrativeSaveWaiters
+        narrativeSaveWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     // MARK: - 落盘
@@ -387,6 +860,7 @@ final class ProjectSession {
             await waitForSaveCompletion()
             if !saveInFlight { break }
         }
+        await saveNarrativeWorkspaceAndWait()
     }
 
     /// 导入覆盖同名书之前调用：停掉挂起保存，等正在进行的写盘结束。
@@ -399,14 +873,28 @@ final class ProjectSession {
         saveTask = nil
         sourceSaveTask?.cancel()
         sourceSaveTask = nil
-        await waitForSaveCompletion()
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = nil
+        queuedSaveKind = nil
+        narrativeSaveQueued = false
+        savesQuiesced = true
+        while saveInFlight || narrativeSaveInFlight {
+            await waitForSaveCompletion()
+            await waitForNarrativeSaveCompletion()
+        }
         if !isReadOnly, isDirty {
             nextSaveKind = .all
-            flushSave()
-            await waitForSaveCompletion()
+            flushSave(bypassQuiesce: true)
         }
-        savesQuiesced = true
+        if !isReadOnly, hasUnsavedNarrativeWorkspace {
+            flushNarrativeWorkspaceSave(bypassQuiesce: true)
+        }
+        while saveInFlight || narrativeSaveInFlight {
+            await waitForSaveCompletion()
+            await waitForNarrativeSaveCompletion()
+        }
         queuedSaveKind = nil
+        narrativeSaveQueued = false
         nextSaveKind = .bodyOnly
         isDirty = false
     }
@@ -453,8 +941,8 @@ final class ProjectSession {
         return index / FileStore.bodyPageSize
     }
 
-    private func flushSave() {
-        guard !isReadOnly, !savesQuiesced else { return }
+    private func flushSave(bypassQuiesce: Bool = false) {
+        guard !isReadOnly, (!savesQuiesced || bypassQuiesce) else { return }
         saveTask?.cancel()
         saveTask = nil
 
@@ -612,9 +1100,13 @@ final class ProjectSession {
             bodyBlocks = savedMeta.blocks
             bodyPageCount = savedMeta.pageCount ?? 0
             bodyUTF16Length = savedMeta.utf16Length
+            bodyPageStartOffsets = savedMeta.pageStartOffsets ?? []
             manuscriptCharacterCount = savedMeta.characterCount
         }
         saveInFlight = false
+        if writeResult.savedMeta != nil {
+            manuscriptRevision += 1
+        }
         resumeSaveWaiters()
         if let firstError = writeResult.firstError {
             // 保持 dirty，但不再自动重试：磁盘满时每 2 秒重试只会更糟。
@@ -725,11 +1217,106 @@ final class ProjectSession {
 
     /// 章节扫描防抖并在后台执行，避免长文敲字时主线程正则卡顿。
     func updateManuscript(_ text: String) {
+        let previousText = payload.manuscript
         payload.manuscript = text
+        adjustOffsetsForManuscriptEdit(oldText: previousText, newText: text)
         bodyLoaded = true
         bodyDirty = true
         scheduleBodySave()
         scheduleChapterScan()
+    }
+
+    /// 正文前中段增删改写时同步平移/裁剪基于 UTF-16 偏移的锚点、场景边界与事件索引，防止偏移静默漂移。
+    private func adjustOffsetsForManuscriptEdit(oldText: String, newText: String) {
+        guard oldText != newText, !textHasPureTailAppend(oldText: oldText, newText: newText) else {
+            return
+        }
+        let oldUTF16 = Array(oldText.utf16)
+        let newUTF16 = Array(newText.utf16)
+        let oldLen = oldUTF16.count
+        let newLen = newUTF16.count
+        let minLen = min(oldLen, newLen)
+
+        var prefix = 0
+        while prefix < minLen, oldUTF16[prefix] == newUTF16[prefix] {
+            prefix += 1
+        }
+        if prefix > 0, prefix < minLen {
+            let unit = oldUTF16[prefix]
+            if unit >= 0xDC00 && unit <= 0xDFFF {
+                prefix -= 1
+            }
+        }
+
+        var oldEnd = oldLen
+        var newEnd = newLen
+        while oldEnd > prefix, newEnd > prefix, oldUTF16[oldEnd - 1] == newUTF16[newEnd - 1] {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+
+        let oldEditLength = oldEnd - prefix
+        let newEditLength = newEnd - prefix
+        let delta = newEditLength - oldEditLength
+
+        func shift(_ offset: Int) -> Int {
+            if offset >= oldEnd {
+                return max(0, offset + delta)
+            }
+            if offset > prefix {
+                return prefix
+            }
+            return offset
+        }
+
+        if let anchor = payload.continuationAnchor, anchor > prefix {
+            payload.continuationAnchor = shift(anchor)
+        }
+        if let boundary = payload.sceneBoundaryOffset, boundary > prefix {
+            payload.sceneBoundaryOffset = shift(boundary)
+        }
+
+        guard var workspace = narrativeWorkspace else { return }
+        var workspaceChanged = false
+
+        if workspace.syncedManuscriptUTF16Offset > prefix {
+            workspace.syncedManuscriptUTF16Offset = shift(workspace.syncedManuscriptUTF16Offset)
+            workspaceChanged = true
+        }
+
+        let safePageSize = max(1, FileStore.bodyPageSize)
+        var updatedNodes = workspace.storyGraph.nodes
+        var nodesChanged = false
+        for (nodeID, var node) in updatedNodes {
+            guard var anchor = node.manuscriptAnchor, anchor.utf16Start > prefix else { continue }
+            anchor.utf16Start = shift(anchor.utf16Start)
+            anchor.pageIndex = anchor.utf16Start / safePageSize
+            node.manuscriptAnchor = anchor
+            updatedNodes[nodeID] = node
+            nodesChanged = true
+        }
+        if nodesChanged {
+            workspace.storyGraph.nodes = updatedNodes
+            workspaceChanged = true
+        }
+
+        if !workspace.anchorIndex.anchors.isEmpty {
+            workspace.anchorIndex.adjustForEdit(
+                range: NSRange(location: prefix, length: oldEditLength),
+                replacementUTF16Length: newEditLength,
+                updatedText: newText,
+                knownEntities: Array(workspace.currentState().entityPages.values)
+            )
+            workspaceChanged = true
+        }
+
+        if workspaceChanged {
+            noteNarrativeWorkspaceUpdated(workspace)
+        }
+    }
+
+    private func textHasPureTailAppend(oldText: String, newText: String) -> Bool {
+        !oldText.isEmpty && newText.count >= oldText.count && newText.hasPrefix(oldText)
     }
 
     /// 全屏编辑页关闭后，通知只读正文视图重新灌一次文字。
@@ -826,7 +1413,11 @@ final class ProjectSession {
 
     /// 删除单条消息，适用于用户指令与模型生成的回复。
     func deleteMessage(_ messageID: String) {
+        let removedIndex = payload.messages.firstIndex { $0.id == messageID }
         payload.messages.removeAll { $0.id == messageID }
+        if let removedIndex {
+            invalidateReFoldBoundary(fromTurnIndex: removedIndex)
+        }
         scheduleSave()
     }
 
@@ -838,6 +1429,7 @@ final class ProjectSession {
         guard let index = payload.messages.firstIndex(where: { $0.id == messageID }) else { return [] }
         let removed = Array(payload.messages[index...])
         payload.messages.removeSubrange(index...)
+        invalidateReFoldBoundary(fromTurnIndex: index)
         scheduleSave()
         return removed
     }
@@ -853,13 +1445,18 @@ final class ProjectSession {
         } else {
             payload.messages.append(contentsOf: messages)
         }
+        invalidateReFoldBoundary(fromTurnIndex: index ?? 0)
         scheduleSave()
     }
 
     /// 多选删除：一次移除多条消息，只发一次保存。
     func deleteMessages(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
+        let minIndex = payload.messages.indices.first { ids.contains(payload.messages[$0].id) }
         payload.messages.removeAll { ids.contains($0.id) }
+        if let minIndex {
+            invalidateReFoldBoundary(fromTurnIndex: minIndex)
+        }
         scheduleSave()
     }
 
@@ -867,7 +1464,45 @@ final class ProjectSession {
     func clearConversation() {
         guard !payload.messages.isEmpty else { return }
         payload.messages.removeAll()
+        invalidateReFoldBoundary(fromTurnIndex: 0)
         scheduleSave()
+    }
+
+    /// 重置本书状态：保留正文、章节与译文，清空档案、剧情、规则、世界书、对话记录与定位锚点。
+    func resetBookState(now: Date = Date()) {
+        guard !isReadOnly else { return }
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = nil
+        narrativeSaveGeneration &+= 1
+        narrativeSaveInFlight = false
+        narrativeSaveQueued = false
+        resumeNarrativeSaveWaiters()
+
+        try? store.narrative.resetWorkspace(projectID: project.id)
+        narrativeWorkspace = NarrativeWorkspace(storyGraph: StoryGraph.makeInitial(now: now))
+        lastSavedNarrativeWorkspace = nil
+        incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
+
+        payload.world = WorldBook()
+        payload.messages = []
+        payload.deletedChatMessageIDs = []
+        payload.composerDraft = ""
+        payload.requestSnapshots = []
+        payload.continuationAnchor = nil
+        payload.sceneBoundaryOffset = nil
+        payload.bodyAppendReceipts = []
+        payload.lastBodyAppendUndo = nil
+        payload.generatingMessageID = nil
+        payload.interruptedMessageIDs = nil
+        payload.assistantSupplement = ""
+        payload.readerOffset = 0
+        payload.readerBookmarkOffset = 0
+        UserDefaults.standard.removeObject(forKey: ReaderStorageKey.position(project.id))
+        UserDefaults.standard.removeObject(forKey: ReaderStorageKey.bookmark(project.id))
+
+        narrativeRevision &+= 1
+        try? saveNarrativeWorkspaceNow()
+        saveNow()
     }
 
     /// 在光标处插入文本（续写结果「插入到正文」用）。
@@ -950,14 +1585,24 @@ final class ProjectSession {
         return insertIntoManuscript(separator + paragraph, at: end)
     }
 
-    /// 整段替换正文（「导入正文」用）。锚点跟着一起清掉，避免落在旧文档的偏移上。
+    /// 整段替换正文（「导入正文」用）。同步重置阅读定位、窗口状态与叙事索引，避免落在旧文档偏移上。
     func replaceManuscript(_ text: String) {
         payload.manuscript = text
+        editorWindow = nil
         bodyLoaded = true
         bodyDirty = true
         payload.continuationAnchor = nil
+        payload.sceneBoundaryOffset = nil
         payload.readerOffset = 0
         payload.readerBookmarkOffset = 0
+        UserDefaults.standard.removeObject(forKey: ReaderStorageKey.position(project.id))
+        UserDefaults.standard.removeObject(forKey: ReaderStorageKey.bookmark(project.id))
+        if var workspace = narrativeWorkspace {
+            workspace.anchorIndex = AnchorIndex()
+            workspace.latestStyleLint = nil
+            workspace.syncedManuscriptUTF16Offset = 0
+            noteNarrativeWorkspaceUpdated(workspace)
+        }
         manuscriptRevision += 1
         rescanChapters()
         scheduleSave()
@@ -983,14 +1628,21 @@ final class ProjectSession {
     func replaceLoadedState(project: Project, fileStore: FileStore) {
         saveTask?.cancel()
         saveTask = nil
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = nil
         chapterScanTask?.cancel()
         chapterScanTask = nil
         chapterScanGeneration &+= 1
         saveGeneration &+= 1
+        narrativeSaveGeneration &+= 1
+        NarrativeStore.advanceWriteToken(for: project.id)
         saveInFlight = false
+        narrativeSaveInFlight = false
         savesQuiesced = false
         resumeSaveWaiters()
+        resumeNarrativeSaveWaiters()
         queuedSaveKind = nil
+        narrativeSaveQueued = false
         nextSaveKind = .all
         isReadOnly = false
         bodyLoaded = false
@@ -1003,15 +1655,26 @@ final class ProjectSession {
         payload = fileStore.loadPayload(project.id)
         sourceText = fileStore.loadSource(project.id)
         translations = fileStore.loadTranslations(project.id)
+        incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
+        if case .loaded(let workspace) = fileStore.narrative.loadWorkspaceState(projectID: project.id) {
+            self.narrativeWorkspace = workspace
+            self.lastSavedNarrativeWorkspace = workspace
+        } else {
+            self.narrativeWorkspace = nil
+            self.lastSavedNarrativeWorkspace = nil
+        }
+        narrativeRevision &+= 1
 
         if let meta = fileStore.loadBodyMeta(project.id) {
             bodyBlocks = meta.blocks
             bodyPageCount = meta.pageCount ?? 0
             bodyUTF16Length = meta.utf16Length
+            bodyPageStartOffsets = meta.pageStartOffsets ?? []
             manuscriptCharacterCount = meta.characterCount
         } else {
             bodyBlocks = nil
             bodyPageCount = 0
+            bodyPageStartOffsets = []
             bodyUTF16Length = (payload.manuscript as NSString).length
             manuscriptCharacterCount = payload.manuscript.count
         }
@@ -1042,6 +1705,65 @@ final class ProjectSession {
         scheduleSave()
     }
 
+    /// 更新单条对话消息的上下文参与策略（正常发送 / 仅发摘要 / 排除）。
+    func setMessageContextMode(
+        _ mode: MessageContextMode,
+        summary: String = "",
+        for messageID: String
+    ) {
+        guard let idx = payload.messages.firstIndex(where: { $0.id == messageID }) else { return }
+        payload.messages[idx].contextMode = mode
+        if mode == .summaryOnly {
+            payload.messages[idx].prunedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if mode == .normal {
+            payload.messages[idx].prunedSummary = ""
+        }
+        invalidateReFoldBoundary(fromTurnIndex: idx)
+        scheduleSave()
+    }
+
+    /// 自动换场剪枝：仅收起目标消息之前仍为 `.normal` 状态的旧场气泡，绝不覆盖用户手工设定或伤及新消息。
+    @discardableResult
+    func autoPruneMessagesBefore(messageID: String?, bridgeSummary: String) -> Int {
+        guard let messageID,
+              let targetIdx = payload.messages.firstIndex(where: { $0.id == messageID }),
+              targetIdx > 0
+        else {
+            return 0
+        }
+        let normalIndices = (0..<targetIdx).filter { idx in
+            let msg = payload.messages[idx]
+            return msg.contextMode == .normal
+                && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !normalIndices.isEmpty, let firstIdx = normalIndices.first else { return 0 }
+
+        let cleanBridge = bridgeSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastNormalIdx = normalIndices[normalIndices.count - 1]
+        for idx in normalIndices {
+            if idx == lastNormalIdx && !cleanBridge.isEmpty {
+                payload.messages[idx].contextMode = .summaryOnly
+                payload.messages[idx].prunedSummary = cleanBridge
+            } else {
+                payload.messages[idx].contextMode = .excluded
+            }
+        }
+        invalidateReFoldBoundary(fromTurnIndex: firstIdx)
+        scheduleSave()
+        return normalIndices.count
+    }
+
+    /// 设置或取消当前场次正文起点：仅将起点之后的新场正文放入活跃上下文窗口。
+    func setSceneBoundaryOffset(_ offset: Int?) {
+        let length = manuscriptLength
+        if let offset, offset >= 0, offset <= length {
+            payload.sceneBoundaryOffset = offset
+        } else {
+            payload.sceneBoundaryOffset = nil
+        }
+        scheduleSave()
+    }
+
     // MARK: - 对话
 
     @discardableResult
@@ -1063,6 +1785,14 @@ final class ProjectSession {
     func appendDelta(_ text: String, to messageID: String) {
         mutateMessage(messageID, save: false) { message in
             message.content += text
+            return true
+        }
+    }
+
+    func resetStreamingContent(of messageID: String) {
+        mutateMessage(messageID, save: false) { message in
+            guard !message.content.isEmpty else { return false }
+            message.content = ""
             return true
         }
     }
@@ -1128,6 +1858,7 @@ final class ProjectSession {
         var message = payload.messages[index]
         if message.variants.count <= 1 {
             payload.messages.remove(at: index)
+            invalidateReFoldBoundary(fromTurnIndex: index)
         } else {
             let removed = min(max(message.selectedVariant, 0), message.variants.count - 1)
             message.variants.remove(at: removed)
@@ -1148,6 +1879,7 @@ final class ProjectSession {
         guard let index = payload.messages.firstIndex(where: { $0.id == messageID })
         else { return }
         payload.messages.removeSubrange(index..<payload.messages.count)
+        invalidateReFoldBoundary(fromTurnIndex: index)
         scheduleSave()
     }
 

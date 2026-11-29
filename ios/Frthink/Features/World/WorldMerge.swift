@@ -165,6 +165,11 @@ enum WorldMerge {
             existing: existing.customEntries,
             incoming: incoming.customEntries
         )
+        if let incomingSnap = incoming.dynamicSnapshot, !incomingSnap.isEmpty {
+            card.dynamicSnapshot = upsertSnapshot(existing: existing.dynamicSnapshot, incoming: incomingSnap)
+        }
+        let combinedConflicts = uniqueStrings((existing.snapshotConflicts ?? []) + (incoming.snapshotConflicts ?? []))
+        card.snapshotConflicts = combinedConflicts.isEmpty ? nil : combinedConflicts
         return card
     }
 
@@ -322,7 +327,7 @@ enum WorldMerge {
         return entries
     }
 
-    private static func uniqueStrings(_ values: [String]) -> [String] {
+    static func uniqueStrings(_ values: [String]) -> [String] {
         var seen: Set<String> = []
         var result: [String] = []
         for value in values {
@@ -395,5 +400,178 @@ enum WorldMerge {
         let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty { sentences.append(tail) }
         return sentences
+    }
+
+    // MARK: - 动态快照与未决伏笔（WorldBook v2）
+
+    struct SnapshotUpdateInput {
+        let characterName: String
+        let snapshot: CharacterDynamicSnapshot
+        let currentGoal: String
+        let newKnownFacts: [String]
+        let relationshipUpdate: String
+        let conflictNote: String?
+
+        init(
+            characterName: String,
+            snapshot: CharacterDynamicSnapshot,
+            currentGoal: String = "",
+            newKnownFacts: [String] = [],
+            relationshipUpdate: String = "",
+            conflictNote: String? = nil
+        ) {
+            self.characterName = characterName
+            self.snapshot = snapshot
+            self.currentGoal = currentGoal
+            self.newKnownFacts = newKnownFacts
+            self.relationshipUpdate = relationshipUpdate
+            self.conflictNote = conflictNote
+        }
+    }
+
+    struct SnapshotSyncResult {
+        var cards: [CharacterCard]
+        var updatedCount: Int
+        var conflictCount: Int
+    }
+
+    struct PlotThreadSyncResult {
+        var threads: [PlotThread]
+        var addedCount: Int
+        var resolvedCount: Int
+    }
+
+    /// 用新瞬态覆盖更新既有位置/状态/持有物；空字段保留旧值，避免单次增量同步误删未提及状态。
+    static func upsertSnapshot(
+        existing: CharacterDynamicSnapshot?,
+        incoming: CharacterDynamicSnapshot
+    ) -> CharacterDynamicSnapshot {
+        guard var base = existing else { return incoming }
+        let loc = incoming.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cond = incoming.condition.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !loc.isEmpty { base.location = loc }
+        if !cond.isEmpty { base.condition = cond }
+        if !incoming.possessions.isEmpty {
+            base.possessions = uniqueStrings(incoming.possessions)
+        }
+        base.updatedAt = incoming.updatedAt
+        return base
+    }
+
+    /// 批量将状态同步输出统一写回对应人物卡：瞬态走 `dynamicSnapshot`，目标/记忆/关系直接更新至原版 P11 字段。
+    static func upsertCharacterSnapshots(
+        existing: [CharacterCard],
+        updates: [SnapshotUpdateInput]
+    ) -> SnapshotSyncResult {
+        var cards = existing
+        var updatedCount = 0
+        var conflictCount = 0
+
+        for item in updates {
+            let probe = CharacterCard(name: item.characterName)
+            guard let idx = matchIndex(for: probe, in: cards) else { continue }
+            var card = cards[idx]
+            var changed = false
+
+            if !item.snapshot.isEmpty {
+                let nextSnap = upsertSnapshot(existing: card.dynamicSnapshot, incoming: item.snapshot)
+                if nextSnap != card.dynamicSnapshot {
+                    card.dynamicSnapshot = nextSnap
+                    changed = true
+                }
+            }
+            let nextGoal = item.currentGoal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nextGoal.isEmpty && card.goals != nextGoal {
+                card.goals = nextGoal
+                changed = true
+            }
+            if !item.newKnownFacts.isEmpty {
+                let nextMemory = appended(card.personalMemory, item.newKnownFacts.joined(separator: "；"))
+                if nextMemory != card.personalMemory {
+                    card.personalMemory = nextMemory
+                    changed = true
+                }
+            }
+            let nextRelation = item.relationshipUpdate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nextRelation.isEmpty && card.relationshipAttitudes != nextRelation {
+                card.relationshipAttitudes = nextRelation
+                changed = true
+            }
+            if let note = item.conflictNote?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !note.isEmpty {
+                let mergedConflicts = uniqueStrings((card.snapshotConflicts ?? []) + [note])
+                if mergedConflicts != (card.snapshotConflicts ?? []) {
+                    card.snapshotConflicts = mergedConflicts
+                    conflictCount += 1
+                    changed = true
+                }
+            }
+            if changed {
+                card.updatedAt = Date()
+                cards[idx] = card
+                updatedCount += 1
+            }
+        }
+        return SnapshotSyncResult(
+            cards: cards,
+            updatedCount: updatedCount,
+            conflictCount: conflictCount
+        )
+    }
+
+    /// 合并新增未决伏笔与已兑现伏笔标记。
+    static func mergePlotThreads(
+        existing: [PlotThread],
+        additions: [PlotThread],
+        resolvedKeys: [String]
+    ) -> PlotThreadSyncResult {
+        var threads = existing
+        var addedCount = 0
+        var resolvedCount = 0
+
+        for raw in additions {
+            let title = raw.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            let key = normalize(title)
+            if let idx = threads.firstIndex(where: { normalize($0.title) == key || $0.id == raw.id }) {
+                var current = threads[idx]
+                let ob = raw.obligation.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ob.isEmpty && current.obligation != ob {
+                    current.obligation = ob
+                    current.updatedAt = Date()
+                }
+                if !raw.relatedCharacters.isEmpty {
+                    current.relatedCharacters = uniqueStrings(current.relatedCharacters + raw.relatedCharacters)
+                }
+                threads[idx] = current
+            } else {
+                var item = raw
+                item.title = title
+                item.relatedCharacters = uniqueStrings(raw.relatedCharacters)
+                item.status = .open
+                item.updatedAt = Date()
+                threads.append(item)
+                addedCount += 1
+            }
+        }
+
+        let normalizedResolved = Set(resolvedKeys.map(normalize).filter { !$0.isEmpty })
+        if !normalizedResolved.isEmpty {
+            for idx in threads.indices where threads[idx].status == .open {
+                let idMatch = normalizedResolved.contains(normalize(threads[idx].id))
+                let titleMatch = normalizedResolved.contains(normalize(threads[idx].title))
+                if idMatch || titleMatch {
+                    threads[idx].status = .resolved
+                    threads[idx].updatedAt = Date()
+                    resolvedCount += 1
+                }
+            }
+        }
+
+        return PlotThreadSyncResult(
+            threads: threads,
+            addedCount: addedCount,
+            resolvedCount: resolvedCount
+        )
     }
 }

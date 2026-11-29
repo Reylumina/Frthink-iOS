@@ -6,6 +6,37 @@ import Foundation
 /// `{base}/v1beta/models/{model}:generateContent`、`{base}/v1beta/models`。
 /// 鉴权：`x-goog-api-key: <key>`。
 final class GeminiClient: LLMClient {
+    private final class ExplicitCacheRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (name: String, expiresAt: Date)] = [:]
+
+        func get(key: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let item = entries[key] else { return nil }
+            guard item.expiresAt > Date().addingTimeInterval(60) else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            return item.name
+        }
+
+        func set(key: String, name: String, ttlSeconds: TimeInterval = 840) {
+            lock.lock()
+            entries[key] = (name: name, expiresAt: Date().addingTimeInterval(ttlSeconds))
+            lock.unlock()
+        }
+
+        func remove(key: String) {
+            lock.lock()
+            entries.removeValue(forKey: key)
+            lock.unlock()
+        }
+    }
+
+    private static let cacheRegistry = ExplicitCacheRegistry()
+    private static let explicitCacheMinTokens = 4_096
+
     private let baseURL: String
     private let apiKey: String
     private let provider: ProviderSetting
@@ -64,30 +95,95 @@ final class GeminiClient: LLMClient {
         return request
     }
 
-    // MARK: - 请求体组装
+    // MARK: - 请求体组装与显式缓存
 
-    static func requestBody(
-        for request: LLMRequest,
-        providerLevel: ThinkingLevel
-    ) -> Data {
-        let systemText = request.messages
+    private static func systemPromptText(for request: LLMRequest) -> String {
+        request.messages
             .filter { $0.role == "system" }
             .map(\.content)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
+    }
+
+    private static func toolDeclarations(for request: LLMRequest) -> [[String: Any]] {
+        (request.tools ?? []).compactMap { tool in
+            guard let data = tool.parametersJSON.data(using: .utf8),
+                  let params = try? JSONSerialization.jsonObject(with: data) else {
+                return nil
+            }
+            return [
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": params,
+            ]
+        }
+    }
+
+    static func requestBody(
+        for request: LLMRequest,
+        providerLevel: ThinkingLevel,
+        cachedContentName: String? = nil
+    ) -> Data {
+        let systemText = systemPromptText(for: request)
+        let declarations = toolDeclarations(for: request)
 
         var contents: [[String: Any]] = []
+        var toolNamesByCallID: [String: String] = [:]
         for msg in request.messages where msg.role != "system" {
-            let role = msg.role == "assistant" ? "model" : "user"
+            let role: String
+            let messageParts: [[String: Any]]
+
+            if msg.role == "tool" {
+                role = "user"
+                let functionName = msg.toolCallID.flatMap { toolNamesByCallID[$0] } ?? "tool"
+                messageParts = [[
+                    "functionResponse": [
+                        "name": functionName,
+                        "response": ["result": msg.content],
+                    ],
+                ]]
+            } else if msg.role == "assistant", let toolCalls = msg.toolCalls, !toolCalls.isEmpty {
+                role = "model"
+                var builtParts: [[String: Any]] = []
+                if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    builtParts.append(["text": msg.content])
+                }
+                for call in toolCalls {
+                    toolNamesByCallID[call.id] = call.functionName
+                    let argsObject: Any
+                    if let data = call.arguments.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) {
+                        argsObject = obj
+                    } else {
+                        argsObject = [String: Any]()
+                    }
+                    builtParts.append([
+                        "functionCall": [
+                            "name": call.functionName,
+                            "args": argsObject,
+                        ],
+                    ])
+                }
+                messageParts = builtParts
+            } else {
+                role = msg.role == "assistant" ? "model" : "user"
+                messageParts = [["text": msg.content]]
+            }
+
             if let lastRole = contents.last?["role"] as? String, lastRole == role,
-               var parts = contents.last?["parts"] as? [[String: Any]],
-               let prevText = parts.last?["text"] as? String {
-                parts[parts.count - 1]["text"] = prevText + "\n\n" + msg.content
-                contents[contents.count - 1]["parts"] = parts
+               var existingParts = contents.last?["parts"] as? [[String: Any]] {
+                if messageParts.count == 1,
+                   let incomingText = messageParts[0]["text"] as? String,
+                   let prevText = existingParts.last?["text"] as? String {
+                    existingParts[existingParts.count - 1]["text"] = prevText + "\n\n" + incomingText
+                } else {
+                    existingParts.append(contentsOf: messageParts)
+                }
+                contents[contents.count - 1]["parts"] = existingParts
             } else {
                 contents.append([
                     "role": role,
-                    "parts": [["text": msg.content]],
+                    "parts": messageParts,
                 ])
             }
         }
@@ -118,36 +214,84 @@ final class GeminiClient: LLMClient {
             "contents": contents,
             "generationConfig": generationConfig,
         ]
-        if !systemText.isEmpty {
-            body["systemInstruction"] = [
-                "parts": [["text": systemText]],
-            ]
-        }
-
-        let declarations: [[String: Any]] = (request.tools ?? []).compactMap { tool in
-            guard let data = tool.parametersJSON.data(using: .utf8),
-                  let params = try? JSONSerialization.jsonObject(with: data) else {
-                return nil
-            }
-            return [
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": params,
-            ]
-        }
-        if !declarations.isEmpty {
-            body["tools"] = [["functionDeclarations": declarations]]
-            if let toolName = request.toolChoiceName, !toolName.isEmpty {
-                body["toolConfig"] = [
-                    "functionCallingConfig": [
-                        "mode": "ANY",
-                        "allowedFunctionNames": [toolName],
-                    ],
+        if let cachedContentName, !cachedContentName.isEmpty {
+            // Gemini REST 规范：使用显式 cachedContent 时，不可重复发送已固化的 systemInstruction 与 tools。
+            body["cachedContent"] = cachedContentName
+        } else {
+            if !systemText.isEmpty {
+                body["systemInstruction"] = [
+                    "parts": [["text": systemText]],
                 ]
+            }
+            if !declarations.isEmpty {
+                body["tools"] = [["functionDeclarations": declarations]]
+                if let toolName = request.toolChoiceName, !toolName.isEmpty {
+                    body["toolConfig"] = [
+                        "functionCallingConfig": [
+                            "mode": "ANY",
+                            "allowedFunctionNames": [toolName],
+                        ],
+                    ]
+                }
             }
         }
 
         return (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+    }
+
+    private struct CachedContentResponse: Decodable {
+        let name: String?
+    }
+
+    private func resolveExplicitCacheName(for request: LLMRequest) async -> (key: String, name: String)? {
+        guard request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else {
+            return nil
+        }
+        let systemText = Self.systemPromptText(for: request)
+        guard !systemText.isEmpty else { return nil }
+        let declarations = Self.toolDeclarations(for: request)
+        let toolsJSON: String
+        if !declarations.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: declarations, options: [.sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            toolsJSON = str
+        } else {
+            toolsJSON = ""
+        }
+        let estimatedStaticTokens = TokenEstimator.estimate(systemText)
+            + (toolsJSON.isEmpty ? 0 : TokenEstimator.estimate(toolsJSON))
+        guard estimatedStaticTokens >= Self.explicitCacheMinTokens else {
+            return nil
+        }
+
+        let normalizedBase = Self.normalizedBaseURL(baseURL)
+        let cacheKey = SummaryKey.sha256Hex("\(normalizedBase)|\(request.model)|\(systemText)|\(toolsJSON)")
+        if let existing = Self.cacheRegistry.get(key: cacheKey) {
+            return (cacheKey, existing)
+        }
+
+        var createBody: [String: Any] = [
+            "model": "models/\(request.model)",
+            "ttl": "900s",
+            "systemInstruction": [
+                "parts": [["text": systemText]],
+            ],
+        ]
+        if !declarations.isEmpty {
+            createBody["tools"] = [["functionDeclarations": declarations]]
+        }
+        guard let payload = try? JSONSerialization.data(withJSONObject: createBody),
+              let urlRequest = try? makeRequest(v1betaSubpath: "/cachedContents", body: payload),
+              let data = try? await performData(urlRequest),
+              let created = try? JSONDecoder().decode(CachedContentResponse.self, from: data),
+              let name = created.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty
+        else {
+            return nil
+        }
+
+        Self.cacheRegistry.set(key: cacheKey, name: name)
+        return (cacheKey, name)
     }
 
     private static func effectiveThinkingLevel(
@@ -186,14 +330,40 @@ final class GeminiClient: LLMClient {
             var req = request
             req.stream = true
             let encodedModel = req.model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? req.model
-            let urlRequest = try makeRequest(
-                v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
-                body: Self.requestBody(for: req, providerLevel: provider.effectiveThinkingLevel),
-                accept: "text/event-stream",
-                attemptId: req.attemptId
-            )
-            let bytes = try await LLMHTTPTransport.openBytes(urlRequest, session: session)
-            try await consumeStream(bytes, request: req, continuation: continuation)
+            let explicitCache = await resolveExplicitCacheName(for: req)
+            do {
+                let urlRequest = try makeRequest(
+                    v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
+                    body: Self.requestBody(
+                        for: req,
+                        providerLevel: provider.effectiveThinkingLevel,
+                        cachedContentName: explicitCache?.name
+                    ),
+                    accept: "text/event-stream",
+                    attemptId: req.attemptId
+                )
+                let bytes = try await LLMHTTPTransport.openBytes(urlRequest, session: session)
+                try await consumeStream(bytes, request: req, continuation: continuation)
+            } catch let error as LLMError {
+                if let explicitCache,
+                   case .http(let status, _) = error,
+                   status == 400 || status == 404 {
+                    Self.cacheRegistry.remove(key: explicitCache.key)
+                    let fallbackRequest = try makeRequest(
+                        v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
+                        body: Self.requestBody(
+                            for: req,
+                            providerLevel: provider.effectiveThinkingLevel
+                        ),
+                        accept: "text/event-stream",
+                        attemptId: req.attemptId
+                    )
+                    let bytes = try await LLMHTTPTransport.openBytes(fallbackRequest, session: session)
+                    try await consumeStream(bytes, request: req, continuation: continuation)
+                } else {
+                    throw error
+                }
+            }
         }
     }
 
@@ -206,6 +376,7 @@ final class GeminiClient: LLMClient {
         var emittedAnything = false
         var undecodableLines = 0
         var reportedPromptTokens = 0
+        var reportedCachedTokens = 0
         var reportedCompletionTokens = 0
         var reportedTotalTokens = 0
         var accumulatedOutput = ""
@@ -213,7 +384,15 @@ final class GeminiClient: LLMClient {
         var rawLog: [String] = []
         let decoder = JSONDecoder()
         var splitter = ThinkTagStreamSplitter(startsInsideThink: false)
+        var collectedToolCalls: [LLMToolCall] = []
         defer {
+            if reportedPromptTokens > 0 || reportedCachedTokens > 0 {
+                LLMTokenUsage.recordCacheObservation(
+                    provider: provider.kind.rawValue,
+                    promptTokens: reportedPromptTokens,
+                    cachedTokens: reportedCachedTokens
+                )
+            }
             let tokens = LLMTokenUsage.resolveTotal(
                 reportedPrompt: reportedPromptTokens,
                 reportedCompletion: reportedCompletionTokens,
@@ -221,6 +400,7 @@ final class GeminiClient: LLMClient {
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
+                toolCalls: collectedToolCalls,
                 emittedAnything: emittedAnything
                     || reportedTotalTokens > 0
                     || reportedPromptTokens > 0
@@ -255,6 +435,9 @@ final class GeminiClient: LLMClient {
                 if let p = usage.promptTokenCount, p > 0 {
                     reportedPromptTokens = p
                 }
+                if let ct = usage.cachedContentTokenCount, ct > 0 {
+                    reportedCachedTokens = max(reportedCachedTokens, ct)
+                }
                 let c = (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0)
                 if c > 0 {
                     reportedCompletionTokens = c
@@ -268,6 +451,18 @@ final class GeminiClient: LLMClient {
                     finishReason = rawReason == "MAX_TOKENS" ? "length" : rawReason.lowercased()
                 }
                 for part in candidate.content?.parts ?? [] {
+                    if let fc = part.functionCall {
+                        let argsData = (try? JSONSerialization.data(withJSONObject: fc.argsObject ?? [:])) ?? Data()
+                        let args = String(data: argsData, encoding: .utf8) ?? "{}"
+                        collectedToolCalls.append(
+                            LLMToolCall(
+                                id: UUID().uuidString,
+                                functionName: fc.name,
+                                arguments: args
+                            )
+                        )
+                        emittedAnything = true
+                    }
                     guard let text = part.text, !text.isEmpty else { continue }
                     emittedAnything = true
                     if part.thought == true {
@@ -276,11 +471,11 @@ final class GeminiClient: LLMClient {
                     } else {
                         for event in splitter.push(text) {
                             switch event {
-                            case .delta(let deltaText):
-                                accumulatedOutput += deltaText
-                            case .reasoning(let deltaReasoning):
-                                accumulatedReasoning += deltaReasoning
-                            case .finished:
+                            case .delta(let delta):
+                                accumulatedOutput += delta
+                            case .reasoning(let delta):
+                                accumulatedReasoning += delta
+                            case .toolCalls, .finished:
                                 break
                             }
                             continuation.yield(event)
@@ -293,14 +488,19 @@ final class GeminiClient: LLMClient {
         for event in splitter.finish() {
             emittedAnything = true
             switch event {
-            case .delta(let deltaText):
-                accumulatedOutput += deltaText
-            case .reasoning(let deltaReasoning):
-                accumulatedReasoning += deltaReasoning
-            case .finished:
+            case .delta(let delta):
+                accumulatedOutput += delta
+            case .reasoning(let delta):
+                accumulatedReasoning += delta
+            case .toolCalls, .finished:
                 break
             }
             continuation.yield(event)
+        }
+
+        if !collectedToolCalls.isEmpty {
+            emittedAnything = true
+            continuation.yield(.toolCalls(collectedToolCalls))
         }
 
         if emittedAnything, undecodableLines > 0, finishReason == nil {
@@ -368,11 +568,32 @@ final class GeminiClient: LLMClient {
         var req = request
         req.stream = false
         let encodedModel = req.model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? req.model
-        let urlRequest = try makeRequest(
-            v1betaSubpath: "/models/\(encodedModel):generateContent",
-            body: Self.requestBody(for: req, providerLevel: provider.effectiveThinkingLevel)
-        )
-        let data = try await performData(urlRequest)
+        let explicitCache = await resolveExplicitCacheName(for: req)
+        let data: Data
+        do {
+            let urlRequest = try makeRequest(
+                v1betaSubpath: "/models/\(encodedModel):generateContent",
+                body: Self.requestBody(
+                    for: req,
+                    providerLevel: provider.effectiveThinkingLevel,
+                    cachedContentName: explicitCache?.name
+                )
+            )
+            data = try await performData(urlRequest)
+        } catch let error as LLMError {
+            if let explicitCache,
+               case .http(let status, _) = error,
+               status == 400 || status == 404 {
+                Self.cacheRegistry.remove(key: explicitCache.key)
+                let fallbackRequest = try makeRequest(
+                    v1betaSubpath: "/models/\(encodedModel):generateContent",
+                    body: Self.requestBody(for: req, providerLevel: provider.effectiveThinkingLevel)
+                )
+                data = try await performData(fallbackRequest)
+            } else {
+                throw error
+            }
+        }
         let decoded: GenerateResponse
         do {
             decoded = try JSONDecoder().decode(GenerateResponse.self, from: data)
@@ -411,6 +632,13 @@ final class GeminiClient: LLMClient {
             toolCalls: toolCalls,
             emittedAnything: hasPayload
         )
+        if promptTokens > 0 {
+            LLMTokenUsage.recordCacheObservation(
+                provider: provider.kind.rawValue,
+                promptTokens: promptTokens,
+                cachedTokens: u?.cachedContentTokenCount ?? 0
+            )
+        }
         if tokens > 0 {
             onUsage?(tokens)
         }
@@ -464,6 +692,7 @@ final class GeminiClient: LLMClient {
             let candidatesTokenCount: Int?
             let thoughtsTokenCount: Int?
             let totalTokenCount: Int?
+            let cachedContentTokenCount: Int?
         }
 
         let candidates: [Candidate]?

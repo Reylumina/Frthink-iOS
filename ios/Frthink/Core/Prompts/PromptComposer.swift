@@ -181,13 +181,21 @@ enum PromptComposer {
         blocks.map(\.rendered).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
-    /// 主写作请求不可裁剪的前缀消息：system（块 1–10 + 非用户侧追加块）→ 只读日志/正文 user 块（块 11–12 + 锚点）。
-    static func writingPrefixMessages(assembly: PromptAssembly) -> [LLMMessage] {
+    /// 主写作请求不可裁剪的前缀消息：system（块 1–10 + 非用户侧追加块）→ Few-Shot 示范轮次 → 只读日志/正文 user 块（块 11–12 + 锚点）。
+    /// 将 Few-Shot 放在权威正文之前，既避免与权威正文发生 `user + user` 合并，也保证模型末尾紧贴当前正文而非旧示范。
+    static func writingPrefixMessages(
+        assembly: PromptAssembly,
+        fewShotMessages: [LLMMessage] = []
+    ) -> [LLMMessage] {
         var blocks = writingBlocks(assembly)
         // 13 · 调用方追加的块
         blocks.append(contentsOf: assembly.appendedBlocks)
 
-        let userBlockKeys: Set<String> = ["body:authoritative", "task:continuation-anchor"]
+        let userBlockKeys: Set<String> = [
+            "body:authoritative",
+            "task:continuation-anchor",
+            "world:imitation-template",
+        ]
         let isUserSideBlock: (PromptBlock) -> Bool = { block in
             block.category == .chatHistory
                 || block.category == .authoritativeBody
@@ -197,24 +205,31 @@ enum PromptComposer {
 
         let systemBlocks = blocks.filter { !isUserSideBlock($0) }
         let contextUserBlocks = blocks.filter(isUserSideBlock)
+        // P07（仿写模板）置于权威正文与续写锚点之后、对话历史之前，避免在长上下文中被中段稀释。
+        let orderedUserBlocks = contextUserBlocks.filter { $0.key != "world:imitation-template" }
+            + contextUserBlocks.filter { $0.key == "world:imitation-template" }
 
         var prefix: [LLMMessage] = []
         let system = systemPrompt(from: systemBlocks)
         if !system.isEmpty { prefix.append(.system(system)) }
-        for block in contextUserBlocks {
+        if !fewShotMessages.isEmpty {
+            prefix.append(contentsOf: fewShotMessages)
+        }
+        for block in orderedUserBlocks {
             let rendered = block.rendered
             if !rendered.isEmpty { prefix.append(.user(rendered)) }
         }
         return prefix
     }
 
-    /// 主写作请求的 messages：前缀块（system + 只读日志/正文/锚点）→ 历史消息 → 本轮 user 指令。
+    /// 主写作请求的 messages：前缀块（system + Few-Shot 示范 + 只读日志/正文/锚点）→ 历史消息 → 本轮 user 指令。
     static func writingMessages(
         assembly: PromptAssembly,
         history: [LLMMessage],
-        userInstruction: String?
+        userInstruction: String?,
+        fewShotMessages: [LLMMessage] = []
     ) -> [LLMMessage] {
-        var messages = writingPrefixMessages(assembly: assembly)
+        var messages = writingPrefixMessages(assembly: assembly, fewShotMessages: fewShotMessages)
         messages.append(contentsOf: history)
         // 本轮用户指令（P15 这类「用户输入」角色）永远在最后。
         if let userInstruction, !userInstruction.isEmpty {
@@ -272,16 +287,23 @@ enum PromptComposer {
     static func continueFragmentMessages(
         assembly: PromptAssembly,
         history: [LLMMessage],
-        fragment: String
+        fragment: String,
+        fewShotMessages: [LLMMessage] = []
     ) -> [LLMMessage] {
         guard !fragment.isEmpty else {
             return writingMessages(
                 assembly: assembly,
                 history: history,
-                userInstruction: PromptLibrary.continueLatestBubbleInstruction
+                userInstruction: PromptLibrary.continueLatestBubbleInstruction,
+                fewShotMessages: fewShotMessages
             )
         }
-        var messages = writingMessages(assembly: assembly, history: history, userInstruction: nil)
+        var messages = writingMessages(
+            assembly: assembly,
+            history: history,
+            userInstruction: nil,
+            fewShotMessages: fewShotMessages
+        )
         messages.append(.assistant(codePointTail(fragment, limit: 2000)))
         messages.append(.user(PromptLibrary.continueLastFragmentInstruction))
         return messages
@@ -362,16 +384,54 @@ enum PromptComposer {
 
     // MARK: - 历史消息
 
-    /// `ChatMessage` → `LLMMessage`：空内容丢弃，角色直映射。
+    /// `ChatMessage` → `LLMMessage`：空内容丢弃，角色直映射，并按策略附带思维链。
     /// 写请求组装与上下文占用估算共用这一份规则。
-    static func llmMessages(from messages: [ChatMessage]) -> [LLMMessage] {
-        messages.compactMap { message -> LLMMessage? in
-            let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { return nil }
+    static func llmMessages(
+        from messages: [ChatMessage],
+        reasoningPolicy: ReasoningContextPolicy = .all
+    ) -> [LLMMessage] {
+        var assistantIndices: [Int] = []
+        for (idx, msg) in messages.enumerated()
+        where msg.role == .assistant && msg.contextMode == .normal {
+            if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                assistantIndices.append(idx)
+            }
+        }
+        let keptReasoningIndices: Set<Int>
+        switch reasoningPolicy {
+        case .none:
+            keptReasoningIndices = []
+        case .recentTwo:
+            keptReasoningIndices = Set(assistantIndices.suffix(2))
+        case .all:
+            keptReasoningIndices = Set(assistantIndices)
+        }
+
+        return messages.enumerated().compactMap { index, message -> LLMMessage? in
+            let outgoingContent: String
+            let outgoingReasoning: String?
+            switch message.contextMode {
+            case .excluded:
+                return nil
+            case .summaryOnly:
+                let summary = message.prunedSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !summary.isEmpty else { return nil }
+                outgoingContent = "[前情摘要：\(summary)]"
+                outgoingReasoning = nil
+            case .normal:
+                let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !content.isEmpty else { return nil }
+                outgoingContent = content
+                outgoingReasoning = keptReasoningIndices.contains(index) ? message.reasoning : nil
+            }
+
             switch message.role {
-            case .user: return LLMMessage.user(content)
-            case .assistant: return LLMMessage.assistant(content)
-            case .system: return LLMMessage.system(content)
+            case .user:
+                return LLMMessage.user(outgoingContent)
+            case .assistant:
+                return LLMMessage.assistant(outgoingContent, reasoningContent: outgoingReasoning)
+            case .system:
+                return LLMMessage.system(outgoingContent)
             }
         }
     }
@@ -428,10 +488,16 @@ extension PromptAssembly {
         assembly.plotOutline = PromptComposer.renderEvents(world.events)
 
         // 8 · 语料条目（P09）：注入启用语料库的全部条目（0.8.213 全量注入）。
-        // 全局「语料收集库」开关关闭时一律不注入，表明本次写作流程不引用语料库内容。
+        // 仅注入全应用共享库（projectID == nil）或绑定当前书项目的库（projectID == projectID），避免跨书串入节选。
         if settings.corpusEnabled {
             assembly.corpus = settings.corpusLibraries
-                .filter { $0.enabled }
+                .filter { library in
+                    guard library.enabled else { return false }
+                    if let owner = library.projectID {
+                        return owner == projectID
+                    }
+                    return true
+                }
                 .flatMap { library in
                     library.promptEntries.map { entry in
                         Corpus(

@@ -24,10 +24,22 @@ struct WriterPromptSnapshot {
     var bodyPromptSendWhole: Bool
     var bodyPromptTailCodePoints: Int
     var continuationAnchor: Int?
+    /// 本场正文起始位置（UTF-16 偏移）；非 nil 时仅将本场起点之后的正文放入活跃正文窗口。
+    var sceneBoundaryOffset: Int? = nil
     /// 调用方显式指定的正文范围（预算重试的末尾片段）；`.full` 表示按设置推导。
     var explicitBodyRange: PromptLibrary.BodyRange
     /// 历史裁剪与预算检查共用的有效输入预算。
     var inputBudget: Int
+    /// 上几轮激活、仍处于 Sticky 黏性窗口内的人物卡/事件卡/世界书词条 id。
+    var stickyCharacterIDs: Set<String> = []
+    var stickyEventIDs: Set<String> = []
+    var stickyWorldbookIDs: Set<String> = []
+    /// 叙事工作区；非 nil 时优先走缓存优先与按需状态装配管线。
+    var narrativeWorkspace: NarrativeWorkspace? = nil
+    /// 显式覆写只读工具开关；nil 时依据当前服务商协议自动决定。
+    var enableReadOnlyTools: Bool? = nil
+    /// 增量分页 BM25 索引快照，供无工具通道复用按页缓存检索。
+    var bm25Index: ManuscriptIndex.IncrementalBM25Index? = nil
 }
 
 struct WriterPreparedPrompt {
@@ -35,6 +47,13 @@ struct WriterPreparedPrompt {
     var sourceIds: [String]
     var omittedHistoryMessages: Int
     var estimatedInputTokens: Int
+    var matchedCharacterIDs: Set<String> = []
+    var matchedEventIDs: Set<String> = []
+    var matchedWorldbookIDs: Set<String> = []
+    var tools: [LLMToolDefinition] = []
+    var updatedReFoldBoundary: ReFoldBoundary? = nil
+    /// 与 `ReFoldManager` 折叠序号严格对齐的完整历史快照，供流式 `restore_turn` 工具无失真回查。
+    var toolHistory: [LLMMessage] = []
 }
 
 /// 预算重试的三种结果。
@@ -68,6 +87,13 @@ enum WriterPromptBuilder {
         checkpoint: () throws -> Void
     ) rethrows -> WriterPreparedPrompt {
         try checkpoint()
+        if let workspace = snapshot.narrativeWorkspace {
+            return try buildWithNarrativeOrchestrator(
+                snapshot,
+                workspace: workspace,
+                checkpoint: checkpoint
+            )
+        }
         let effective = effectiveBody(snapshot)
         try checkpoint()
         var assembly = PromptAssembly.from(
@@ -91,14 +117,72 @@ enum WriterPromptBuilder {
                 locked: true
             ))
         }
+        let currentInstruction: String?
+        if case .send(let instruction) = snapshot.action {
+            currentInstruction = instruction
+        } else {
+            currentInstruction = nil
+        }
+        let scanText = DynamicContextSelector.makeScanText(
+            instruction: currentInstruction,
+            messages: snapshot.messages,
+            bodyWindow: effective.text
+        )
+        let dynamicSelection = DynamicContextSelector.select(
+            world: snapshot.world,
+            assemblyWorldbooks: assembly.worldbooks,
+            scanText: scanText,
+            inputBudget: snapshot.inputBudget,
+            stickyCharacterIDs: snapshot.stickyCharacterIDs,
+            stickyEventIDs: snapshot.stickyEventIDs,
+            stickyWorldbookIDs: snapshot.stickyWorldbookIDs,
+            enabled: snapshot.settings.dynamicContextActivation
+        )
+        assembly.characters = dynamicSelection.characters
+        assembly.plotOutline = dynamicSelection.renderedEvents
+        assembly.worldbooks = dynamicSelection.worldbooks
+
+        if let sceneMemory = SceneMemoryBuilder.composeSceneMemoryBlock(
+            snapshot: snapshot,
+            effectiveBodyText: effective.text,
+            activeCharacters: dynamicSelection.characters,
+            offStageSummary: dynamicSelection.offStageSummary,
+            activatedWorldbookKeys: dynamicSelection.activatedWorldbookKeys,
+            currentInstruction: currentInstruction
+        ) {
+            assembly.appendedBlocks.append(sceneMemory)
+        }
+        let styleRef = StyleDistiller.styleReferenceBlock(
+            from: assembly.corpus,
+            maxSamples: 2,
+            tokenBudget: max(1, snapshot.inputBudget / 4),
+            instructionText: currentInstruction,
+            queryText: PromptComposer.codePointTail(effective.text, limit: 800)
+        )
+        if let block = styleRef.block {
+            assembly.appendedBlocks.append(block)
+        }
+        if !styleRef.injectedEntryIDs.isEmpty {
+            assembly.corpus.removeAll { styleRef.injectedEntryIDs.contains($0.entryID) }
+        }
+        if snapshot.settings.dynamicContextActivation {
+            assembly.corpus = DynamicContextSelector.selectCorpus(
+                assembly.corpus,
+                scanText: scanText,
+                budget: max(1, snapshot.inputBudget / 4)
+            )
+        }
         try checkpoint()
 
-        let prefixMessages = PromptComposer.writingPrefixMessages(assembly: assembly)
+        let prefixMessages = PromptComposer.writingPrefixMessages(
+            assembly: assembly
+        )
+        let reasoningPolicy = snapshot.settings.reasoningContextPolicy
         let history: [LLMMessage]
         let built: [LLMMessage]
         switch snapshot.action {
         case .send(let instruction):
-            history = PromptComposer.llmMessages(from: snapshot.messages)
+            history = PromptComposer.llmMessages(from: snapshot.messages, reasoningPolicy: reasoningPolicy)
             built = PromptComposer.writingMessages(
                 assembly: assembly,
                 history: history,
@@ -108,26 +192,34 @@ enum WriterPromptBuilder {
             // 若最后一条就是助手消息，将其从历史中剥离并作为续接片段，避免同一内容重复发送两遍。
             if let last = snapshot.messages.last, last.role == .assistant {
                 let fragment = last.content
-                history = PromptComposer.llmMessages(from: snapshot.messages.dropLast())
+                history = PromptComposer.llmMessages(
+                    from: snapshot.messages.dropLast(),
+                    reasoningPolicy: reasoningPolicy
+                )
                 built = PromptComposer.continueFragmentMessages(
                     assembly: assembly,
                     history: history,
                     fragment: fragment
                 )
             } else {
-                history = PromptComposer.llmMessages(from: snapshot.messages)
-                let lastAssistant = snapshot.messages.last(where: { $0.role == .assistant })?.content ?? ""
-                built = PromptComposer.continueFragmentMessages(
+                history = PromptComposer.llmMessages(
+                    from: snapshot.messages,
+                    reasoningPolicy: reasoningPolicy
+                )
+                built = PromptComposer.writingMessages(
                     assembly: assembly,
                     history: history,
-                    fragment: lastAssistant
+                    userInstruction: PromptLibrary.continueLatestBubbleInstruction
                 )
             }
         case .regenerate(let index):
             let prefix = index > 0
                 ? Array(snapshot.messages[..<min(index, snapshot.messages.count)])
                 : []
-            var regenHistory = PromptComposer.llmMessages(from: prefix)
+            var regenHistory = PromptComposer.llmMessages(
+                from: prefix,
+                reasoningPolicy: reasoningPolicy
+            )
             if let last = regenHistory.last, last.role == "assistant" {
                 regenHistory.removeLast()
                 built = PromptComposer.continueFragmentMessages(
@@ -152,11 +244,121 @@ enum WriterPromptBuilder {
             checkpoint: checkpoint
         )
         try checkpoint()
+        let finalMessages = trimmed.messages
         return WriterPreparedPrompt(
-            messages: trimmed.messages,
+            messages: finalMessages,
             sourceIds: assembly.sourceIds,
             omittedHistoryMessages: trimmed.omitted,
-            estimatedInputTokens: TokenEstimator.estimate(messages: trimmed.messages)
+            estimatedInputTokens: TokenEstimator.estimate(messages: finalMessages),
+            matchedCharacterIDs: dynamicSelection.matchedCharacterIDs,
+            matchedEventIDs: dynamicSelection.matchedEventIDs,
+            matchedWorldbookIDs: dynamicSelection.matchedWorldbookIDs
+        )
+    }
+
+    private static func buildWithNarrativeOrchestrator(
+        _ snapshot: WriterPromptSnapshot,
+        workspace: NarrativeWorkspace,
+        checkpoint: () throws -> Void
+    ) rethrows -> WriterPreparedPrompt {
+        try checkpoint()
+        let reasoningPolicy = snapshot.settings.reasoningContextPolicy
+        let tailTier: ManuscriptTailTier = snapshot.bodyPromptSendWhole
+            ? .long
+            : ManuscriptTailTier.from(codePoints: snapshot.bodyPromptTailCodePoints)
+        let tailCodePointOverride: Int?
+        if case .tail(let explicitCount) = snapshot.explicitBodyRange {
+            tailCodePointOverride = max(256, explicitCount)
+        } else {
+            tailCodePointOverride = nil
+        }
+        let enableTools = snapshot.enableReadOnlyTools
+            ?? NarrativeReadTools.supportsNativeTools(provider: snapshot.settings.activeProvider)
+
+        var history: [LLMMessage]
+        let userInstruction: String?
+        var continuationFragment: String?
+
+        switch snapshot.action {
+        case .send(let instruction):
+            history = PromptComposer.llmMessages(
+                from: snapshot.messages,
+                reasoningPolicy: reasoningPolicy
+            )
+            userInstruction = instruction
+        case .continueWriting:
+            if let last = snapshot.messages.last,
+               last.role == .assistant,
+               last.contextMode == .normal {
+                history = PromptComposer.llmMessages(
+                    from: snapshot.messages.dropLast(),
+                    reasoningPolicy: reasoningPolicy
+                )
+                continuationFragment = last.content
+                userInstruction = nil
+            } else {
+                history = PromptComposer.llmMessages(
+                    from: snapshot.messages,
+                    reasoningPolicy: reasoningPolicy
+                )
+                userInstruction = PromptLibrary.continueLatestBubbleInstruction
+            }
+        case .regenerate(let index):
+            let prefix = index > 0
+                ? Array(snapshot.messages[..<min(index, snapshot.messages.count)])
+                : []
+            var regenHistory = PromptComposer.llmMessages(
+                from: prefix,
+                reasoningPolicy: reasoningPolicy
+            )
+            if let last = regenHistory.last, last.role == "assistant" {
+                regenHistory.removeLast()
+                continuationFragment = last.content
+            }
+            history = regenHistory
+            userInstruction = nil
+        }
+
+        try checkpoint()
+        let orchestrated = NarrativeContextOrchestrator.compose(
+            workspace: workspace,
+            manuscript: snapshot.manuscript,
+            history: history,
+            userInstruction: userInstruction,
+            settings: snapshot.settings,
+            enabledUniverseEntryIDs: snapshot.enabledUniverseEntryIDs,
+            continuationAnchor: snapshot.continuationAnchor,
+            sceneBoundaryOffset: snapshot.sceneBoundaryOffset,
+            tailTier: tailTier,
+            tailCodePointLimitOverride: tailCodePointOverride,
+            inputBudget: snapshot.inputBudget,
+            enableTools: enableTools,
+            povCharacterID: workspace.activePOVCharacterID,
+            bm25Index: snapshot.bm25Index
+        )
+        try checkpoint()
+
+        var finalMessages = orchestrated.messages
+        if let fragment = continuationFragment, !fragment.isEmpty {
+            finalMessages.append(.assistant(PromptComposer.codePointTail(fragment, limit: 2_000)))
+            finalMessages.append(.user(PromptLibrary.continueLastFragmentInstruction))
+        }
+
+        var sourceIDs = ["narrative:frozen-prefix", "narrative:query-cone"]
+        if orchestrated.usedFallbackBM25 {
+            sourceIDs.append("narrative:fallback-bm25")
+        }
+        return WriterPreparedPrompt(
+            messages: finalMessages,
+            sourceIds: sourceIDs,
+            omittedHistoryMessages: 0,
+            estimatedInputTokens: TokenEstimator.estimate(messages: finalMessages),
+            matchedCharacterIDs: orchestrated.onStageEntityIDs,
+            matchedEventIDs: [],
+            matchedWorldbookIDs: [],
+            tools: orchestrated.tools,
+            updatedReFoldBoundary: orchestrated.updatedReFoldBoundary,
+            toolHistory: orchestrated.tools.isEmpty ? [] : history
         )
     }
 
@@ -169,23 +371,48 @@ enum WriterPromptBuilder {
         try Task.checkCancellation()
 
         // 预算基数基于实际待发送正文片段计算，避免全量正文干扰裁剪口径。
-        let body = effectiveBody(snapshot)
+        let baselineTailText: String
+        if snapshot.narrativeWorkspace != nil {
+            let tailTier: ManuscriptTailTier = snapshot.bodyPromptSendWhole
+                ? .long
+                : ManuscriptTailTier.from(codePoints: snapshot.bodyPromptTailCodePoints)
+            let overrideCount: Int?
+            if case .tail(let explicitCount) = snapshot.explicitBodyRange {
+                overrideCount = max(256, explicitCount)
+            } else {
+                overrideCount = nil
+            }
+            baselineTailText = NarrativeContextOrchestrator.effectiveTailText(
+                manuscript: snapshot.manuscript,
+                continuationAnchor: snapshot.continuationAnchor,
+                sceneBoundaryOffset: snapshot.sceneBoundaryOffset,
+                tailTier: tailTier,
+                tailCodePointLimitOverride: overrideCount
+            ).tailText
+        } else {
+            baselineTailText = effectiveBody(snapshot).text
+        }
+
         let excess = preparedFull.estimatedInputTokens - snapshot.inputBudget
         let manuscriptBudget = max(
-            512,
-            TokenEstimator.estimate(body.text) - max(excess, 0)
+            256,
+            TokenEstimator.estimate(baselineTailText) - max(excess, 0)
         )
         let trimmed = try WriterBudgeting.trimTail(
-            body.text,
+            baselineTailText,
             toTokens: manuscriptBudget
         )
         try Task.checkCancellation()
-        guard !trimmed.isEmpty, trimmed != body.text else {
+        guard !trimmed.isEmpty, trimmed != baselineTailText else {
             return .cannotTrim
         }
 
         var next = snapshot
         next.manuscript = trimmed
+        if next.narrativeWorkspace != nil {
+            next.continuationAnchor = nil
+            next.sceneBoundaryOffset = nil
+        }
         next.explicitBodyRange = .tail(count: trimmed.unicodeScalars.count)
         let prepared = try prepareCancellable(next)
         try Task.checkCancellation()
@@ -207,16 +434,37 @@ enum WriterPromptBuilder {
             return (snapshot.manuscript, snapshot.explicitBodyRange)
         }
         let whole = snapshot.manuscript
+        let prefix: String
+        let baseRange: PromptLibrary.BodyRange
         if let anchor = snapshot.continuationAnchor,
            anchor > 0, anchor <= (whole as NSString).length {
-            let prefix = (whole as NSString).substring(to: anchor)
-            return (prefix, .anchorPrefix(count: prefix.count))
+            prefix = (whole as NSString).substring(to: anchor)
+            baseRange = .anchorPrefix(count: prefix.count)
+        } else {
+            prefix = whole
+            baseRange = .full
         }
-        if snapshot.bodyPromptSendWhole {
-            return (whole, .full)
+
+        let nsPrefix = prefix as NSString
+        let scopedText: String
+        if let boundary = snapshot.sceneBoundaryOffset, boundary > 0 {
+            if boundary >= nsPrefix.length {
+                return ("", .tail(count: 0))
+            }
+            let safeStart = nsPrefix.rangeOfComposedCharacterSequence(at: boundary).location
+            scopedText = nsPrefix.substring(from: safeStart)
+        } else {
+            scopedText = prefix
+        }
+
+        if snapshot.bodyPromptSendWhole || baseRange != .full {
+            let finalRange: PromptLibrary.BodyRange = (scopedText == prefix)
+                ? baseRange
+                : .tail(count: scopedText.count)
+            return (scopedText, finalRange)
         }
         let limit = max(256, snapshot.bodyPromptTailCodePoints)
-        return (PromptComposer.codePointTail(whole, limit: limit), .tail(count: limit))
+        return (PromptComposer.codePointTail(scopedText, limit: limit), .tail(count: limit))
     }
 
     // MARK: - 历史

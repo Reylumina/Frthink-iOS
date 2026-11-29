@@ -70,14 +70,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/Payload"
           cp -R "$APP" "$RUNNER_TEMP/Payload/"
           cd "$RUNNER_TEMP"
-          /usr/bin/zip -qry Frthink-unsigned.ipa Payload
-          ls -lh Frthink-unsigned.ipa
+          /usr/bin/zip -qry Trama-unsigned.ipa Payload
+          ls -lh Trama-unsigned.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Frthink-unsigned-ipa
-          path: ${{ runner.temp }}/Frthink-unsigned.ipa
+          name: Trama-unsigned-ipa
+          path: ${{ runner.temp }}/Trama-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
 
