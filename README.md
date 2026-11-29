@@ -102,3 +102,7 @@ GitHub Actions 工作流（[`.github/workflows/ios.yml`](.github/workflows/ios.y
 | 原版署名 | `Power by Fr33` |
 
 原版设置页中的版本行和 `Power by Fr33` 署名行在 Trama 中原样保留。
+
+## 许可证
+
+本仓库的原创 iOS 代码与文档基于 [MIT License](LICENSE) 开源；原 Android 应用 Frthink 及原版提示词的版权归原作者 Fr33 所有。
