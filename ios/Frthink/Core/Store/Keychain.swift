@@ -6,7 +6,7 @@ import Security
 /// Android 端将凭据保存在 DataStore（`deepseek_api_key` 等键）；
 /// iOS 端统一使用 Keychain 安全存储，避免明文持久化在沙盒文件中。
 enum Keychain {
-    private static let service = "com.frthink.app.apikey"
+    private static let service = "com.reylumina.trama.apikey"
 
     @discardableResult
     static func set(_ value: String, for account: String) -> Bool {
@@ -36,7 +36,7 @@ enum Keychain {
     // MARK: - 书稿加密主密钥
 
     /// 与 API Key 使用独立的 service 隔离命名空间，避免凭据维护操作影响书稿密钥。
-    private static let payloadService = "com.frthink.app.payload"
+    private static let payloadService = "com.reylumina.trama.payload"
     private static let payloadAccount = "master"
 
     enum PayloadKeyStatus {

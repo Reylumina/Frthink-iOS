@@ -32,7 +32,7 @@ targets:
       - path: Frthink
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.frthink.app
+        PRODUCT_BUNDLE_IDENTIFIER: com.reylumina.trama
         PRODUCT_NAME: Frthink
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Info.plist
