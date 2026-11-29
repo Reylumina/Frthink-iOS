@@ -62,13 +62,13 @@ Trama 在保留原版创作流、提示词体系与 `.frthink` 存档兼容的�
 
 在设置页配置服务地址与模型。API Key 保存在 iOS 系统 Keychain 中，不写入普通文件或备份存档。支持服务端返回用量（含 Prompt Cache 命中统计）与本地单遍 $O(N)$ 估算结合的 Token 统计与动态上下文预算管理。任务模型按职责拆分为「翻译模型」与「世界更新模型」（统一负责后台状态抽取、档案提取与长期规则归纳）；提示词管理分为「全局写作基准」（全局预设、去 AI 味规则、技能）、「单书规则」（仿写模板、写作规则）与「长期规则摘要」三层。
 
-| 供应方 | 默认地址 | 说明 |
-|---|---|---|
-| DeepSeek | `https://api.deepseek.com` | 支持 `deepseek-chat` / `deepseek-reasoner`、原生思维链分流与 `prompt_cache_hit_tokens` 观测 |
-| Anthropic | `https://api.anthropic.com` | 原生 `/v1/messages` 协议，支持 Extended Thinking、Prompt Caching 与 `cache_read_input_tokens` 观测 |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | 原生 REST 协议，支持 `thinkingConfig`、工具调用、显式 `cachedContents`（自动回退隐式缓存）与 `cachedContentTokenCount` 观测 |
-| OpenRouter | `https://openrouter.ai/api/v1` | 支持统一 `reasoning` 参数、可选 `min_p` 采样参数透传与 `cached_tokens` 观测 |
-| OpenAI 兼容 | 自定义或内置预设 | 内置 Kimi、GLM、Qwen、豆包、混元、MiniMax、OpenCode Go、Ollama Cloud、Grok、Mistral 等预设，支持 `cached_tokens` 观测 |
+| 供应方 | 默认地址 | 默认模型（截至 2026-11-14） | 说明 |
+|---|---|---|---|
+| DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | 支持原生思维链分流与 `prompt_cache_hit_tokens` 观测（1M 上下文） |
+| Claude（Anthropic） | `https://api.anthropic.com` | `claude-sonnet-5-5` | 原生 `/v1/messages` 协议，支持 Extended Thinking、Prompt Caching 与 `cache_read_input_tokens` 观测 |
+| Gemini（Google） | `https://generativelanguage.googleapis.com` | `gemini-4-argon` | 原生 `/v1beta` REST 协议，支持 `thinkingConfig`、工具调用、显式 `cachedContents`（自动回退隐式缓存）与 `cachedContentTokenCount` 观测 |
+| OpenRouter | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1017` | 支持统一 `reasoning` 参数、可选 `min_p` 采样参数透传与 `cached_tokens` 观测 |
+| OpenAI 兼容 | 自定义或内置预设 | 自定义（`OpenCode Go` 默认 `deepseek-v4.1-flash`） | 内置 OpenAI、Kimi（Moonshot）、智谱 Z.ai、通义千问（DashScope）、MiniMax、腾讯混元、Grok（xAI）、Ollama Cloud、OpenCode Go、Command Code、OpenDesign 预设，支持 `cached_tokens` 观测 |
 
 ## 5. 数据与存储
 
@@ -84,7 +84,7 @@ Trama 在保留原版创作流、提示词体系与 `.frthink` 存档兼容的�
 ### 编译
 
 ```bash
-git clone -b loom https://github.com/Reylumina/Frthink-iOS.git
+git clone -b trama https://github.com/Reylumina/Frthink-iOS.git
 cd Frthink-iOS
 
 xcodebuild -project ios/Frthink.xcodeproj -scheme Frthink \
