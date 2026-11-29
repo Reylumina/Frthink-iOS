@@ -73,6 +73,7 @@ final class ProjectSession {
     @ObservationIgnored private(set) var bodyBlocks: [BodyBlock]?
     @ObservationIgnored private(set) var bodyPageCount = 0
     @ObservationIgnored private(set) var bodyUTF16Length = 0
+    @ObservationIgnored private(set) var bodyPageStartOffsets: [Int] = []
 
     /// 编辑器窗口状态：仅保留正文末尾指定页数，起止均对齐分页边界。
     /// 避免编辑与保存时将全量文本加载至内存。
@@ -127,7 +128,9 @@ final class ProjectSession {
         }
         let pageSize = meta.pageSize ?? FileStore.bodyPageSize
         let startPage = max(0, pageCount - 2)
-        let start = startPage * pageSize
+        let start = (meta.pageStartOffsets?.indices.contains(startPage) == true)
+            ? meta.pageStartOffsets![startPage]
+            : startPage * pageSize
         guard let text = loadBodyPageRange(startPage..<pageCount) else {
             loadManuscriptIfNeeded()
             return
@@ -268,6 +271,7 @@ final class ProjectSession {
         self.bodyBlocks = meta?.blocks
         self.bodyPageCount = meta?.pageCount ?? 0
         self.bodyUTF16Length = meta?.utf16Length ?? project.bodyUTF16Length ?? 0
+        self.bodyPageStartOffsets = meta?.pageStartOffsets ?? []
         if payload.manuscript.isEmpty, let meta {
             self.manuscriptCharacterCount = meta.characterCount
             self.project.bodyCharacterCount = meta.characterCount
@@ -612,6 +616,7 @@ final class ProjectSession {
             bodyBlocks = savedMeta.blocks
             bodyPageCount = savedMeta.pageCount ?? 0
             bodyUTF16Length = savedMeta.utf16Length
+            bodyPageStartOffsets = savedMeta.pageStartOffsets ?? []
             manuscriptCharacterCount = savedMeta.characterCount
         }
         saveInFlight = false
@@ -1008,10 +1013,12 @@ final class ProjectSession {
             bodyBlocks = meta.blocks
             bodyPageCount = meta.pageCount ?? 0
             bodyUTF16Length = meta.utf16Length
+            bodyPageStartOffsets = meta.pageStartOffsets ?? []
             manuscriptCharacterCount = meta.characterCount
         } else {
             bodyBlocks = nil
             bodyPageCount = 0
+            bodyPageStartOffsets = []
             bodyUTF16Length = (payload.manuscript as NSString).length
             manuscriptCharacterCount = payload.manuscript.count
         }
