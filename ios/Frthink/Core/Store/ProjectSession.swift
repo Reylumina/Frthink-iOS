@@ -95,7 +95,7 @@ final class ProjectSession {
     /// 避免编辑与保存时将全量文本加载至内存。
     @ObservationIgnored var editorWindow: EditorWindowState?
 
-    private struct EditorWindowState {
+    struct EditorWindowState {
         var startPage: Int
         var start: Int
         var text: String
