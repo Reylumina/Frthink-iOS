@@ -2,7 +2,7 @@
 
 本文档记录 `App/`、`Core/` 与 `Features/` 各层之间的模块边界及核心公开接口。
 
-目标：iOS 17.0+，Xcode 26（Swift 5 语言模式），无任何第三方依赖，纯 SwiftUI。
+目标：iOS 18.0+（`main` 兼容分支为 iOS 17.0+），Xcode 16+（Swift 5 语言模式），无任何第三方依赖，纯 SwiftUI。
 
 ## 工程结构
 
@@ -10,10 +10,10 @@
 ios/
   Frthink.xcodeproj/          # 由 PBXFileSystemSynchronizedRootGroup 自动同步文件
   Frthink/
-    App/                      # 应用入口、根导航、演示数据与运行时自检（SelfCheck）
+    App/                      # 应用入口、根导航、演示数据与运行时自检（SelfCheck*.swift / NarrativeSelfCheck*.swift）
       FrthinkApp.swift
       RootView.swift
-      ProjectWorkspaceView.swift
+      Overlays.swift
     Core/                     # 核心模型、持久化、存档、LLM 协议、提示词、叙事引擎与设计组件
       Archive.swift / ArchiveSnapshot.swift / ArchiveRestore.swift
       FrthinkGzip.swift / FrthinkArchiveError.swift
@@ -95,7 +95,7 @@ struct AppSettings                 // providers[], activeProviderID, corpusEnabl
     func beginAssistantMessage(model: String?) -> ChatMessage
     func appendDelta(_ text: String, to messageID: String)
     func finishAssistantMessage(_ messageID: String, model: String?)
-    func removeMessage(_ messageID: String)
+    func deleteMessage(_ messageID: String)
     func addVariant(to messageID: String)              // 重新生成
     func selectVariant(_ variant: Int, for messageID: String)
     func rollbackToMessage(_ messageID: String)        // 回退并清除该消息之后的所有历史消息
@@ -152,7 +152,7 @@ do {
     session.finishAssistantMessage(message.id, model: provider.model)
 } catch {
     store.errorMessage = error.localizedDescription
-    session.removeMessage(message.id)
+    session.deleteMessage(message.id)
 }
 ```
 
