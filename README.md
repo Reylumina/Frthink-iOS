@@ -1,6 +1,6 @@
 # Trama
 
-[![Platform](https://img.shields.io/badge/Platform-iOS_17.0%2B-black?style=flat-square&logo=apple)](https://developer.apple.com/ios/)
+[![Platform](https://img.shields.io/badge/Platform-iOS_18.0%2B-black?style=flat-square&logo=apple)](https://developer.apple.com/ios/)
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://swift.org)
 [![iOS Build](https://github.com/Reylumina/Frthink-iOS/actions/workflows/ios.yml/badge.svg)](https://github.com/Reylumina/Frthink-iOS/actions/workflows/ios.yml)
 
@@ -78,7 +78,7 @@ Trama 在保留原版创作流、提示词体系与 `.frthink` 存档兼容的�
 ## 6. 构建与安装
 
 ### 环境要求
-- iOS 17.0 及以上（iOS 26 及以上启用原生 Liquid Glass 材质，iOS 17–25 使用系统毛玻璃材质）
+- iOS 18.0 及以上（iOS 26 及以上启用原生 Liquid Glass 材质，iOS 18–25 使用系统毛玻璃材质）
 - Xcode 16.0 及以上，无第三方依赖
 
 ### 编译

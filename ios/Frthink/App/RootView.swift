@@ -45,46 +45,46 @@ struct RootView: View {
         @Bindable var store = store
 
         TabView(selection: $destination) {
-            tabStack(activeProject?.title ?? "创作") {
-                composeScreen
-            } toolbar: {
-                projectToolbar
+            Tab(AppDestination.compose.rawValue, systemImage: AppDestination.compose.symbol, value: .compose) {
+                tabStack(activeProject?.title ?? "创作") {
+                    composeScreen
+                } toolbar: {
+                    projectToolbar
+                }
             }
-            .tabItem { Label(AppDestination.compose.rawValue, systemImage: AppDestination.compose.symbol) }
-            .tag(AppDestination.compose)
 
-            tabStack(activeProject?.title ?? "阅读") {
-                readerScreen
-            } toolbar: {
-                projectToolbar
-                translationToolbarItem
+            Tab(AppDestination.reader.rawValue, systemImage: AppDestination.reader.symbol, value: .reader) {
+                tabStack(activeProject?.title ?? "阅读") {
+                    readerScreen
+                } toolbar: {
+                    projectToolbar
+                    translationToolbarItem
+                }
+                .sheet(isPresented: $translationVisible) {
+                    translationSheet
+                }
             }
-            .sheet(isPresented: $translationVisible) {
-                translationSheet
-            }
-            .tabItem { Label(AppDestination.reader.rawValue, systemImage: AppDestination.reader.symbol) }
-            .tag(AppDestination.reader)
 
-            tabStack("世界") {
-                worldScreen
-            } toolbar: {
-                projectToolbar
+            Tab(AppDestination.world.rawValue, systemImage: AppDestination.world.symbol, value: .world) {
+                tabStack("世界") {
+                    worldScreen
+                } toolbar: {
+                    projectToolbar
+                }
             }
-            .tabItem { Label(AppDestination.world.rawValue, systemImage: AppDestination.world.symbol) }
-            .tag(AppDestination.world)
 
-            tabStack("宇宙") {
-                UniversePane(store: store, session: session)
-                    .id(session?.project.id ?? "universe-no-book")
+            Tab(AppDestination.universe.rawValue, systemImage: AppDestination.universe.symbol, value: .universe) {
+                tabStack("宇宙") {
+                    UniversePane(store: store, session: session)
+                        .id(session?.project.id ?? "universe-no-book")
+                }
             }
-            .tabItem { Label(AppDestination.universe.rawValue, systemImage: AppDestination.universe.symbol) }
-            .tag(AppDestination.universe)
 
             // SettingsView 自带 NavigationStack（它内部用 NavigationLink 进二级页），
             // 这里不能再套一层，否则出现双重导航栏。
-            SettingsView(store: store)
-                .tabItem { Label(AppDestination.settings.rawValue, systemImage: AppDestination.settings.symbol) }
-                .tag(AppDestination.settings)
+            Tab(AppDestination.settings.rawValue, systemImage: AppDestination.settings.symbol, value: .settings) {
+                SettingsView(store: store)
+            }
         }
         .tint(Theme.accent)
         .minimizeTabBarOnScroll()

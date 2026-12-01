@@ -147,10 +147,7 @@ enum AppTone {
 
     /// 胶囊里的文字色：比色相本身更靠近正文色，保证小字对比度。
     var pillText: Color {
-        if #available(iOS 18.0, *) {
-            return color.mix(with: .primary, by: 0.35)
-        }
-        return color
+        color.mix(with: .primary, by: 0.35)
     }
 
     var color: Color {

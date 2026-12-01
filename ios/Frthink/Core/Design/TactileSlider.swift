@@ -64,67 +64,71 @@ struct TactileSlider: View {
         return Int(((clampedValue - range.lowerBound) / step).rounded())
     }
 
+    @State private var controlWidth: CGFloat = 0
+
     var body: some View {
-        GeometryReader { proxy in
-            let horizontalInset = thumbActiveDiameter / 2
-            let trackWidth = max(1, proxy.size.width - horizontalInset * 2)
-            let activeTrackHeight = isDragging ? trackActiveHeight : trackRestHeight
-            let thumbDiameter = isDragging ? thumbActiveDiameter : thumbRestDiameter
-            let thumbCenterX = horizontalInset + trackWidth * progress
-            let fillWidth = max(activeTrackHeight, trackWidth * progress + activeTrackHeight / 2)
+        let horizontalInset = thumbActiveDiameter / 2
+        let trackWidth = max(1, controlWidth - horizontalInset * 2)
+        let activeTrackHeight = isDragging ? trackActiveHeight : trackRestHeight
+        let thumbDiameter = isDragging ? thumbActiveDiameter : thumbRestDiameter
+        let thumbCenterX = horizontalInset + trackWidth * progress
+        let fillWidth = max(activeTrackHeight, trackWidth * progress + activeTrackHeight / 2)
 
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Theme.field)
-                    .frame(width: trackWidth, height: activeTrackHeight)
-                    .offset(x: horizontalInset)
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(Theme.field)
+                .frame(width: trackWidth, height: activeTrackHeight)
+                .offset(x: horizontalInset)
 
-                Capsule()
-                    .fill(Theme.accent)
-                    .frame(width: min(trackWidth, fillWidth), height: activeTrackHeight)
-                    .offset(x: horizontalInset)
+            Capsule()
+                .fill(Theme.accent)
+                .frame(width: min(trackWidth, fillWidth), height: activeTrackHeight)
+                .offset(x: horizontalInset)
 
-                if showTicks, let tickCount = discreteStepCount, tickCount > 1 {
-                    let dotDiameter: CGFloat = 3
-                    ForEach(0..<tickCount, id: \.self) { idx in
-                        let ratio = Double(idx) / Double(tickCount - 1)
-                        let dotX = horizontalInset + trackWidth * ratio - dotDiameter / 2
-                        let filled = ratio <= progress + 0.0001
-                        Circle()
-                            .fill(filled ? Theme.onAccent : Theme.separator)
-                            .frame(width: dotDiameter, height: dotDiameter)
-                            .offset(x: dotX)
+            if showTicks, let tickCount = discreteStepCount, tickCount > 1 {
+                let dotDiameter: CGFloat = 3
+                ForEach(0..<tickCount, id: \.self) { idx in
+                    let ratio = Double(idx) / Double(tickCount - 1)
+                    let dotX = horizontalInset + trackWidth * ratio - dotDiameter / 2
+                    let filled = ratio <= progress + 0.0001
+                    Circle()
+                        .fill(filled ? Theme.onAccent : Theme.separator)
+                        .frame(width: dotDiameter, height: dotDiameter)
+                        .offset(x: dotX)
+                }
+            }
+
+            Circle()
+                .fill(Theme.pageBackgroundColor)
+                .overlay {
+                    Circle()
+                        .strokeBorder(Theme.accent, lineWidth: isDragging ? 3 : 2.5)
+                }
+                .frame(width: thumbDiameter, height: thumbDiameter)
+                .offset(x: thumbCenterX - thumbDiameter / 2)
+        }
+        .frame(maxWidth: .infinity, height: sliderHeight, alignment: .leading)
+        .contentShape(Rectangle())
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            controlWidth = newWidth
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .updating($isDragging) { _, state, _ in
+                    state = true
+                }
+                .onChanged { gesture in
+                    let rawFraction = (gesture.location.x - horizontalInset) / trackWidth
+                    let bounded = min(max(rawFraction, 0), 1)
+                    let rawValue = range.lowerBound + bounded * span
+                    let nextValue = snappedValue(rawValue)
+                    if abs(nextValue - value) > 0.000001 {
+                        value = nextValue
                     }
                 }
-
-                Circle()
-                    .fill(Theme.pageBackgroundColor)
-                    .overlay {
-                        Circle()
-                            .strokeBorder(Theme.accent, lineWidth: isDragging ? 3 : 2.5)
-                    }
-                    .frame(width: thumbDiameter, height: thumbDiameter)
-                    .offset(x: thumbCenterX - thumbDiameter / 2)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($isDragging) { _, state, _ in
-                        state = true
-                    }
-                    .onChanged { gesture in
-                        let rawFraction = (gesture.location.x - horizontalInset) / trackWidth
-                        let bounded = min(max(rawFraction, 0), 1)
-                        let rawValue = range.lowerBound + bounded * span
-                        let nextValue = snappedValue(rawValue)
-                        if abs(nextValue - value) > 0.000001 {
-                            value = nextValue
-                        }
-                    }
-            )
-        }
-        .frame(height: sliderHeight)
+        )
         .animation(Theme.motion(Theme.motionSelection, reduceMotion: reduceMotion), value: isDragging)
         .animation(Theme.motion(Theme.motionSelection, reduceMotion: reduceMotion), value: clampedValue)
         .sensoryFeedback(.selection, trigger: currentStepIndex) { _, _ in
