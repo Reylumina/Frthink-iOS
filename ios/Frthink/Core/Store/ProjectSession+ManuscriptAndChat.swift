@@ -134,7 +134,7 @@ extension ProjectSession {
             workspace.anchorIndex.adjustForEdit(
                 range: NSRange(location: globalPrefix, length: oldEditLength),
                 replacementUTF16Length: newEditLength,
-                updatedText: baseOffset == 0 ? newText : nil,
+                updatedText: baseOffset == 0 ? newText : "",
                 knownEntities: Array(workspace.currentState().entityPages.values)
             )
             workspaceChanged = true

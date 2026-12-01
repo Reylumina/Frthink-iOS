@@ -373,7 +373,7 @@ struct FileStore {
     }
 
     /// 页边界不能切在代理对中间。
-    private static func pageRanges(_ text: String) -> [NSRange] {
+    static func pageRanges(_ text: String) -> [NSRange] {
         let ns = text as NSString
         var ranges: [NSRange] = []
         var location = 0
