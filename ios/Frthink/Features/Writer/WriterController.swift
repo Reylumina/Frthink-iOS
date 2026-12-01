@@ -43,12 +43,12 @@ final class WriterController {
     private(set) var isPreparing = false
 
     /// 准备阶段的 Task；点停止或切页时取消。
-    private var prepareTask: Task<Void, Never>?
+    @ObservationIgnored private var prepareTask: Task<Void, Never>?
     /// 后台组装任务句柄；取消操作显式触发该句柄以防止旧任务并发运行。
-    private var prepareAssemblyTask: Task<WriterPromptRetryResult, Error>?
+    @ObservationIgnored private var prepareAssemblyTask: Task<WriterPromptRetryResult, Error>?
     /// 每次开始准备 +1。旧任务晚一步收尾时靠它认出自己已经过期，
     /// 不去改新一轮的 `isPreparing` / `prepareTask`。
-    private var prepareGeneration = 0
+    @ObservationIgnored private var prepareGeneration = 0
 
     /// 非 nil 时弹上下文预算提示；由视图观察后弹 alert。
     private(set) var budgetAlert: BudgetAlert?
@@ -64,23 +64,23 @@ final class WriterController {
 
     // MARK: - 内部状态
 
-    private var task: Task<Void, Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
     /// 还没写进 session 的增量。攒着，按 `flushInterval` 批量落。
-    private var pendingDelta = ""
+    @ObservationIgnored private var pendingDelta = ""
     /// 自动摘要的后台任务；停止或切书时要能取消。
-    private var summaryTask: Task<Void, Never>?
-    private var reasoningBuffer = ""
-    private var reasoningBufferCharacterCount = 0
-    private var flushTask: Task<Void, Never>?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var reasoningBuffer = ""
+    @ObservationIgnored private var reasoningBufferCharacterCount = 0
+    @ObservationIgnored private var flushTask: Task<Void, Never>?
     /// 还没显示到气泡上的增量。按 `displayInterval` 刷新，避免一个 token 一帧。
-    private var displayBuffer = ""
+    @ObservationIgnored private var displayBuffer = ""
     /// `displayBuffer` 的字符数，增量维护。
-    private var displayCharacterCount = 0
-    private var displayTask: Task<Void, Never>?
+    @ObservationIgnored private var displayCharacterCount = 0
+    @ObservationIgnored private var displayTask: Task<Void, Never>?
     /// 切后台后向系统申请的额外执行时间；生成结束或过期时归还。
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// 系统收回后台时间：收尾时把消息标成中断。
-    private var backgroundExpired = false
+    @ObservationIgnored private var backgroundExpired = false
     /// 落盘间隔：只为防崩溃丢字，不驱动界面。
     private let flushInterval: Duration = .seconds(3)
 
@@ -225,6 +225,7 @@ final class WriterController {
 
     /// 停止：准备阶段取消组装，生成阶段取消流。
     func stop() {
+        summaryTask?.cancel()
         if isPreparing {
             prepareGeneration &+= 1
             prepareTask?.cancel()
@@ -237,7 +238,6 @@ final class WriterController {
             // 否则会和气泡里的同一句话重复。
             return
         }
-        summaryTask?.cancel()
         guard isGenerating else { return }
         stopRequested = true
         task?.cancel()
@@ -919,11 +919,15 @@ final class WriterController {
         backgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "Frthink.Generate"
         ) { [weak self] in
-            Task { @MainActor in
-                guard let self, self.isGenerating else { return }
-                // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
-                self.backgroundExpired = true
-                self.stop()
+            // UIKit 在主线程同步调用过期回调，回调返回前必须同步归还 backgroundTask。
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.isGenerating {
+                    // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
+                    self.backgroundExpired = true
+                    self.stop()
+                }
+                self.endBackgroundTask()
             }
         }
     }

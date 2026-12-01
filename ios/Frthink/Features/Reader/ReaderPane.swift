@@ -655,6 +655,7 @@ struct ReaderPane: View {
     }
 }
 
+@MainActor
 @Observable
 private final class ReaderPositionState {
     var anchorOffset = 0

@@ -87,9 +87,9 @@ final class ArchiveImportController {
     private(set) var pendingFullRestore: FrthinkArchive.FullBackupPayload?
 
     /// 导入前书架中已有项目 ID 集合，用于判断本次操作属于新增还是覆盖。
-    private var existingIDs: Set<String> = []
+    @ObservationIgnored private var existingIDs: Set<String> = []
     /// 当前磁盘读写任务；用户退出导入页面时取消，防止后台继续写入。
-    private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var runTask: Task<Void, Never>?
 
     init(store: AppStore) {
         self.store = store

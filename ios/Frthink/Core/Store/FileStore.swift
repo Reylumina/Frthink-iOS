@@ -554,16 +554,7 @@ struct FileStore {
                 to: bodyPageURL(projectID, index: startPage + offset)
             )
         }
-        // 删掉上次多出来的页。
         let totalPageCount = startPage + ranges.count
-        let existing = (try? FileManager.default.contentsOfDirectory(
-            atPath: directory.path
-        )) ?? []
-        for name in existing {
-            guard let page = Int(name.prefix(4)), page >= totalPageCount else { continue }
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
-        }
-
         let meta = BodyMeta(
             characterCount: totalCharacterCount,
             utf16Length: totalUTF16Length,
@@ -573,10 +564,18 @@ struct FileStore {
             pageCount: totalPageCount,
             pageStartOffsets: pageStartOffsets
         )
+        // 先写新元数据再删多余尾页，避免删页后崩溃导致旧元数据指向缺失页。
         try writeEncrypted(
             try encoder.encode(meta),
             to: file("body.meta.json", in: projectID)
         )
+        let existing = (try? FileManager.default.contentsOfDirectory(
+            atPath: directory.path
+        )) ?? []
+        for name in existing {
+            guard let page = Int(name.prefix(4)), page >= totalPageCount else { continue }
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
         // 元数据写成功后再删旧单文件，迁移失败还能回退。
         try? FileManager.default.removeItem(at: file("body.json", in: projectID))
     }

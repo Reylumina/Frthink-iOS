@@ -55,8 +55,13 @@ struct WorldPane: View {
     @State private var busy: WorldBusy? = nil
     @State private var progressText = ""
     @State private var statusMessage: String? = nil
+    private struct RawResponseItem: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
     @State private var lastRawResponse: String? = nil
-    @State private var showingRawResponse = false
+    @State private var rawResponseSheet: RawResponseItem? = nil
     @State private var worldTask: Task<Void, Never>?
 
     /// 各分栏只感知自己的任务；全局状态条仍显示当前运行的任务。
@@ -142,8 +147,8 @@ struct WorldPane: View {
         .onDisappear {
             session.scheduleSave()
         }
-        .sheet(isPresented: $showingRawResponse) {
-            WorldRawResponseSheet(text: lastRawResponse ?? "")
+        .sheet(item: $rawResponseSheet) { item in
+            WorldRawResponseSheet(text: item.text)
         }
     }
 
@@ -185,7 +190,9 @@ struct WorldPane: View {
 
     private var rawResponseButton: some View {
         Button {
-            showingRawResponse = true
+            if let text = lastRawResponse {
+                rawResponseSheet = RawResponseItem(text: text)
+            }
         } label: {
             HStack(spacing: Theme.Spacing.s) {
                 Text("查看上一次原始响应")

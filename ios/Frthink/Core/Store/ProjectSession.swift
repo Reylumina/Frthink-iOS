@@ -31,8 +31,10 @@ final class ProjectSession {
     private(set) var manuscriptCharacterCount: Int
 
     private let store: FileStore
-    private var saveTask: Task<Void, Never>?
-    private var sourceSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var sourceSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var sourceSaveInFlight = false
+    @ObservationIgnored private var sourceSaveWaiters: [CheckedContinuation<Void, Never>] = []
     /// 同一时间只允许一次编码/写盘，避免多个编码任务并发抢占 CPU 与内存峰值导致输入或滚动卡顿。
     private enum SaveKind: Equatable {
         /// 只写正文页和 body.meta，payload.json 不动。
@@ -43,7 +45,7 @@ final class ProjectSession {
         case all
     }
 
-    private var saveInFlight = false
+    @ObservationIgnored private var saveInFlight = false
     /// 外部要整体替换磁盘内容（导入覆盖）期间暂停一切保存。
     ///
     /// 仅在 `quiesceSaves()` 中标记：当内存旧数据与磁盘新数据并存时，
@@ -52,13 +54,13 @@ final class ProjectSession {
     /// 等当前写盘结束的调用方（导入覆盖前必须等它落完）。
     @ObservationIgnored private var saveCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     /// 下一次落盘的范围；打字默认只写正文。
-    private var nextSaveKind: SaveKind = .all
+    @ObservationIgnored private var nextSaveKind: SaveKind = .all
     /// 当前写盘结束后要补写的内容；没有就是 nil。
-    private var queuedSaveKind: SaveKind?
+    @ObservationIgnored private var queuedSaveKind: SaveKind?
     /// 章节扫描的防抖任务。
-    private var chapterScanTask: Task<Void, Never>?
+    @ObservationIgnored private var chapterScanTask: Task<Void, Never>?
     /// 章节扫描的代号。后发起的扫描结果才允许写回，避免慢任务覆盖新书。
-    private var chapterScanGeneration = 0
+    @ObservationIgnored private var chapterScanGeneration = 0
     /// 保存代号：replaceLoadedState 递增后，旧后台保存任务不得回写当前会话状态。
     @ObservationIgnored private var saveGeneration = 0
     /// 防抖窗口。正文是边打边存的，2 秒足够合并连续输入，也给背景编码留出空档。
@@ -217,19 +219,27 @@ final class ProjectSession {
         }
     }
 
-    /// 外部需要整本正文时，把窗口拼回全文并退出窗口模式。
+    /// 外部需要整本正文时，只补读窗口之前的分页并拼回全文，避免与 `saveBodyWindow` 争抢磁盘全本读取。
     private func collapseEditorWindow() {
         guard let window = editorWindow else { return }
-        guard let full = store.loadBody(project.id)?.text,
-              (full as NSString).length >= window.start
-        else { return }
-        let prefix = (full as NSString).substring(to: window.start)
-        payload.manuscript = prefix + window.text
+        let prefix: String
+        if window.startPage > 0 {
+            guard let loadedPrefix = loadBodyPageRange(0..<window.startPage) else {
+                isReadOnly = true
+                onSaveError?("正文前序分页读取失败，已切换只读以防止数据覆盖")
+                return
+            }
+            prefix = loadedPrefix
+        } else {
+            prefix = ""
+        }
+        let full = prefix + window.text
+        payload.manuscript = full
         bodyLoaded = true
         bodyDirty = true
         editorWindow = nil
-        lastSavedManuscript = full
-        manuscriptCharacterCount = payload.manuscript.count
+        lastSavedManuscript = nil
+        manuscriptCharacterCount = full.count
         // 退出窗口模式后绑定数据源切回全文，通知 UITextView 重新加载内容。
         manuscriptRevision += 1
         scheduleBodySave()
@@ -391,6 +401,7 @@ final class ProjectSession {
             await waitForSaveCompletion()
             if !saveInFlight { break }
         }
+        await waitForSourceSaveCompletion()
     }
 
     /// 导入覆盖同名书之前调用：停掉挂起保存，等正在进行的写盘结束。
@@ -403,16 +414,37 @@ final class ProjectSession {
         saveTask = nil
         sourceSaveTask?.cancel()
         sourceSaveTask = nil
-        await waitForSaveCompletion()
+        queuedSaveKind = nil
+        savesQuiesced = true
+        while saveInFlight || sourceSaveInFlight {
+            await waitForSaveCompletion()
+            await waitForSourceSaveCompletion()
+        }
         if !isReadOnly, isDirty {
             nextSaveKind = .all
-            flushSave()
-            await waitForSaveCompletion()
+            flushSave(bypassQuiesce: true)
         }
-        savesQuiesced = true
+        while saveInFlight || sourceSaveInFlight {
+            await waitForSaveCompletion()
+            await waitForSourceSaveCompletion()
+        }
         queuedSaveKind = nil
         nextSaveKind = .bodyOnly
         isDirty = false
+    }
+
+    private func waitForSourceSaveCompletion() async {
+        guard sourceSaveInFlight else { return }
+        await withCheckedContinuation { continuation in
+            sourceSaveWaiters.append(continuation)
+        }
+    }
+
+    private func resumeSourceSaveWaiters() {
+        guard !sourceSaveWaiters.isEmpty else { return }
+        let waiters = sourceSaveWaiters
+        sourceSaveWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     private func waitForSaveCompletion() async {
@@ -457,8 +489,8 @@ final class ProjectSession {
         return index / FileStore.bodyPageSize
     }
 
-    private func flushSave() {
-        guard !isReadOnly, !savesQuiesced else { return }
+    private func flushSave(bypassQuiesce: Bool = false) {
+        guard !isReadOnly, (!savesQuiesced || bypassQuiesce) else { return }
         saveTask?.cancel()
         saveTask = nil
 
@@ -630,9 +662,10 @@ final class ProjectSession {
             return
         }
         if savesQuiesced {
-            // 导入正在替换磁盘内容：旧快照不能再写回去。
+            // 静默期若有排队改动，保留 isDirty 交由 quiesceSaves 补写，避免丢弃写盘期间的新编辑。
+            let hadQueued = queuedSaveKind != nil
             queuedSaveKind = nil
-            isDirty = false
+            isDirty = hadQueued
         } else if let queued = queuedSaveKind {
             queuedSaveKind = nil
             nextSaveKind = Self.merge(nextSaveKind, queued)
@@ -644,7 +677,7 @@ final class ProjectSession {
     }
 
     func scheduleSourceSave() {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !savesQuiesced else { return }
         sourceSaveTask?.cancel()
         sourceSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
@@ -654,12 +687,13 @@ final class ProjectSession {
     }
 
     func saveSourceAsync() {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !savesQuiesced else { return }
         sourceSaveTask?.cancel()
         sourceSaveTask = nil
         let snapshot = sourceText
         let projectID = project.id
         let store = self.store
+        sourceSaveInFlight = true
         Task { [weak self] in
             do {
                 try await Task.detached(priority: .utility) {
@@ -668,6 +702,9 @@ final class ProjectSession {
             } catch {
                 self?.onSaveError?("原文保存失败：\(error.localizedDescription)")
             }
+            guard let self else { return }
+            self.sourceSaveInFlight = false
+            self.resumeSourceSaveWaiters()
         }
     }
 
@@ -882,6 +919,9 @@ final class ProjectSession {
     @discardableResult
     func insertIntoManuscript(_ text: String, at offset: Int) -> BodyAppendReceipt {
         loadManuscriptIfNeeded()
+        guard !isReadOnly, editorWindow == nil else {
+            return BodyAppendReceipt(location: max(0, offset), text: "")
+        }
         let ns = payload.manuscript as NSString
         let safe = max(0, min(offset, ns.length))
         payload.manuscript = ns.replacingCharacters(
@@ -908,6 +948,7 @@ final class ProjectSession {
     @discardableResult
     func undoLastBodyAppend() -> BodyAppendReceipt? {
         loadManuscriptIfNeeded()
+        guard !isReadOnly, editorWindow == nil else { return nil }
         guard let receipt = payload.bodyAppendReceipts.popLast() else { return nil }
         let ns = payload.manuscript as NSString
         let start = max(0, min(receipt.location, ns.length))
@@ -988,13 +1029,17 @@ final class ProjectSession {
     func replaceLoadedState(project: Project, fileStore: FileStore) {
         saveTask?.cancel()
         saveTask = nil
+        sourceSaveTask?.cancel()
+        sourceSaveTask = nil
         chapterScanTask?.cancel()
         chapterScanTask = nil
         chapterScanGeneration &+= 1
         saveGeneration &+= 1
         saveInFlight = false
+        sourceSaveInFlight = false
         savesQuiesced = false
         resumeSaveWaiters()
+        resumeSourceSaveWaiters()
         queuedSaveKind = nil
         nextSaveKind = .all
         isReadOnly = false

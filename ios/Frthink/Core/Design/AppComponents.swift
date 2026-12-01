@@ -244,25 +244,6 @@ struct ProviderIcon: View {
     }
 }
 
-/// 工具栏圆形按钮的标签：28pt 圆 + 一条细描边。
-///
-/// 与系统搜索框右侧关闭按钮同构，使顶栏各操作具备统一的视觉轮廓，
-/// 避免多个独立符号粗细不一致。
-struct ToolbarCircleIcon: View {
-    let symbol: String
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = Theme.Layout.iconTileSize
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: size * 0.46, weight: .semibold))
-            .frame(width: size, height: size)
-            .overlay(Circle().strokeBorder(Theme.separator, lineWidth: 0.5))
-            // 圆形只是外观，热区补到 44pt（§5.1）。
-            .frame(width: Theme.Layout.hitTarget, height: Theme.Layout.hitTarget)
-            .contentShape(Circle())
-    }
-}
-
 // MARK: - 区块标题
 
 /// Form / List 的 Section header。
