@@ -303,11 +303,9 @@ struct StyleTemplateDetailView: View {
                     MarkdownDocumentView(markdown: template)
                         .padding(.vertical, Theme.Spacing.xs)
 
-                    Button("复制模板文本") {
-                        UIPasteboard.general.string = template
+                    CopyFeedbackButton(title: "复制模板文本", text: template) {
                         store.toast = "已复制仿写模板"
                     }
-                    .font(Theme.labelSmall)
                 }
             } header: {
                 AppSectionHeader(title: template.isEmpty ? "内容" : "\(template.count.formatted()) 字")

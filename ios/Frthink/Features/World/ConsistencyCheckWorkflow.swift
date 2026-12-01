@@ -81,7 +81,7 @@ enum ConsistencyCheckWorkflow {
             : historicalExcerpts.joined(separator: "\n---\n")
 
         let system = """
-        你是一个严格的小说连续性审校专家。请对照「既有角色与快照」「未决伏笔」「早期相关正文」，检查「待审校末尾正文」是否存在客观矛盾，并输出严格 JSON 对象（不要输出额外闲聊）：
+        对照「既有角色与快照」「未决伏笔」「早期相关正文」，核查「待审校末尾正文」是否存在客观矛盾，只返回一个严格 JSON 对象，不输出额外说明：
 
         {
           "issues": [

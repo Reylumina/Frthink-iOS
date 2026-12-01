@@ -348,17 +348,27 @@ struct EntityPagesView: View {
         let beliefCount = beliefCountsByEntity[page.id] ?? 0
         let cleanSummary = page.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanIdentity = page.identity.trimmingCharacters(in: .whitespacesAndNewlines)
-        let previewText = cleanSummary.isEmpty ? cleanIdentity : cleanSummary
+        let aliasFallback = page.aliases.isEmpty ? "" : "别名：" + page.aliases.joined(separator: "、")
+        let previewText = !cleanSummary.isEmpty
+            ? cleanSummary
+            : (!cleanIdentity.isEmpty ? cleanIdentity : aliasFallback)
         let countsText = nonZeroCountsSummary(
             facts: factCount,
             beliefs: page.kind == .character || beliefCount > 0 ? beliefCount : 0
         )
 
         return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HStack(spacing: Theme.Spacing.s) {
+            HStack(spacing: Theme.Spacing.xs) {
                 Text(page.name)
                     .font(Theme.labelEmphasis)
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if page.isLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityLabel("已锁定基础设定")
+                }
                 if page.kind == .lore, page.activationMode == .always {
                     StatusPill(text: "常驻", tone: .accent)
                 }
@@ -371,27 +381,19 @@ struct EntityPagesView: View {
                         text: "\(page.conflictWarnings.count) 条待确认",
                         tone: .warning
                     )
+                } else if let countsText {
+                    Text(countsText)
+                        .font(Theme.numericSmall)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
-            }
-
-            if !page.aliases.isEmpty {
-                Text("别名：" + page.aliases.joined(separator: "、"))
-                    .font(Theme.metadata)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
 
             if !previewText.isEmpty {
                 Text(previewText)
                     .font(Theme.labelSmall)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            if let countsText {
-                Text(countsText)
-                    .font(Theme.numericSmall)
-                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
         .padding(.vertical, Theme.Spacing.xs)
@@ -399,9 +401,9 @@ struct EntityPagesView: View {
 
     private func nonZeroCountsSummary(facts: Int, beliefs: Int) -> String? {
         var parts: [String] = []
-        if facts > 0 { parts.append("\(facts) 条事实") }
-        if beliefs > 0 { parts.append("\(beliefs) 条认知") }
-        return parts.isEmpty ? nil : parts.joined(separator: "，")
+        if facts > 0 { parts.append("\(facts) 事实") }
+        if beliefs > 0 { parts.append("\(beliefs) 认知") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func reloadState() {

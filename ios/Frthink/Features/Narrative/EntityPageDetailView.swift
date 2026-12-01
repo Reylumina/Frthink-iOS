@@ -306,11 +306,9 @@ struct EntityPageDetailView: View {
                 MarkdownDocumentView(markdown: markdown)
                     .padding(.vertical, Theme.Spacing.xs)
 
-                Button("复制 Markdown") {
-                    UIPasteboard.general.string = markdown
+                CopyFeedbackButton(title: "复制 Markdown", text: markdown) {
                     store.toast = "已复制设定文本"
                 }
-                .font(Theme.labelSmall)
             }
         }
     }

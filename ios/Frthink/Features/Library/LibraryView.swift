@@ -98,6 +98,7 @@ struct LibraryView: View {
         } message: {
             Text("保留正文与章节，清空档案、剧情、规则与对话。")
         }
+        .sensoryFeedback(.warning, trigger: pendingReset != nil)
         .navigationDestination(isPresented: $showTrashOnLaunch) {
             LibraryTrashView(store: store)
         }
