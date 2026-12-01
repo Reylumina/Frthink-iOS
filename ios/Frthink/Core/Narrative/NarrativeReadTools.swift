@@ -6,17 +6,20 @@ struct NarrativeToolContext {
     var causalLimit: Int?
     var materializedState: MaterializedNarrativeState
     var losslessHistory: [LLMMessage]
+    var bm25Index: ManuscriptIndex.IncrementalBM25Index?
 
     init(
         pages: [String] = [],
         causalLimit: Int? = nil,
         materializedState: MaterializedNarrativeState,
-        losslessHistory: [LLMMessage] = []
+        losslessHistory: [LLMMessage] = [],
+        bm25Index: ManuscriptIndex.IncrementalBM25Index? = nil
     ) {
         self.pages = pages
         self.causalLimit = causalLimit
         self.materializedState = materializedState
         self.losslessHistory = losslessHistory
+        self.bm25Index = bm25Index
     }
 }
 
@@ -40,9 +43,9 @@ enum NarrativeReadTools {
     static let definitions: [LLMToolDefinition] = [
         LLMToolDefinition(
             name: grepManuscriptName,
-            description: "在已写正文中按字面或正则检索远期确切措辞，自动截断当前续写锚点之后的未发生剧情。",
+            description: "在已写正文中检索远期确切措辞（非正则模式自动展开同实体别名并支持空格多词共现，超限时按全书进度分桶抽样并回显页段分布），自动截断当前续写锚点之后的未发生剧情。",
             parametersJSON: """
-            {"type":"object","properties":{"pattern":{"type":"string","description":"检索关键词或正则表达式"},"context_lines":{"type":"integer","description":"前后保留行数，默认 1"},"regex":{"type":"boolean","description":"是否作为正则表达式匹配"}},"required":["pattern"]}
+            {"type":"object","properties":{"pattern":{"type":"string","description":"检索关键词、空格分隔多词共现或正则表达式"},"context_lines":{"type":"integer","description":"前后保留行数，默认 1"},"regex":{"type":"boolean","description":"是否作为正则表达式匹配"}},"required":["pattern"]}
             """
         ),
         LLMToolDefinition(
@@ -128,48 +131,56 @@ enum NarrativeReadTools {
         guard !trimmed.isEmpty else {
             return "检索关键词不能为空。"
         }
+        let aliasGroups: [[String]] = regex ? [] : context.materializedState.entityPages.values
+            .filter { $0.enabled && !$0.aliases.isEmpty }
+            .map { [$0.name] + $0.aliases }
         let result = ManuscriptIndex.grepManuscriptDetailed(
             pages: context.pages,
             pattern: trimmed,
             contextLines: min(3, max(0, contextLines)),
             regex: regex,
             causalLimit: context.causalLimit,
-            maxMatches: 8
+            maxMatches: 8,
+            aliasGroups: aliasGroups
         )
         if let regexError = result.regexError {
             return "正则表达式「\(trimmed)」语法无效（\(regexError)）。请修正正则表达式，或将 regex 设为 false 后改用关键词检索。"
         }
         if !result.matches.isEmpty {
+            let distSuffix = result.pageDistributionSummary.isEmpty
+                ? ""
+                : "（页段分布：\(result.pageDistributionSummary)）"
             let header = result.totalMatchCount > result.matches.count
-                ? "共命中 \(result.totalMatchCount) 处（按时间顺序展示最早与最新共 \(result.matches.count) 处）："
-                : "共命中 \(result.totalMatchCount) 处："
+                ? "共命中 \(result.totalMatchCount) 处（按全书进度分桶展示 \(result.matches.count) 处）\(distSuffix)："
+                : "共命中 \(result.totalMatchCount) 处\(distSuffix)："
             let formattedEntries = result.matches.enumerated().map { idx, hit in
                 "[\(idx + 1)] 第 \(hit.pageIndex + 1) 页 第 \(hit.lineNumber) 行\n\(hit.contextSnippet)"
             }
-            return joinCompleteBlocks(
+            let body = joinCompleteBlocks(
                 header: header,
                 blocks: formattedEntries,
                 totalCount: result.totalMatchCount,
-                charBudget: 2_450
+                charBudget: 2_320
             )
+            return body + "\n（以上为早期原文片段，仅作回忆与措辞参照；若与当前实体近况冲突，以当前状态为准。）"
         }
 
         if !regex {
             let fallbackExcerpts = recallBM25Fallback(
                 query: trimmed,
-                pages: context.pages,
-                causalLimit: context.causalLimit
+                context: context
             )
             if !fallbackExcerpts.isEmpty {
                 let blocks = fallbackExcerpts.enumerated().map { idx, item in
                     "[BM25相关段落 \(idx + 1)]\n\(item.text)"
                 }
-                return joinCompleteBlocks(
+                let body = joinCompleteBlocks(
                     header: "字面精确匹配「\(trimmed)」未命中，已自动切换关联段落检索：",
                     blocks: blocks,
                     totalCount: blocks.count,
-                    charBudget: 2_450
+                    charBudget: 2_320
                 )
+                return body + "\n（以上为早期原文片段，仅作回忆与措辞参照；若与当前实体近况冲突，以当前状态为准。）"
             }
         }
 
@@ -201,10 +212,26 @@ enum NarrativeReadTools {
         return output
     }
 
+    private static func domainLexiconTerms(from state: MaterializedNarrativeState) -> Set<String> {
+        var terms = Set<String>()
+        for page in state.entityPages.values where page.enabled {
+            let cleanName = page.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanName.count >= 2 { terms.insert(cleanName) }
+            for alias in page.aliases {
+                let clean = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 2 { terms.insert(clean) }
+            }
+            for kw in page.triggerKeywords {
+                let clean = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 2 { terms.insert(clean) }
+            }
+        }
+        return terms
+    }
+
     private static func recallBM25Fallback(
         query: String,
-        pages: [String],
-        causalLimit: Int?
+        context: NarrativeToolContext
     ) -> [ManuscriptIndex.Excerpt] {
         let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "|｜/、，,"))
         let splitTerms = query
@@ -212,30 +239,40 @@ enum NarrativeReadTools {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let queryTerms = splitTerms.count > 1 ? splitTerms : [query]
+        let domainTerms = domainLexiconTerms(from: context.materializedState)
 
-        var causalPrefix = ""
+        // 优先复用已缓存的按页增量 BM25 索引，避免将全书拼回单串并全量重分词。
+        if let cachedIndex = context.bm25Index, cachedIndex.cachedPageCount > 0 {
+            return cachedIndex.recall(
+                queryTerms: queryTerms,
+                instructionText: query,
+                domainTerms: domainTerms,
+                causalLimit: context.causalLimit,
+                maxResults: 5,
+                maxTokens: 900
+            )
+        }
+
+        // 未传入缓存索引时，按页构建增量索引并遵守 causalLimit，不拼全书大字符串。
+        guard !context.pages.isEmpty else { return [] }
+        var tempIndex = ManuscriptIndex.IncrementalBM25Index()
         var offset = 0
-        for page in pages {
+        for (pageIdx, page) in context.pages.enumerated() {
             let pageLen = (page as NSString).length
-            if let limit = causalLimit {
-                if offset >= limit { break }
-                if offset + pageLen > limit {
-                    let take = max(0, limit - offset)
-                    causalPrefix += (page as NSString).substring(to: take)
-                    break
-                }
-            }
-            causalPrefix += page
+            if let limit = context.causalLimit, offset >= limit { break }
+            tempIndex.updatePage(
+                index: pageIdx,
+                text: page,
+                utf16Start: offset,
+                domainTerms: domainTerms
+            )
             offset += pageLen
         }
-        guard !causalPrefix.isEmpty else { return [] }
-
-        return ManuscriptIndex.recallHistoricalExcerpts(
-            fullManuscript: causalPrefix,
-            activeWindowText: "",
+        return tempIndex.recall(
             queryTerms: queryTerms,
             instructionText: query,
-            causalLimit: nil,
+            domainTerms: domainTerms,
+            causalLimit: context.causalLimit,
             maxResults: 5,
             maxTokens: 900
         )

@@ -430,6 +430,10 @@ enum NarrativeStateReducer {
                 state.entityPages[incoming.id] = incoming
                 continue
             }
+            // 已人工锁定的档案跳过自动增量覆写，保留作者手改的基础设定字段。
+            if existing.isLocked {
+                continue
+            }
             if !incoming.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 existing.name = incoming.name
             }

@@ -140,14 +140,6 @@ struct SettingsConnectionPage: View {
     private var advancedSection: some View {
         Section {
             NavigationLink {
-                SettingsModelResponsePage(store: store)
-            } label: {
-                SettingsLabelRow(
-                    title: "全局模型响应",
-                    detail: String(format: "%.2f", store.settings.defaultTemperature)
-                )
-            }
-            NavigationLink {
                 SettingsContextBudgetPage(store: store)
             } label: {
                 SettingsLabelRow(

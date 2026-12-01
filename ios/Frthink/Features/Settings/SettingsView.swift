@@ -17,7 +17,6 @@ enum SettingsCategory: String, Hashable, CaseIterable {
 /// 供 CI 截图 / 深链使用的三级页。正常流程仍从二级页点进去。
 enum SettingsEditorRoute: String, Hashable {
     case provider = "provider"
-    case modelResponse = "modelresponse"
     case contextBudget = "contextbudget"
 
     var category: SettingsCategory {
@@ -195,8 +194,6 @@ struct SettingsView: View {
         case .provider:
             // 正常流程用 sheet；走到这里说明是异常深链，退回连接页。
             SettingsConnectionPage(store: store)
-        case .modelResponse:
-            SettingsModelResponsePage(store: store)
         case .contextBudget:
             SettingsContextBudgetPage(store: store)
         }

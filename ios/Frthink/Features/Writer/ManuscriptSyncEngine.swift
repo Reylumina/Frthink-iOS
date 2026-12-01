@@ -584,7 +584,7 @@ enum ManuscriptSyncEngine {
             by: \.entityID
         )
         let targets = NarrativeEntityExtractor.entitiesNeedingConsolidation(
-            pages: Array(stateSnapshot.entityPages.values),
+            pages: Array(stateSnapshot.entityPages.values.filter { !$0.isLocked }),
             factsByEntity: factsByEntity,
             touchCounts: touchCounts,
             limit: 12
@@ -657,7 +657,9 @@ enum ManuscriptSyncEngine {
         guard sourceID != targetID,
               let sourcePage = workspace.entityPages[sourceID],
               let targetPage = workspace.entityPages[targetID],
-              sourcePage.kind == targetPage.kind else {
+              sourcePage.kind == targetPage.kind,
+              !sourcePage.isLocked,
+              !targetPage.isLocked else {
             return false
         }
 

@@ -16,13 +16,17 @@ struct ManuscriptReaderSheet: View {
     @Binding var cursor: Int
     let onCursorInteraction: () -> Void
 
+    private struct RewritePayload: Identifiable {
+        let id = UUID()
+        let range: NSRange
+        let text: String
+    }
+
     @State private var editing = false
     @State private var scrollRequest: ManuscriptScrollRequest?
     @State private var showChapters = false
     @State private var selection = NSRange(location: 0, length: 0)
-    @State private var showRewrite = false
-    @State private var rewriteRange = NSRange(location: 0, length: 0)
-    @State private var rewriteText = ""
+    @State private var rewritePayload: RewritePayload?
     /// 正文编辑器的撤销栈状态：编辑时 ⋯ 菜单里的「撤销 / 重做」跟着它变。
     @State private var undoState: WriterUndoState?
 
@@ -97,11 +101,11 @@ struct ManuscriptReaderSheet: View {
                     jump(to: chapter)
                 }
             }
-            .sheet(isPresented: $showRewrite, onDismiss: rewriteDidDismiss) {
+            .sheet(item: $rewritePayload, onDismiss: rewriteDidDismiss) { payload in
                 ManuscriptRewriteSheet(
                     session: session,
-                    range: rewriteRange,
-                    selectedText: rewriteText,
+                    range: payload.range,
+                    selectedText: payload.text,
                     cursor: $cursor
                 )
             }
@@ -246,19 +250,20 @@ struct ManuscriptReaderSheet: View {
               selection.location >= 0,
               selection.location + selection.length <= ns.length
         else { return }
-        rewriteRange = NSRange(
+        let globalRange = NSRange(
             location: session.editorGlobalCursor(selection.location),
             length: selection.length
         )
-        rewriteText = ns.substring(with: selection)
-        showRewrite = true
+        rewritePayload = RewritePayload(
+            range: globalRange,
+            text: ns.substring(with: selection)
+        )
     }
 
     /// 重写面板关闭后清理选区状态，并将光标移动至相应位置滚动至视口。
     private func rewriteDidDismiss() {
         selection = NSRange(location: 0, length: 0)
-        rewriteRange = NSRange(location: 0, length: 0)
-        rewriteText = ""
+        rewritePayload = nil
         scrollRequest = ManuscriptScrollRequest(
             location: session.editorLocalCursor(max(0, cursor))
         )

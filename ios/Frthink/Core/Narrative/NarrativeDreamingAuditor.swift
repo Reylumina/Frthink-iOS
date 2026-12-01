@@ -157,7 +157,8 @@ enum NarrativeDreamingAuditor {
         for finding in findings {
             switch finding.kind {
             case .entityPageBloat:
-                guard var page = replacementsByEntity[finding.targetID] ?? state.entityPages[finding.targetID] else {
+                guard var page = replacementsByEntity[finding.targetID] ?? state.entityPages[finding.targetID],
+                      !page.isLocked else {
                     continue
                 }
                 let trimmed = compactEntityPage(&page, now: now)
@@ -359,6 +360,7 @@ enum NarrativeDreamingAuditor {
         let sortedPages = state.entityPages.values.sorted { $0.id < $1.id }
 
         for page in sortedPages {
+            guard !page.isLocked else { continue }
             let activeFactCount = state.facts(for: page.id)
                 .filter { !$0.attribute.hasPrefix("relation:") && !$0.attribute.hasPrefix("memory:") }
                 .count

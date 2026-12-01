@@ -278,32 +278,6 @@ struct PrimaryActionButton: View {
     }
 }
 
-/// 并排/次要操作。
-struct SecondaryActionButton: View {
-    let title: String
-    var systemImage: String? = nil
-    var isEnabled = true
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: Theme.Spacing.xs) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                }
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-            }
-            // 同上：高度由 controlSize 给出。
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
-        .tint(Theme.accent)
-        .disabled(!isEnabled)
-    }
-}
-
 /// 页面底部的危险动作。放在独立 Section 的最后，不贴着被破坏的数据。
 struct DestructiveActionRow: View {
     let title: String

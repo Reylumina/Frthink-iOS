@@ -1101,11 +1101,26 @@ enum NarrativeContextOrchestrator {
             minOffset = 0
         }
 
+        var domainTerms = Set<String>()
+        for page in state.entityPages.values where page.enabled {
+            let cleanName = page.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanName.count >= 2 { domainTerms.insert(cleanName) }
+            for alias in page.aliases {
+                let clean = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 2 { domainTerms.insert(clean) }
+            }
+            for kw in page.triggerKeywords {
+                let clean = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 2 { domainTerms.insert(clean) }
+            }
+        }
+
         let excerpts: [ManuscriptIndex.Excerpt]
         if let bm25Index, bm25Index.cachedPageCount > 0 {
             excerpts = bm25Index.recall(
                 queryTerms: onStageNames,
                 instructionText: cleanInstruction,
+                domainTerms: domainTerms,
                 causalLimit: causalCutoff,
                 minUTF16Offset: minOffset,
                 excludeTrailingUTF16: (tailText as NSString).length,

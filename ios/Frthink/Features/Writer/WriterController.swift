@@ -36,14 +36,14 @@ final class WriterController {
     /// 不必每次刷新都比较长字符串。
     private(set) var streamingReasoningCharacterCount = 0
     /// 思考过程文本同步节流时间戳，降低长思维链逐帧字符串拷贝频率。
-    private var lastReasoningSyncTime: ContinuousClock.Instant?
+    @ObservationIgnored private var lastReasoningSyncTime: ContinuousClock.Instant?
 
     /// 自动摘要进行中，避免并发重复请求。
-    private var autoSummarizing = false
+    @ObservationIgnored private var autoSummarizing = false
     /// 动态上下文 Sticky 黏性计数：记录各人物卡/事件卡/世界书词条剩余保持激活的轮数。
-    private var stickyCharacterTurns: [String: Int] = [:]
-    private var stickyEventTurns: [String: Int] = [:]
-    private var stickyWorldbookTurns: [String: Int] = [:]
+    @ObservationIgnored private var stickyCharacterTurns: [String: Int] = [:]
+    @ObservationIgnored private var stickyEventTurns: [String: Int] = [:]
+    @ObservationIgnored private var stickyWorldbookTurns: [String: Int] = [:]
 
     /// 正在后台组装提示词。此时还没有开始生成，界面显示「整理提示词…」。
     private(set) var isPreparing = false
@@ -57,12 +57,12 @@ final class WriterController {
     }
 
     /// 准备阶段的 Task；点停止或切页时取消。
-    private var prepareTask: Task<Void, Never>?
+    @ObservationIgnored private var prepareTask: Task<Void, Never>?
     /// 后台组装任务句柄；取消操作显式触发该句柄以防止旧任务并发运行。
-    private var prepareAssemblyTask: Task<PreparedAssembly, Error>?
+    @ObservationIgnored private var prepareAssemblyTask: Task<PreparedAssembly, Error>?
     /// 每次开始准备 +1。旧任务晚一步收尾时靠它认出自己已经过期，
     /// 不去改新一轮的 `isPreparing` / `prepareTask`。
-    private var prepareGeneration = 0
+    @ObservationIgnored private var prepareGeneration = 0
 
     /// 非 nil 时弹上下文预算提示；由视图观察后弹 alert。
     private(set) var budgetAlert: BudgetAlert?
@@ -78,23 +78,23 @@ final class WriterController {
 
     // MARK: - 内部状态
 
-    private var task: Task<Void, Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
     /// 还没写进 session 的增量。攒着，按 `flushInterval` 批量落。
-    private var pendingDelta = ""
+    @ObservationIgnored private var pendingDelta = ""
     /// 自动摘要的后台任务；停止或切书时要能取消。
-    private var summaryTask: Task<Void, Never>?
-    private var reasoningBuffer = ""
-    private var reasoningBufferCharacterCount = 0
-    private var flushTask: Task<Void, Never>?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var reasoningBuffer = ""
+    @ObservationIgnored private var reasoningBufferCharacterCount = 0
+    @ObservationIgnored private var flushTask: Task<Void, Never>?
     /// 还没显示到气泡上的增量。按 `displayInterval` 刷新，避免一个 token 一帧。
-    private var displayBuffer = ""
+    @ObservationIgnored private var displayBuffer = ""
     /// `displayBuffer` 的字符数，增量维护。
-    private var displayCharacterCount = 0
-    private var displayTask: Task<Void, Never>?
+    @ObservationIgnored private var displayCharacterCount = 0
+    @ObservationIgnored private var displayTask: Task<Void, Never>?
     /// 切后台后向系统申请的额外执行时间；生成结束或过期时归还。
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// 系统收回后台时间：收尾时把消息标成中断。
-    private var backgroundExpired = false
+    @ObservationIgnored private var backgroundExpired = false
     /// 落盘间隔：只为防崩溃丢字，不驱动界面。
     private let flushInterval: Duration = .seconds(3)
 
@@ -1033,6 +1033,7 @@ final class WriterController {
         let fileStore = store.fileStore
         let projectID = session.project.id
         let fallbackManuscript = (!needsBodyPages || (canReadByPage && pageCount > 0)) ? nil : session.manuscript
+        let cachedBM25 = needsBodyPages ? session.cachedBM25Index() : nil
 
         return await Task.detached(priority: .userInitiated) {
             let pages: [String] = needsBodyPages
@@ -1048,7 +1049,8 @@ final class WriterController {
                 pages: pages,
                 causalLimit: causalLimit,
                 materializedState: materializedState,
-                losslessHistory: losslessHistory
+                losslessHistory: losslessHistory,
+                bm25Index: cachedBM25
             )
             return calls.map { call in
                 NarrativeReadTools.execute(call: call, context: context)

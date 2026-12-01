@@ -35,9 +35,9 @@ final class ProjectSession {
     private(set) var manuscriptCharacterCount: Int
 
     private let store: FileStore
-    private var saveTask: Task<Void, Never>?
-    private var sourceSaveTask: Task<Void, Never>?
-    private var narrativeSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var sourceSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var narrativeSaveTask: Task<Void, Never>?
     @ObservationIgnored private var narrativeSaveInFlight = false
     @ObservationIgnored private var narrativeSaveQueued = false
     @ObservationIgnored private var narrativeSaveWaiters: [CheckedContinuation<Void, Never>] = []
@@ -53,7 +53,7 @@ final class ProjectSession {
         case all
     }
 
-    private var saveInFlight = false
+    @ObservationIgnored private var saveInFlight = false
     /// 外部要整体替换磁盘内容（导入覆盖）期间暂停一切保存。
     ///
     /// 仅在 `quiesceSaves()` 中标记：当内存旧数据与磁盘新数据并存时，
@@ -62,13 +62,13 @@ final class ProjectSession {
     /// 等当前写盘结束的调用方（导入覆盖前必须等它落完）。
     @ObservationIgnored private var saveCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     /// 下一次落盘的范围；打字默认只写正文。
-    private var nextSaveKind: SaveKind = .all
+    @ObservationIgnored private var nextSaveKind: SaveKind = .all
     /// 当前写盘结束后要补写的内容；没有就是 nil。
-    private var queuedSaveKind: SaveKind?
+    @ObservationIgnored private var queuedSaveKind: SaveKind?
     /// 章节扫描的防抖任务。
-    private var chapterScanTask: Task<Void, Never>?
+    @ObservationIgnored private var chapterScanTask: Task<Void, Never>?
     /// 章节扫描的代号。后发起的扫描结果才允许写回，避免慢任务覆盖新书。
-    private var chapterScanGeneration = 0
+    @ObservationIgnored private var chapterScanGeneration = 0
     /// 叙事工作区保存代号：`saveNarrativeWorkspaceNow` 或 `replaceLoadedState` 递增后，旧后台保存不得回写状态。
     @ObservationIgnored private var narrativeSaveGeneration = 0
     /// 保存代号：replaceLoadedState 递增后，旧后台保存任务不得回写当前会话状态。

@@ -5389,6 +5389,113 @@ extension SelfCheck {
             )
             return "样章质心置首与多语域槽位覆盖 ok"
         }
+
+        // 验证别名展开与多词共现 Grep、时间分桶与页段分布、专名分词与停用词过滤，以及锁定档案防覆写。
+        check("narrative.aliasGrepTimeBucketsLexiconAndLockedEntity") {
+            let t0 = Date(timeIntervalSince1970: 1_798_000_000)
+            var state = MaterializedNarrativeState()
+            let lockedLin = EntityPage(
+                id: "char_lin",
+                kind: .character,
+                name: "林昭",
+                aliases: ["小昭", "青衫客"],
+                summary: "作者手改定稿：沉稳寡言，绝不轻信外人。",
+                enabled: true,
+                isLocked: true,
+                updatedAt: t0
+            )
+            state.entityPages[lockedLin.id] = lockedLin
+
+            // 1. 别名展开 + 空格多词共现
+            let pages = (0..<12).map { idx -> String in
+                if idx == 5 {
+                    return "第\(idx + 1)页：青衫客在破庙里取出了青铜匣。\n"
+                }
+                return "第\(idx + 1)页：小昭沿着长街缓步前行，雨水打湿石阶。\n"
+            }
+            let toolCtx = NarrativeToolContext(
+                pages: pages,
+                causalLimit: nil,
+                materializedState: state
+            )
+            let cooccurCall = LLMToolCall(
+                id: "call_cooccur",
+                functionName: NarrativeReadTools.grepManuscriptName,
+                arguments: #"{"pattern":"林昭 青铜匣","regex":false}"#
+            )
+            let cooccurOut = NarrativeReadTools.execute(call: cooccurCall, context: toolCtx).output
+            try expect(
+                cooccurOut.contains("青衫客在破庙里取出了青铜匣")
+                    && cooccurOut.contains("仅作回忆与措辞参照"),
+                "grep_manuscript 应自动展开实体别名、支持空格多词共现并附带时序裁决提示"
+            )
+
+            // 2. 时间分桶均衡取样（中段页面不被头尾截断吞掉）与页段分布回显
+            let bucketResult = ManuscriptIndex.grepManuscriptDetailed(
+                pages: pages,
+                pattern: "林昭",
+                maxMatches: 5,
+                aliasGroups: [["林昭", "小昭", "青衫客"]]
+            )
+            let hasMiddlePage = bucketResult.matches.contains { $0.pageIndex >= 3 && $0.pageIndex <= 8 }
+            try expect(
+                bucketResult.totalMatchCount == 12
+                    && bucketResult.matches.count == 5
+                    && hasMiddlePage
+                    && !bucketResult.pageDistributionSummary.isEmpty,
+                "超限时应按时间分桶保留中段命中并输出页段分布统计"
+            )
+
+            // 3. 领域专名保护 + 中文单字停用词过滤
+            let tokens = ManuscriptIndex.tokenize(
+                "他的青云剑藏在北境幽篁谷里",
+                domainTerms: ["青云剑", "幽篁谷"]
+            )
+            try expect(
+                tokens.contains("青云剑")
+                    && tokens.contains("幽篁谷")
+                    && !tokens.contains("的")
+                    && !tokens.contains("在"),
+                "分词应保留领域专名并过滤单字中文停用词"
+            )
+
+            // 4. 锁定档案跳过自动增量覆写与离线膨胀审计
+            let overwriteDelta = NarrativeStateDelta(
+                entityUpserts: [
+                    EntityPage(
+                        id: "char_lin",
+                        kind: .character,
+                        name: "林昭",
+                        summary: "自动抽取的粗糙改写",
+                        updatedAt: t0.addingTimeInterval(60)
+                    ),
+                ]
+            )
+            var reduced = state
+            let dummyNode = PlotNode(
+                id: "n_locked_test",
+                parentID: "root",
+                branchLabel: "主线",
+                summary: "测试锁定保护",
+                delta: overwriteDelta,
+                createdAt: t0.addingTimeInterval(60)
+            )
+            NarrativeStateReducer.apply(node: dummyNode, to: &reduced)
+            var ws = NarrativeWorkspace(
+                storyGraph: StoryGraph.makeInitial(rootID: "root", now: t0)
+            )
+            var bloatedLocked = lockedLin
+            bloatedLocked.summary = String(repeating: "手写长设定。", count: 90)
+            ws.entityPages[bloatedLocked.id] = bloatedLocked
+            ws.hasLiveLedgers = true
+            let auditReport = try NarrativeDreamingAuditor.audit(workspace: ws, now: t0)
+            try expect(
+                reduced.entityPages["char_lin"]?.summary == lockedLin.summary
+                    && !auditReport.findings.contains { $0.kind == .entityPageBloat && $0.targetID == "char_lin" },
+                "已锁定档案应拒绝自动增量覆写并跳过离线膨胀裁切"
+            )
+            return "别名共现分桶 Grep + 专名分词 + 锁定档案保护 ok"
+        }
     }
 
     private enum UnexpectedStoreStateError: Error {

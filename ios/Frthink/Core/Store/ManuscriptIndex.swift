@@ -32,6 +32,19 @@ enum ManuscriptIndex {
         let matches: [GrepMatch]
         let totalMatchCount: Int
         let regexError: String?
+        let pageDistributionSummary: String
+
+        init(
+            matches: [GrepMatch],
+            totalMatchCount: Int,
+            regexError: String?,
+            pageDistributionSummary: String = ""
+        ) {
+            self.matches = matches
+            self.totalMatchCount = totalMatchCount
+            self.regexError = regexError
+            self.pageDistributionSummary = pageDistributionSummary
+        }
     }
 
     /// 按页缓存分词、句窗与文档频率的增量 BM25 索引：正文尾页改动时仅重算受影响页，其余页直接命中缓存。
@@ -39,6 +52,7 @@ enum ManuscriptIndex {
         private struct CachedPage {
             let pageIndex: Int
             let contentHash: String
+            let domainHash: String
             let utf16Start: Int
             let utf16Length: Int
             let windows: [SentenceWindow]
@@ -50,12 +64,21 @@ enum ManuscriptIndex {
 
         var cachedPageCount: Int { cachedPages.count }
 
-        /// 返回 `true` 表示该页内容或偏移发生变更并已重算；返回 `false` 表示命中缓存跳过重分词。
+        /// 返回 `true` 表示该页内容、偏移或专名词典发生变更并已重算；返回 `false` 表示命中缓存跳过重分词。
         @discardableResult
-        mutating func updatePage(index: Int, text: String, utf16Start: Int) -> Bool {
+        mutating func updatePage(
+            index: Int,
+            text: String,
+            utf16Start: Int,
+            domainTerms: Set<String> = []
+        ) -> Bool {
             let hash = SummaryKey.sha256Hex(text)
+            let domainHash = domainTerms.isEmpty
+                ? ""
+                : SummaryKey.sha256Hex(domainTerms.sorted().joined(separator: "\u{1F}"))
             if let existing = cachedPages[index],
                existing.contentHash == hash,
+               existing.domainHash == domainHash,
                existing.utf16Start == utf16Start {
                 return false
             }
@@ -64,7 +87,9 @@ enum ManuscriptIndex {
             let windows = rawWindows.map {
                 SentenceWindow(text: $0.text, utf16Start: $0.utf16Start, utf16Length: $0.utf16Length)
             }
-            let windowTokens = windows.map { ManuscriptIndex.tokenize($0.text) }
+            let windowTokens = windows.map {
+                ManuscriptIndex.tokenize($0.text, domainTerms: domainTerms)
+            }
             var pageDF: [String: Int] = [:]
             for tokens in windowTokens {
                 for token in Set(tokens) {
@@ -75,6 +100,7 @@ enum ManuscriptIndex {
             cachedPages[index] = CachedPage(
                 pageIndex: index,
                 contentHash: hash,
+                domainHash: domainHash,
                 utf16Start: utf16Start,
                 utf16Length: (text as NSString).length,
                 windows: windows,
@@ -93,6 +119,7 @@ enum ManuscriptIndex {
         func recall(
             queryTerms: [String],
             instructionText: String = "",
+            domainTerms: Set<String> = [],
             causalLimit: Int? = nil,
             minUTF16Offset: Int = 0,
             excludeTrailingUTF16: Int = 0,
@@ -114,7 +141,10 @@ enum ManuscriptIndex {
                 terms: queryTerms,
                 instructionText: instructionText
             )
-            let queryTokens = ManuscriptIndex.tokenize(cleanedTerms.joined(separator: " "))
+            let queryTokens = ManuscriptIndex.tokenize(
+                cleanedTerms.joined(separator: " "),
+                domainTerms: domainTerms
+            )
             guard !queryTokens.isEmpty || !cleanedTerms.isEmpty else { return [] }
             let uniqueQueryTokens = Array(Set(queryTokens))
 
@@ -427,14 +457,15 @@ enum ManuscriptIndex {
         ).matches
     }
 
-    /// 详细正文检索：保留全量命中计数、显式正则错误及早晚均匀分布采样结果。
+    /// 详细正文检索：保留全量命中计数、显式正则错误、实体别名展开、多词共现、时间分桶均衡取样与页段分布统计。
     static func grepManuscriptDetailed(
         pages: [String],
         pattern: String,
         contextLines: Int = 1,
         regex: Bool = false,
         causalLimit: Int? = nil,
-        maxMatches: Int = 12
+        maxMatches: Int = 12,
+        aliasGroups: [[String]] = []
     ) -> GrepSearchResult {
         let query = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, maxMatches > 0 else {
@@ -456,13 +487,44 @@ enum ManuscriptIndex {
             compiledRegex = nil
         }
 
-        var headMatches: [GrepMatch] = []
-        var recentMatches: [GrepMatch] = []
+        // 非正则模式支持空格分隔多词共现（最多 4 组），并对命中 aliasGroups 的词自动展开同组全部别名。
+        let literalGroups: [[String]] = {
+            guard compiledRegex == nil else { return [] }
+            let normalizedAliasGroups: [[String]] = aliasGroups.compactMap { group in
+                let cleaned = group
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                return cleaned.count >= 2 ? cleaned : nil
+            }
+            var aliasLookup: [String: [String]] = [:]
+            for group in normalizedAliasGroups {
+                for term in group {
+                    let key = term.lowercased()
+                    var merged = aliasLookup[key] ?? []
+                    for candidate in group where !merged.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                        merged.append(candidate)
+                    }
+                    aliasLookup[key] = merged
+                }
+            }
+            let rawTokens = query
+                .components(separatedBy: .whitespacesAndNewlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let queryTerms = rawTokens.count > 1 ? Array(rawTokens.prefix(4)) : [query]
+            return queryTerms.map { term in
+                if let expanded = aliasLookup[term.lowercased()], !expanded.isEmpty {
+                    return expanded
+                }
+                return [term]
+            }
+        }()
+
+        var allCandidates: [GrepMatch] = []
+        var pageHitCounts: [Int: Int] = [:]
         var totalMatchCount = 0
         var pageStartUTF16 = 0
         let safeContext = max(0, contextLines)
-        let headReserve = min(3, max(1, maxMatches / 2))
-        let tailReserve = max(0, maxMatches - headReserve)
 
         for (pageIdx, rawPage) in pages.enumerated() {
             let rawLength = (rawPage as NSString).length
@@ -484,6 +546,9 @@ enum ManuscriptIndex {
 
             guard !visiblePage.isEmpty else { continue }
             let lines = splitLinesWithUTF16Offsets(visiblePage)
+            var pageKeptHead: [GrepMatch] = []
+            var pageKeptLast: GrepMatch?
+
             for (lineArrayIdx, lineInfo) in lines.enumerated() {
                 let nsLine = lineInfo.text as NSString
                 var matchRange = NSRange(location: NSNotFound, length: 0)
@@ -496,11 +561,33 @@ enum ManuscriptIndex {
                         matchRange = first.range
                     }
                 } else {
-                    matchRange = nsLine.range(of: query, options: [.caseInsensitive])
+                    var earliestMatch = NSRange(location: NSNotFound, length: 0)
+                    var allGroupsHit = true
+                    for group in literalGroups {
+                        var groupMatch = NSRange(location: NSNotFound, length: 0)
+                        for candidate in group {
+                            let found = nsLine.range(of: candidate, options: [.caseInsensitive])
+                            if found.location != NSNotFound {
+                                groupMatch = found
+                                break
+                            }
+                        }
+                        if groupMatch.location == NSNotFound {
+                            allGroupsHit = false
+                            break
+                        }
+                        if earliestMatch.location == NSNotFound || groupMatch.location < earliestMatch.location {
+                            earliestMatch = groupMatch
+                        }
+                    }
+                    if allGroupsHit {
+                        matchRange = earliestMatch
+                    }
                 }
 
                 guard matchRange.location != NSNotFound else { continue }
                 totalMatchCount += 1
+                pageHitCounts[pageIdx, default: 0] += 1
 
                 let buildMatch = { () -> GrepMatch in
                     let matchedText = nsLine.substring(with: matchRange)
@@ -529,32 +616,107 @@ enum ManuscriptIndex {
                     )
                 }
 
-                if headMatches.count < maxMatches {
-                    headMatches.append(buildMatch())
-                } else if tailReserve > 0 {
-                    recentMatches.append(buildMatch())
-                    if recentMatches.count > tailReserve {
-                        recentMatches.removeFirst()
-                    }
+                // 单页内最多缓存前 maxMatches 条（全书单页时保证不丢）与最后 1 条，兼顾低内存与时间分桶完整覆盖。
+                let perPageCap = pages.count <= 2 ? maxMatches : max(2, min(4, maxMatches))
+                if pageKeptHead.count < perPageCap {
+                    pageKeptHead.append(buildMatch())
+                } else {
+                    pageKeptLast = buildMatch()
                 }
+            }
+
+            allCandidates.append(contentsOf: pageKeptHead)
+            if let last = pageKeptLast {
+                allCandidates.append(last)
             }
         }
 
         let sampledMatches: [GrepMatch]
-        if totalMatchCount <= maxMatches || tailReserve == 0 {
-            sampledMatches = Array(headMatches.prefix(maxMatches))
+        if allCandidates.count <= maxMatches {
+            sampledMatches = allCandidates
         } else {
-            // headMatches 至少有 maxMatches 条，取前 headReserve 条 + 最新 tailReserve 条，保证时序不重叠。
-            let fixedHead = Array(headMatches.prefix(headReserve))
-            let combinedTail = Array((headMatches.dropFirst(headReserve) + recentMatches).suffix(tailReserve))
-            sampledMatches = fixedHead + combinedTail
+            sampledMatches = sampleTimeBucketMatches(from: allCandidates, limit: maxMatches)
         }
+
+        let distributionSummary = formatPageDistributionSummary(
+            pageHitCounts: pageHitCounts,
+            totalPageCount: pages.count
+        )
 
         return GrepSearchResult(
             matches: sampledMatches,
             totalMatchCount: totalMatchCount,
-            regexError: nil
+            regexError: nil,
+            pageDistributionSummary: distributionSummary
         )
+    }
+
+    /// 按文本位置将候选命中均分为多个时间桶并轮询抽样，确保早、中、后期均保留代表性结果。
+    private static func sampleTimeBucketMatches(
+        from candidates: [GrepMatch],
+        limit: Int
+    ) -> [GrepMatch] {
+        guard candidates.count > limit, limit > 0 else { return Array(candidates.prefix(limit)) }
+        guard let minOffset = candidates.first?.utf16Start,
+              let maxOffset = candidates.last?.utf16Start,
+              maxOffset > minOffset else {
+            return Array(candidates.prefix(limit))
+        }
+
+        let bucketCount = min(limit, max(3, min(5, limit)))
+        let span = Double(maxOffset - minOffset + 1)
+        var buckets: [[GrepMatch]] = Array(repeating: [], count: bucketCount)
+        for item in candidates {
+            let ratio = Double(item.utf16Start - minOffset) / span
+            let idx = min(bucketCount - 1, max(0, Int(ratio * Double(bucketCount))))
+            buckets[idx].append(item)
+        }
+
+        var picked: [GrepMatch] = []
+        var round = 0
+        while picked.count < limit {
+            var addedThisRound = false
+            for bIdx in 0..<bucketCount {
+                guard round < buckets[bIdx].count else { continue }
+                picked.append(buckets[bIdx][round])
+                addedThisRound = true
+                if picked.count >= limit { break }
+            }
+            if !addedThisRound { break }
+            round += 1
+        }
+        return picked.sorted { $0.utf16Start < $1.utf16Start }
+    }
+
+    private static func formatPageDistributionSummary(
+        pageHitCounts: [Int: Int],
+        totalPageCount: Int
+    ) -> String {
+        guard !pageHitCounts.isEmpty, totalPageCount > 1 else { return "" }
+        let sortedPages = pageHitCounts.keys.sorted()
+        guard let firstPage = sortedPages.first, let lastPage = sortedPages.last else { return "" }
+        let span = lastPage - firstPage + 1
+        if span <= 4 {
+            return sortedPages
+                .map { "第\($0 + 1)页(\(pageHitCounts[$0] ?? 0))" }
+                .joined(separator: "｜")
+        }
+        let segmentCount = min(4, span)
+        var parts: [String] = []
+        for seg in 0..<segmentCount {
+            let segStart = firstPage + (seg * span) / segmentCount
+            let segEnd = seg == segmentCount - 1
+                ? lastPage
+                : max(segStart, firstPage + ((seg + 1) * span) / segmentCount - 1)
+            let count = (segStart...segEnd).reduce(0) { $0 + (pageHitCounts[$1] ?? 0) }
+            guard count > 0 else { continue }
+            if segStart == segEnd {
+                parts.append("第\(segStart + 1)页(\(count))")
+            } else {
+                parts.append("第\(segStart + 1)–\(segEnd + 1)页(\(count))")
+            }
+        }
+        return parts.joined(separator: "｜")
     }
 
     private static func clippedLineAroundMatch(
@@ -735,11 +897,26 @@ enum ManuscriptIndex {
         return result
     }
 
-    /// 真实中文分词（NaturalLanguage `.word`）+ 长词双字滑窗兜底：
-    /// 保留完整中文词元以提升 IDF 区分度，避免相邻无关字组假词噪声，同时保留多字专名内部分片召回。
-    static func tokenize(_ text: String) -> [String] {
+    private static let stopTokens: Set<String> = [
+        "的", "了", "在", "是", "我", "你", "他", "她", "它", "们", "这", "那", "有", "和", "与", "就",
+        "都", "也", "很", "吗", "呢", "吧", "啊", "呀", "哦", "嗯", "着", "过", "把", "被", "从", "到",
+        "对", "为", "不", "没", "说", "道", "看", "去", "来", "要", "会", "能", "可", "以", "个", "一",
+    ]
+
+    /// 中文分词（NaturalLanguage `.word`）、领域专名保护与停用词过滤：
+    /// 命中本书专名词典时保留完整专名词元，避免自造人名或宗门名被系统分词切碎，同时过滤高频单字虚词。
+    static func tokenize(_ text: String, domainTerms: Set<String> = []) -> [String] {
         guard !text.isEmpty else { return [] }
         var tokens: [String] = []
+        if !domainTerms.isEmpty {
+            let lowerText = text.lowercased()
+            for term in domainTerms where term.count >= 2 {
+                let lowerTerm = term.lowercased()
+                if lowerText.contains(lowerTerm) {
+                    tokens.append(lowerTerm)
+                }
+            }
+        }
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.string = text
         tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
@@ -757,7 +934,10 @@ enum ManuscriptIndex {
                         }
                     }
                 } else {
-                    tokens.append(String(cjkChars[0]))
+                    let single = String(cjkChars[0])
+                    if !stopTokens.contains(single) {
+                        tokens.append(single)
+                    }
                 }
             } else {
                 let asciiWord = String(chars.filter { $0.isASCII && ($0.isLetter || $0.isNumber) })

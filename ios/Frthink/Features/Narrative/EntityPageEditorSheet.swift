@@ -21,6 +21,7 @@ struct EntityPageEditorSheet: View {
     @State private var voiceProfile: String
     @State private var hardBoundariesText: String
     @State private var enabled: Bool
+    @State private var isLocked: Bool
 
     private let allKinds: [EntityKind] = [.character, .location, .artifact, .lore]
 
@@ -42,6 +43,7 @@ struct EntityPageEditorSheet: View {
         _voiceProfile = State(initialValue: existingPage?.voiceProfile ?? "")
         _hardBoundariesText = State(initialValue: existingPage?.hardBoundaries.joined(separator: "\n") ?? "")
         _enabled = State(initialValue: existingPage?.enabled ?? true)
+        _isLocked = State(initialValue: existingPage?.isLocked ?? false)
     }
 
     private var trimmedName: String {
@@ -100,6 +102,7 @@ struct EntityPageEditorSheet: View {
             }
 
             Toggle("参与生成上下文", isOn: $enabled)
+            Toggle("锁定基础设定（防自动覆盖）", isOn: $isLocked)
         } header: {
             AppSectionHeader(title: "基本信息")
         }
@@ -208,6 +211,7 @@ struct EntityPageEditorSheet: View {
             currentFactIDs: existingPage?.currentFactIDs ?? [],
             conflictWarnings: existingPage?.conflictWarnings ?? [],
             enabled: enabled,
+            isLocked: isLocked,
             updatedAt: Date()
         )
         session.saveEntityPage(

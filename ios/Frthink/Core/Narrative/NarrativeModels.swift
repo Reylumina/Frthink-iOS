@@ -687,6 +687,8 @@ struct EntityPage: Identifiable, Codable, Hashable {
     var currentFactIDs: [String]
     var conflictWarnings: [String]
     var enabled: Bool
+    /// 人工锁定：开启后后台自动同步、终态整理与离线审计不覆写基础设定字段（仍允许记录动态近况）。
+    var isLocked: Bool
     var updatedAt: Date
 
     init(
@@ -703,6 +705,7 @@ struct EntityPage: Identifiable, Codable, Hashable {
         currentFactIDs: [String] = [],
         conflictWarnings: [String] = [],
         enabled: Bool = true,
+        isLocked: Bool = false,
         updatedAt: Date = Date()
     ) {
         self.id = id
@@ -718,6 +721,7 @@ struct EntityPage: Identifiable, Codable, Hashable {
         self.currentFactIDs = currentFactIDs
         self.conflictWarnings = conflictWarnings
         self.enabled = enabled
+        self.isLocked = isLocked
         self.updatedAt = updatedAt
     }
 
@@ -737,6 +741,7 @@ struct EntityPage: Identifiable, Codable, Hashable {
         currentFactIDs = (try? c.decode([String].self, forKey: .currentFactIDs)) ?? []
         conflictWarnings = (try? c.decode([String].self, forKey: .conflictWarnings)) ?? []
         enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
+        isLocked = (try? c.decode(Bool.self, forKey: .isLocked)) ?? false
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
     }
 

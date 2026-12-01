@@ -49,10 +49,15 @@ struct WorldPane: View {
     @State private var pendingAuditCount = 0
     @State private var auditRefreshTrigger = 0
 
+    private struct RawResponsePayload: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
     @State private var busy: WorldBusy? = nil
     @State private var statusMessage: String? = nil
     @State private var lastRawResponse: String? = nil
-    @State private var showingRawResponse = false
+    @State private var presentedRawResponse: RawResponsePayload? = nil
     @State private var worldTask: Task<Void, Never>?
 
     @ScaledMetric(relativeTo: .footnote) private var statusSlotHeight: CGFloat = 36
@@ -158,8 +163,8 @@ struct WorldPane: View {
         .onDisappear {
             session.scheduleSave()
         }
-        .sheet(isPresented: $showingRawResponse) {
-            WorldRawResponseSheet(text: lastRawResponse ?? "")
+        .sheet(item: $presentedRawResponse) { payload in
+            WorldRawResponseSheet(text: payload.text)
         }
     }
 
@@ -324,7 +329,8 @@ struct WorldPane: View {
 
     private var rawResponseButton: some View {
         Button {
-            showingRawResponse = true
+            guard let raw = lastRawResponse, !raw.isEmpty else { return }
+            presentedRawResponse = RawResponsePayload(text: raw)
         } label: {
             HStack(spacing: Theme.Spacing.s) {
                 Text("查看上一次原始响应")
