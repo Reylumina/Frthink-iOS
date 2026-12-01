@@ -424,10 +424,13 @@ private struct WriterReasoningDisclosure<Content: View>: View {
                 HStack(spacing: Theme.Spacing.xs) {
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.semibold))
-                    Text(expanded
-                         ? "收起思考过程（\(characterCount.formatted()) 字）"
-                         : "思考过程（\(characterCount.formatted()) 字）")
+                        .contentTransition(.symbolEffect(.replace))
+                    Text(expanded ? "收起思考过程" : "思考过程")
                         .font(Font.caption.weight(.semibold))
+                    Text("（\(characterCount.formatted()) 字）")
+                        .font(Theme.numericSmall)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(.secondary)
@@ -435,6 +438,7 @@ private struct WriterReasoningDisclosure<Content: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .sensoryFeedback(.selection, trigger: expanded)
             .accessibilityLabel(expanded ? "收起思考过程" : "展开思考过程")
 
             if expanded {

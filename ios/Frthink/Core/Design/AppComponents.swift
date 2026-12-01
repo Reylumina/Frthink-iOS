@@ -246,6 +246,40 @@ struct ProviderIcon: View {
 
 // MARK: - 区块标题
 
+/// 带轻量符号切换与触感反馈的复制按钮：复制后短暂停留为对勾图标并自动复原。
+struct CopyFeedbackButton: View {
+    let title: String
+    var copiedTitle: String = "已复制"
+    let text: String
+    var onCopy: (() -> Void)? = nil
+
+    @State private var copied = false
+    @State private var copyTick = 0
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            copied = true
+            copyTick &+= 1
+            onCopy?()
+        } label: {
+            Label(
+                copied ? copiedTitle : title,
+                systemImage: copied ? "checkmark" : "doc.on.doc"
+            )
+            .font(Theme.labelSmall)
+            .contentTransition(.symbolEffect(.replace))
+        }
+        .sensoryFeedback(.success, trigger: copyTick)
+        .task(id: copyTick) {
+            guard copyTick > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(1_400))
+            guard !Task.isCancelled else { return }
+            copied = false
+        }
+    }
+}
+
 /// Form / List 的 Section header。
 ///
 /// 中文没有大小写，默认的 uppercase 不适用；层级交给字重与颜色。

@@ -57,6 +57,7 @@ struct LibraryView: View {
         .softScrollEdge()
         // 移入回收站、新建、恢复都会增删行；列表增删使用 motionLayout。
         .themeAnimation(Theme.motionLayout, value: store.activeProjects.count)
+        .sensoryFeedback(.warning, trigger: store.trashedProjects.count)
         .groupedPageBackground()
         .navigationTitle("书架")
         .navigationBarTitleDisplayMode(.large)

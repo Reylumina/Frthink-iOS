@@ -399,6 +399,11 @@ struct WorldRawResponseSheet: View {
             .navigationTitle("原始响应")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if !text.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        CopyFeedbackButton(title: "复制", text: text)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { dismiss() }
                 }
