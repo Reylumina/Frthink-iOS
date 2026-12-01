@@ -1,0 +1,769 @@
+import Foundation
+
+extension SelfCheck {
+    @MainActor
+    static func runArchiveAndStoreChecks() {
+        // 分段要带正确的码点范围：P27/P28/P29 靠它告诉模型本段在全文的位置
+        check("world.chunkRanges") {
+            let line = "第一卷 雨夜\n她把伞收起来，走进书店。\n\n"
+            let source = String(repeating: line, count: 12)
+            let chunks = WorldDigest.chunks(of: source, tokenBudget: 24, overlapTokens: 6)
+            try expect(chunks.count > 1, "测试正文应被切成多段")
+            let scalars = Array(source.unicodeScalars)
+            for chunk in chunks {
+                try expect(
+                    chunk.startCodePoint >= 0
+                        && chunk.endCodePoint <= scalars.count
+                        && chunk.startCodePoint < chunk.endCodePoint,
+                    "码点范围越界：\(chunk.startCodePoint)..<\(chunk.endCodePoint)"
+                )
+                var view = String.UnicodeScalarView()
+                for scalar in scalars[chunk.startCodePoint..<chunk.endCodePoint] {
+                    view.append(scalar)
+                }
+                let slice = String(view)
+                try expect(slice == chunk.text, "码点范围与段文本不一致")
+            }
+            try expect(chunks.first?.startCodePoint == 0, "首段起点应为 0")
+            try expect(
+                chunks.last?.endCodePoint == scalars.count,
+                "末段终点应为全文字数"
+            )
+            return "\(chunks.count) 段范围 ok"
+        }
+
+        // 哈希字段用完整 SHA-256（64 hex），与 Android sourceSha256 对齐
+        check("hash.sha256") {
+            let hash = ContentHash.of("abc")
+            try expect(
+                hash == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "SHA-256 向量不对：\(hash)"
+            )
+            return "SHA-256 64hex ok"
+        }
+
+        // 导出往返：消息多版本与文风笔记不能只剩当前一版/空串
+        check("archive.roundTripVariants") {
+            var payload = ProjectPayload()
+            payload.world.styleNotes = "STYLE_NOTE"
+            var message = ChatMessage(id: "m-roundtrip", role: .assistant, content: "v0")
+            message.variants = ["v0", "v1", "v2"]
+            message.selectedVariant = 1
+            payload.messages = [message]
+            let project = Project(id: "roundtrip", title: "往返")
+            let backup = FrthinkArchive.ProjectBackup(
+                project: project,
+                payload: payload,
+                sourceText: "",
+                translations: [
+                    TranslationSegment(
+                        owner: "owner",
+                        project: project.id,
+                        sourceHash: "hash-1",
+                        segment: 0,
+                        payload: "第一段译文"
+                    )
+                ],
+                universeEntries: []
+            )
+            let data = try FrthinkArchive.makeFullArchive(
+                settings: AppSettings(),
+                projects: [backup],
+                activeProjectID: project.id
+            )
+            let reopened = try FrthinkArchive.readFullBackup(data)
+            let restored = reopened.projects[0].snapshot.projectPayload
+            try expect(
+                restored.messages.first?.variants == ["v0", "v1", "v2"],
+                "导出后消息版本丢失：\(restored.messages.first?.variants ?? [])"
+            )
+            try expect(
+                restored.messages.first?.selectedVariant == 1,
+                "导出后选中版本错位：\(restored.messages.first?.selectedVariant ?? -1)"
+            )
+            try expect(
+                restored.world.styleNotes == "STYLE_NOTE",
+                "导出后文风笔记丢失：\(restored.world.styleNotes)"
+            )
+            let restoredTranslation = reopened.projects[0].translations.first
+            try expect(
+                restoredTranslation?.payload == "第一段译文"
+                    && restoredTranslation?.segment == 0
+                    && restoredTranslation?.project == project.id,
+                "导出后译文分段丢失或归属错位"
+            )
+            return "消息多版本 / 文风笔记 / 译文往返 ok"
+        }
+
+        // 10 · 解码失败需明确指出缺失的具体键名
+        check("archive.decodeDetail") {
+            var broken = ArchiveFixture.payload()
+            broken.removeValue(forKey: "projects")
+            let data = try ArchiveFixture.envelope(payload: broken)
+            do {
+                _ = try FrthinkArchive.openAny(data)
+                throw Failure(message: "缺 projects 的存档不应导入成功")
+            } catch let error as FrthinkArchiveError {
+                let message = error.errorDescription ?? ""
+                try expect(message.contains("projects"),
+                           "错误信息应带缺失键名 projects，实际：\(message)")
+                return message
+            }
+        }
+
+        // 12 · 思考档位请求体（关闭时不追加、开启时按供应方规范传递正确字段）
+        check("llm.thinkingLevel") {
+            let base = LLMRequest(model: "m", messages: [.user("hi")], stream: false)
+
+            func body(
+                _ request: LLMRequest,
+                kind: ProviderKind,
+                level: ThinkingLevel,
+                offStyle: ReasoningOffStyle = .none
+            ) throws -> [String: Any] {
+                let data = request.jsonBody(
+                    isDeepSeek: kind == .deepseek,
+                    kind: kind,
+                    providerLevel: level,
+                    offStyle: offStyle
+                )
+                return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+            }
+
+            let off = try body(base, kind: .deepseek, level: .off)
+            try expect((off["thinking"] as? [String: String])?["type"] == "disabled",
+                       "DeepSeek 关闭时应发 thinking.disabled")
+            try expect(off["reasoning_effort"] == nil, "关闭时不应发 reasoning_effort")
+
+            let deep = try body(base, kind: .deepseek, level: .max)
+            try expect((deep["thinking"] as? [String: String])?["type"] == "enabled",
+                       "DeepSeek 开启时应发 thinking.enabled")
+            try expect(deep["reasoning_effort"] as? String == "max",
+                       "DeepSeek 应发 reasoning_effort=max")
+            try expect(deep["temperature"] == nil, "思考开启时不应发 temperature")
+
+            let router = try body(base, kind: .openRouter, level: .low)
+            try expect((router["reasoning"] as? [String: String])?["effort"] == "low",
+                       "OpenRouter 应发 reasoning.effort=low")
+            try expect(router["reasoning_effort"] == nil,
+                       "OpenRouter 不应同时发 reasoning_effort")
+
+            let compat = try body(base, kind: .openAICompatible, level: .high)
+            try expect(compat["reasoning_effort"] as? String == "high",
+                       "OpenAI 兼容应发 reasoning_effort=high")
+
+            // 显式关闭思考时，即使把供应方档位设为最高也必须覆盖。
+            let forcedOff = LLMRequest(
+                model: "m",
+                messages: [.user("hi")],
+                stream: false,
+                thinking: false,
+                failOnLength: true
+            )
+            let structured = try body(forcedOff, kind: .deepseek, level: .max)
+            try expect(
+                (structured["thinking"] as? [String: String])?["type"] == "disabled",
+                "显式关闭时应覆盖供应方档位，关闭 thinking"
+            )
+            try expect(structured["reasoning_effort"] == nil,
+                       "关闭 thinking 后不应再发 reasoning_effort")
+
+            // 关闭思考时按供应方选的字段：默认不发，选了才追加。
+            let quiet = try body(base, kind: .openAICompatible, level: .off)
+            try expect(quiet["reasoning"] == nil && quiet["enable_thinking"] == nil,
+                       "默认关闭思考不应追加任何字段")
+
+            let routerOff = try body(
+                base, kind: .openRouter, level: .off, offStyle: .reasoningDisabled
+            )
+            try expect((routerOff["reasoning"] as? [String: Bool])?["enabled"] == false,
+                       "选了 reasoning.enabled=false 时应发该字段")
+
+            let localOff = try body(
+                base, kind: .openAICompatible, level: .off, offStyle: .enableThinkingFalse
+            )
+            try expect(localOff["enable_thinking"] as? Bool == false,
+                       "选了 enable_thinking=false 时应发该字段")
+            try expect(routerOff["reasoning_effort"] == nil,
+                       "关闭思考后不应再发 reasoning_effort")
+
+            return "off/deep/router/compat/explicit-close/offStyle ok"
+        }
+
+        // Anthropic /v1/messages 请求体与供应方品牌识别
+        check("llm.anthropicAndBranding") {
+            let leadingAssistant = LLMRequest(
+                model: "claude-sonnet-5-5",
+                messages: [.system("sys"), .assistant("prev"), .user("u1"), .user("u2")],
+                stream: false,
+                temperature: 0.7,
+                maxTokens: 4096
+            )
+            let data = AnthropicClient.requestBody(for: leadingAssistant, providerLevel: .high)
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+            try expect(obj["system"] as? String == "sys", "Anthropic 应把 system 拆到顶层字段")
+            let msgs = obj["messages"] as? [[String: Any]] ?? []
+            try expect(msgs.first?["role"] as? String == "user", "Anthropic 首条非 system 消息必须为 user")
+            try expect(msgs.count == 3, "连续两条 user 应合并为一条")
+            try expect((obj["thinking"] as? [String: Any])?["type"] as? String == "enabled",
+                       "Anthropic 开启思考应发 thinking.enabled")
+            try expect(obj["temperature"] as? Double == 1.0,
+                       "Anthropic 开启思考时 temperature 应为 1.0")
+
+            let toolReq = LLMRequest(
+                model: "claude-sonnet-5-5",
+                messages: [.user("extract")],
+                stream: false,
+                maxTokens: 4096,
+                tools: [LLMToolDefinition(name: "create_character_card", description: "d", parametersJSON: #"{"type":"object"}"#)],
+                toolChoiceName: "create_character_card",
+                parallelToolCalls: false
+            )
+            let toolData = AnthropicClient.requestBody(for: toolReq, providerLevel: .max)
+            let toolObj = try JSONSerialization.jsonObject(with: toolData) as? [String: Any] ?? [:]
+            try expect(toolObj["thinking"] == nil, "强制 tool_choice 时不应发 thinking")
+            try expect((toolObj["tool_choice"] as? [String: Any])?["name"] as? String == "create_character_card",
+                       "Anthropic tool_choice 应指定工具名")
+
+            // 品牌识别（OpenAI 兼容不包含 DeepSeek / OpenRouter / Claude，未知 host 回落 ProviderOpenAI）
+            try expect(ProviderKind.anthropic.logoAssetName(forBaseURL: nil) == "ProviderAnthropic",
+                       "Claude 应使用 ProviderAnthropic")
+            try expect(ProviderKind.openAICompatible.logoAssetName(forBaseURL: "https://api.kimi.com/coding/v1") == "ProviderKimi",
+                       "Kimi Coding Plan 应识别为 ProviderKimi")
+            try expect(ProviderKind.openAICompatible.logoAssetName(forBaseURL: "https://open.bigmodel.cn/api/coding/paas/v4") == "ProviderZai",
+                       "GLM Coding Plan 应识别为 ProviderZai")
+            try expect(ProviderKind.openAICompatible.logoAssetName(forBaseURL: "https://api.deepseek.com") == "ProviderOpenAI",
+                       "OpenAI 兼容不应再匹配 DeepSeek")
+            try expect(ProviderKind.openAICompatible.logoAssetName(forBaseURL: "https://proxy.example.com/openai/v1") == "ProviderOpenAI",
+                       "未知 host 不应受路径 /openai/ 干扰，应回落 ProviderOpenAI")
+            try expect(ModelCatalog.latest(for: .anthropic) == "claude-sonnet-5-5",
+                       "Anthropic 默认模型应为最新 claude-sonnet-5-5")
+            try expect(TokenEstimator.contextWindow(for: "claude-sonnet-5-5") == 1_000_000,
+                       "Claude 5.5 上下文窗口应为 1M")
+
+            return "anthropic request + brand rules ok"
+        }
+
+        // 200 流里的 error 块不能被静默丢弃
+        check("llm.streamError") {
+            let errorJSON = #"{"error":{"message":"rate limit exceeded","type":"rate_limit"}}"#
+            try expect(
+                OpenAICompatibleClient.streamErrorDetail(from: Data(errorJSON.utf8))
+                    == "rate_limit：rate limit exceeded",
+                "SSE 错误块没有解出详情"
+            )
+            let normalJSON = #"{"choices":[{"delta":{"content":"hi"}}]}"#
+            try expect(
+                OpenAICompatibleClient.streamErrorDetail(from: Data(normalJSON.utf8)) == nil,
+                "正常 chunk 不应被当成错误"
+            )
+            try expect(
+                LLMError.streamError(detail: "x").localizedDescription == "生成中断：x",
+                "streamError 文案不对"
+            )
+            return "SSE 错误块识别 ok"
+        }
+
+        // 13 · 真实备份（Real Archive Verify 注入 fixture）：解码 → 再导出 → 重开 → 落盘读回
+        check("archive.realBackup") {
+            guard let url = Bundle.main.url(
+                forResource: "fixture-backup",
+                withExtension: "frthink"
+            ) else {
+                return "skipped (no fixture)"
+            }
+            let data = try Data(contentsOf: url)
+            let archive = try FrthinkArchive.openAny(data)
+            guard case .full(let original) = archive else {
+                throw Failure(message: "真实备份应识别为全量备份")
+            }
+            try expect(original.projects.count == 2,
+                       "应 2 本书，实际 \(original.projects.count)")
+
+            let first = original.projects[0].snapshot.projectPayload
+            let second = original.projects[1].snapshot.projectPayload
+            try expect(first.manuscript.count == 564_212,
+                       "第一本正文应为 564212，实际 \(first.manuscript.count)")
+            try expect(second.manuscript.count == 554_514,
+                       "第二本正文应为 554514，实际 \(second.manuscript.count)")
+            try expect(first.messages.count == 46 && second.messages.count == 42,
+                       "消息数不对：\(first.messages.count)/\(second.messages.count)")
+            try expect(first.world.characters.count == 24
+                        && second.world.characters.count == 24,
+                       "人物卡数不对")
+            try expect(first.world.worldbookEntries.count == 1,
+                       "世界书数不对")
+            try expect(first.world.events.isEmpty,
+                       "事件卡数不对")
+            try expect(original.settings.autoConversationSummary,
+                       "自动摘要开关没导入")
+            try expect(original.settings.conversationSummaryThresholdPercent == 95,
+                       "自动摘要阈值没导入")
+            try expect(original.settings.inputBudgetTokens == 1_000_000,
+                       "输入预算没导入")
+
+            let exported = try FrthinkArchive.makeFullArchive(
+                settings: original.settings,
+                projects: original.projects,
+                activeProjectID: original.activeProjectID
+            )
+            let reopened = try FrthinkArchive.readFullBackup(exported)
+            try expect(reopened.projects.count == original.projects.count,
+                       "导出后书数变了")
+            for (before, after) in zip(original.projects, reopened.projects) {
+                let a = before.snapshot.projectPayload
+                let b = after.snapshot.projectPayload
+                try expect(a.manuscript == b.manuscript, "导出后正文变了")
+                try expect(a.messages.count == b.messages.count, "导出后消息数变了")
+                try expect(a.world.characters.count == b.world.characters.count,
+                           "导出后人物卡数变了")
+                try expect(a.world.events.count == b.world.events.count,
+                           "导出后事件卡数变了")
+                try expect(a.world.currentState == b.world.currentState,
+                           "导出后世界状态变了")
+                try expect(before.sourceText == after.sourceText, "导出后原文变了")
+            }
+
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("frthink-real-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let files = FileStore(root: root)
+            let restored = try FrthinkArchive.restore(
+                original.projects,
+                into: files,
+                ownerID: "real-fixture"
+            )
+            try expect(restored.count == 2, "真实备份落盘失败")
+            let reloaded = files.loadFullPayload(restored[0].id)
+            try expect(reloaded.manuscript.count == first.manuscript.count,
+                       "落盘正文长度变了")
+            return "real backup import/export/restore PASS"
+        }
+
+        // 14 · 书稿落盘加密：密文、读回、旧明文迁移、篡改拒绝
+        check("store.encryption") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("frthink-enc-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let files = FileStore(root: root)
+            let projectID = "enc-fixture"
+            var payload = ProjectPayload()
+            payload.manuscript = "ENCRYPTION_MARKER 正文"
+            try files.savePayload(payload, projectID: projectID)
+
+            let url = files.projectDirectory(projectID)
+                .appendingPathComponent("payload.json")
+            let sealed = try Data(contentsOf: url)
+            try expect(PayloadCipher.isEncrypted(sealed), "payload.json 应带加密魔数")
+            try expect(sealed.range(of: Data("ENCRYPTION_MARKER".utf8)) == nil,
+                       "密文里不应出现正文标记")
+            try expect(files.loadPayload(projectID).manuscript == payload.manuscript,
+                       "解密读回不一致")
+
+            // 旧明文需自动迁移：写入明文数据后执行单次读取，文件应自动迁移为密文格式。
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(payload).write(to: url, options: .atomic)
+            try expect(files.loadPayload(projectID).manuscript == payload.manuscript,
+                       "旧明文读不回")
+            let migrated = try Data(contentsOf: url)
+            try expect(PayloadCipher.isEncrypted(migrated), "旧明文没有加密迁移")
+
+            // 认证标签被篡改后必须解密失败，禁止静默返回错误数据。
+            var tampered = sealed
+            tampered[tampered.count - 1] ^= 0xFF
+            var rejected = false
+            do { _ = try PayloadCipher.open(tampered) } catch { rejected = true }
+            try expect(rejected, "被篡改的密文不应解密成功")
+
+            // 原文、译文与 payload 用同一套落盘加密。
+            let sourceText = "SOURCE_MARKER 原文"
+            try files.saveSource(sourceText, projectID: projectID)
+            let sourceURL = files.projectDirectory(projectID)
+                .appendingPathComponent("source.json")
+            let sealedSource = try Data(contentsOf: sourceURL)
+            try expect(PayloadCipher.isEncrypted(sealedSource), "source.json 应带加密魔数")
+            try expect(
+                sealedSource.range(of: Data("SOURCE_MARKER".utf8)) == nil,
+                "source 密文里不应出现原文标记"
+            )
+            try expect(files.loadSource(projectID) == sourceText, "source 解密读回不一致")
+
+            let segment = TranslationSegment(
+                owner: "owner",
+                project: projectID,
+                sourceHash: "h",
+                segment: 0,
+                payload: "TRANSLATION_MARKER 译文",
+                // ISO-8601 只保留整秒；固定时间戳避免 Date 亚秒精度导致相等断言失败。
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+            try files.saveTranslations([segment], projectID: projectID)
+            let translationURL = files.projectDirectory(projectID)
+                .appendingPathComponent("translations.json")
+            let sealedTranslation = try Data(contentsOf: translationURL)
+            try expect(
+                PayloadCipher.isEncrypted(sealedTranslation),
+                "translations.json 应带加密魔数"
+            )
+            try expect(
+                sealedTranslation.range(of: Data("TRANSLATION_MARKER".utf8)) == nil,
+                "translations 密文里不应出现译文标记"
+            )
+            try expect(
+                files.loadTranslations(projectID) == [segment],
+                "translations 解密读回不一致"
+            )
+
+            // 旧明文迁移：source 与 translations 都要转成密文。
+            try encoder.encode(FileStore.SourceDocument(text: "OLD_SOURCE"))
+                .write(to: sourceURL, options: .atomic)
+            try expect(files.loadSource(projectID) == "OLD_SOURCE", "旧 source 明文读不回")
+            let migratedSource = try Data(contentsOf: sourceURL)
+            try expect(
+                PayloadCipher.isEncrypted(migratedSource),
+                "旧 source 明文没有加密迁移"
+            )
+
+            try encoder.encode([segment])
+                .write(to: translationURL, options: .atomic)
+            try expect(
+                files.loadTranslations(projectID) == [segment],
+                "旧 translations 明文读不回"
+            )
+            let migratedTranslation = try Data(contentsOf: translationURL)
+            try expect(
+                PayloadCipher.isEncrypted(migratedTranslation),
+                "旧 translations 明文没有加密迁移"
+            )
+
+            // 正文独立文件：优先于 payload.json 里的旧 manuscript。
+            try files.saveBody(
+                "BODY_MARKER 正文",
+                chapters: [Chapter(title: "第一章", location: 0)],
+                projectID: projectID
+            )
+            let pagesURL = files.projectDirectory(projectID)
+                .appendingPathComponent("body.pages", isDirectory: true)
+            let pageURL = pagesURL.appendingPathComponent("0000.bin")
+            let metaURL = files.projectDirectory(projectID)
+                .appendingPathComponent("body.meta.json")
+            let sealedPage = try Data(contentsOf: pageURL)
+            try expect(PayloadCipher.isEncrypted(sealedPage), "正文页应带加密魔数")
+            try expect(
+                sealedPage.range(of: Data("BODY_MARKER".utf8)) == nil,
+                "正文页密文里不应出现正文标记"
+            )
+            let sealedMeta = try Data(contentsOf: metaURL)
+            try expect(PayloadCipher.isEncrypted(sealedMeta), "body.meta.json 应加密")
+            try expect(files.loadBodyMeta(projectID)?.pageCount == 1, "页数元数据不对")
+            try expect(
+                files.loadBodyPage(projectID, index: 0) == "BODY_MARKER 正文",
+                "单页解密不一致"
+            )
+            let bodyLoaded = files.loadFullPayload(projectID)
+            try expect(bodyLoaded.manuscript == "BODY_MARKER 正文", "正文文件读回不一致")
+            try expect(bodyLoaded.chapters.first?.title == "第一章", "章节索引读回不一致")
+
+            // 缺正文文件时回退到旧 payload.json，兼容拆分前的书。
+            try FileManager.default.removeItem(at: pagesURL)
+            try FileManager.default.removeItem(at: metaURL)
+            try expect(
+                files.loadPayload(projectID).manuscript == payload.manuscript,
+                "缺正文页时应回退旧 payload"
+            )
+
+            return "落盘密文 / 读回 / 明文迁移 / 篡改拒绝 / 原文与译文 / 正文独立文件 均通过"
+        }
+
+        // 损坏的 payload 禁止作为空书稿处理：以只读模式打开，且阻止任何写盘操作
+        check("store.corruptPayload") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("frthink-corrupt-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let files = FileStore(root: root)
+            let project = Project(id: "corrupt-book", title: "损坏测试")
+            try files.saveProject(project)
+            let payloadURL = files.projectDirectory(project.id)
+                .appendingPathComponent("payload.json")
+            try Data("这不是 JSON".utf8).write(to: payloadURL, options: .atomic)
+
+            let store = AppStore(fileStore: files)
+            let session = store.openSession(for: project)
+            try expect(session.isReadOnly, "损坏 payload 应按只读打开")
+            try expect(
+                store.errorMessage?.contains("只读") == true,
+                "应上屏只读原因：\(store.errorMessage ?? "nil")"
+            )
+
+            let before = try Data(contentsOf: payloadURL)
+            session.payload.composerDraft = "不应落盘"
+            session.saveNow()
+            let after = try Data(contentsOf: payloadURL)
+            try expect(before == after, "只读会话不应覆盖 payload.json")
+            return "损坏 payload 只读保护 ok"
+        }
+
+        // 15 · 摘要元数据：键格式、sourceHash、历史版本
+        check("summary.metadata") {
+            let helloKey = SummaryKey.messageKey(id: "abc", content: "hello")
+            try expect(
+                helloKey
+                    == "user:abc:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "summary key 格式不对：\(helloKey)"
+            )
+            var world = WorldBook(longTermRules: "旧规则", summaryUpdatedAt: 1)
+            let changed = world.applySummaryUpdate(
+                content: "新规则",
+                newKeys: [helloKey],
+                now: 123
+            )
+            try expect(changed && world.longTermRules == "新规则", "摘要内容没更新")
+            try expect(
+                world.summarySourceHash
+                    == "942c595c944e9ab6c574e53335124f9a97e0a51602586b80a2aebfc80b57edb0",
+                "sourceHash 不对：\(world.summarySourceHash)"
+            )
+            try expect(world.summarizedMessageIDs == ["abc"], "消息 id 没回填")
+            try expect(
+                world.summaryPreviousRevisions.last?.content == "旧规则",
+                "旧内容没进历史版本"
+            )
+            try expect(
+                world.summaryRulesVersion == 1 && world.summaryUpdatedAt == 123,
+                "规则版本或更新时间不对"
+            )
+
+            let worldKey = SummaryKey.messageKey(id: "def", content: "world")
+            _ = world.applySummaryUpdate(content: "再新", newKeys: [worldKey], now: 456)
+            try expect(
+                world.summarySourceHash
+                    == "770926506986066dc43911ce2e4ef13f0e575124d24c1806db0db24f8b6dbe9a",
+                "多键 sourceHash 不对：\(world.summarySourceHash)"
+            )
+            for index in 0..<12 {
+                _ = world.applySummaryUpdate(
+                    content: "v\(index)",
+                    newKeys: [],
+                    now: Int64(index)
+                )
+            }
+            try expect(
+                world.summaryPreviousRevisions.count == 10,
+                "历史版本应只保留 10 条，实际 \(world.summaryPreviousRevisions.count)"
+            )
+            return "键 / SHA-256 / 历史版本 均通过"
+        }
+
+        // 恢复上一版摘要：弹出最后一条历史记录，回滚内容与源键，并更新 updatedAt 为当前时间
+        check("summary.restore") {
+            var world = WorldBook()
+            let key = SummaryKey.messageKey(id: "m1", content: "要求")
+            _ = world.applySummaryUpdate(content: "第一版", newKeys: [key], now: 100)
+            _ = world.applySummaryUpdate(content: "第二版", newKeys: [], now: 200)
+            try expect(
+                world.summaryPreviousRevisions.count == 1,
+                "应用两次后应有一条历史，实际 \(world.summaryPreviousRevisions.count)"
+            )
+            try expect(world.restorePreviousSummary(now: 300), "应能恢复上一版")
+            try expect(world.longTermRules == "第一版", "恢复内容不对：\(world.longTermRules)")
+            try expect(
+                world.summaryPreviousRevisions.isEmpty,
+                "恢复后历史应弹出"
+            )
+            try expect(world.summaryUpdatedAt == 300, "恢复后更新时间应为当前")
+            try expect(
+                world.summarySourceMessageKeys == [key],
+                "恢复后源键未回滚：\(world.summarySourceMessageKeys)"
+            )
+            try expect(
+                !world.restorePreviousSummary(now: 400),
+                "没有历史时不应恢复"
+            )
+            return "恢复上一版 / 时间戳 ok"
+        }
+
+        // 生成中断恢复：进程在生成过程中被终止后，下次启动需将消息标记为中断状态。
+        check("generation.recovery") {
+            var payload = ProjectPayload()
+            payload.generatingMessageID = "msg-1"
+            try expect(
+                payload.recoverInterruptedGeneration() == "msg-1",
+                "未恢复生成中的消息"
+            )
+            try expect(payload.generatingMessageID == nil, "generatingMessageID 未清空")
+            try expect(
+                payload.interruptedMessageIDs == ["msg-1"],
+                "中断标记未写入"
+            )
+            try expect(
+                payload.recoverInterruptedGeneration() == nil,
+                "没有生成任务时不应重复标记"
+            )
+            return "生成中断恢复通过"
+        }
+
+        // 16 · 大正文 JSON 编解码耗时（只记录，不做硬门槛）
+        check("perf.manuscriptCodec") {
+            let body = String(repeating: "字", count: 200_000)
+            let payload = ProjectPayload(manuscript: body)
+            let started = Date()
+            let data = try FrthinkArchive.jsonEncoder.encode(payload)
+            let decoded = try FrthinkArchive.jsonDecoder.decode(
+                ProjectPayload.self,
+                from: data
+            )
+            let milliseconds = Int(Date().timeIntervalSince(started) * 1000)
+            try expect(decoded.manuscript.count == body.count,
+                       "编解码后正文长度不一致")
+            return "20 万字 payload 编解码 \(milliseconds)ms，\(data.count / 1024)KB"
+        }
+
+        // 17 · 章节扫描耗时（正文是拼出来的，避免测到 I/O）
+        check("perf.chapterScan") {
+            var parts: [String] = []
+            parts.reserveCapacity(2_000)
+            for index in 0..<2_000 {
+                parts.append("第\(index)章 测试\n这是一段正文。\n")
+            }
+            let body = parts.joined()
+            let started = Date()
+            let chapters = ChapterScanner.scan(body)
+            let milliseconds = Int(Date().timeIntervalSince(started) * 1000)
+            try expect(chapters.count == 2_000,
+                       "章节数不对：应 2000，实际 \(chapters.count)")
+            return "\(body.count) 字扫出 \(chapters.count) 章，\(milliseconds)ms"
+        }
+
+        // 世界书空正文仍要生成块：APK 只按 enabled 过滤，不看 content
+        check("prompt.emptyWorldbook") {
+            var world = WorldBook()
+            world.worldbookEntries = [
+                WorldbookEntry(title: "EMPTY_WORLDBOOK", body: "")
+            ]
+            let assembly = PromptAssembly.from(
+                world: world,
+                manuscript: "",
+                assistantSupplement: "",
+                settings: AppSettings(),
+                projectID: "p-empty"
+            )
+            let system = PromptComposer.systemPrompt(
+                from: PromptComposer.writingBlocks(assembly)
+            )
+            try expect(
+                system.contains("# EMPTY_WORLDBOOK"),
+                "空正文世界书没有生成标题块"
+            )
+            return "空正文世界书块 ok"
+        }
+
+        // 世界字段追加：换行分隔，禁止将新增事实拼接为连续分号
+        check("world.mergePunctuation") {
+            let merged = WorldMerge.appended("旧事实。", "新事实一。新事实二。")
+            try expect(
+                merged == "旧事实。\n新事实一。\n新事实二。",
+                "追加结果不应使用分号连接：\(merged)"
+            )
+            try expect(!merged.contains("；"), "追加结果里不应出现分号")
+            return "换行追加 ok"
+        }
+
+        // 事件卡合并：同名仅补充字段、空标题忽略、其他事件新增，禁止全表覆盖重写。
+        check("world.mergeEvents") {
+            let existing = [
+                EventCard(title: "雨夜来客", characters: ["林昭"], cause: "林昭找书")
+            ]
+            let result = WorldMerge.mergeEvents(
+                existing: existing,
+                incoming: [
+                    EventCard(
+                        title: "雨夜来客",
+                        scene: "旧书店",
+                        characters: ["林昭", "沈默"],
+                        cause: "林昭找书。答应帮忙。"
+                    ),
+                    EventCard(title: "   "),
+                    EventCard(title: "次日清晨", scene: "码头"),
+                ]
+            )
+            try expect(result.cards.count == 2, "事件数不对：\(result.cards.count)")
+            try expect(result.added == 1, "新增数不对：\(result.added)")
+            try expect(result.updated == 1, "更新数不对：\(result.updated)")
+            try expect(result.skipped == 1, "空标题应跳过：\(result.skipped)")
+            let merged = result.cards[0]
+            try expect(merged.scene == "旧书店", "空场景没有补入")
+            try expect(merged.characters == ["林昭", "沈默"], "人物没有去重并入")
+            try expect(merged.cause.contains("答应帮忙"), "旧原因后没有追加新原因")
+            try expect(merged.cause.hasPrefix("林昭找书"), "旧原因被覆盖")
+            try expect(merged.id == existing[0].id, "同名事件换了 ID，列表会跳")
+            return "同名合并 / 空标题跳过 / 新事件保留 ok"
+        }
+
+        // 宇宙条目：全局启用与本书勾选，缺一不可
+        check("universe.enabledGate") {
+            var settings = AppSettings()
+            settings.universeEntries = [
+                UniverseEntry(id: "on", title: "启用"),
+                UniverseEntry(id: "off", title: "停用", enabled: false),
+            ]
+            let injected = settings.enabledUniverseEntries(for: ["on", "off", "missing"])
+            try expect(
+                injected.map(\.id) == ["on"],
+                "只应注入全局启用且本书勾选的条目，实际 \(injected.map(\.id))"
+            )
+            try expect(
+                settings.enabledUniverseEntries(for: []).isEmpty,
+                "本书未勾选时不应注入"
+            )
+            let legacy = Data(
+                #"{"id":"x","title":"旧","body":"","kind":"worldbook","updatedAt":"2026-01-01T00:00:00Z"}"#
+                    .utf8
+            )
+            let decoded = try FrthinkArchive.jsonDecoder.decode(
+                UniverseEntry.self,
+                from: legacy
+            )
+            try expect(decoded.enabled, "旧存档缺少 enabled 时应默认启用")
+            return "宇宙全局启用 / 本书勾选 ok"
+        }
+
+        // 世界 JSON 校验：两个事件数组同时出现、别称类型不对都要报错
+        check("world.jsonValidation") {
+            let duplicated = """
+            {"events":[{"title":"甲","cause":"因"}],\
+            "plot_events":[{"title":"乙","cause":"因"}]}
+            """
+            do {
+                _ = try WorldJSON.parseEvents(duplicated)
+                throw WorldRunError(message: "同时给两个事件数组时应当报错")
+            } catch let error as WorldJSONError {
+                try expect(
+                    error.localizedDescription.contains("唯一事件数组"),
+                    "事件数组报错文案不对：\(error.localizedDescription)"
+                )
+            }
+
+            let badAlias = #"{"characters":[{"name":"甲","aliases":42}]}"#
+            do {
+                _ = try WorldJSON.parseWorldRefresh(badAlias)
+                throw WorldRunError(message: "别称类型错误时应当报错")
+            } catch let error as WorldJSONError {
+                try expect(
+                    error.localizedDescription.contains("人物别称格式无效"),
+                    "别称报错文案不对：\(error.localizedDescription)"
+                )
+            }
+
+            let single = try WorldJSON.parseEvents(
+                #"{"plot_events":[{"title":"乙","cause":"因"}]}"#
+            )
+            try expect(
+                single.count == 1 && single[0].title == "乙",
+                "只给 plot_events 时应能解析"
+            )
+            return "事件数组与别称校验 ok"
+        }
+
+    }
+}
