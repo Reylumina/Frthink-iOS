@@ -16,40 +16,40 @@ final class WriterController {
     // MARK: - 对外状态
 
     /// 正在生成：从发起请求到最后一个增量落盘。
-    private(set) var isGenerating = false
+    var isGenerating = false
 
     /// 正在流式写入的助手消息 id。气泡据此显示「正在生成」。
-    private(set) var streamingMessageID: String?
+    var streamingMessageID: String?
 
     /// 正在生成的正文（控制器侧缓冲）。流式期间气泡只读这里。
-    private(set) var streamingText = ""
+    var streamingText = ""
 
     /// 已生成字符数；增量累加，避免气泡每帧对全文做一次 `count`。
-    private(set) var streamingCharacterCount = 0
+    var streamingCharacterCount = 0
 
     /// 气泡显示刷新的次数（按 `displayInterval` 节流）。
-    private(set) var displayTick = 0
+    var displayTick = 0
 
     /// 本次请求的思考过程。
-    private(set) var streamingReasoning: String?
+    var streamingReasoning: String?
     /// 已收到的思考字符数。流式期间只靠它判断要不要刷新思考区，
     /// 不必每次刷新都比较长字符串。
-    private(set) var streamingReasoningCharacterCount = 0
+    var streamingReasoningCharacterCount = 0
     /// 思考过程文本同步节流时间戳，降低长思维链逐帧字符串拷贝频率。
-    @ObservationIgnored private var lastReasoningSyncTime: ContinuousClock.Instant?
+    @ObservationIgnored var lastReasoningSyncTime: ContinuousClock.Instant?
 
     /// 自动摘要进行中，避免并发重复请求。
-    @ObservationIgnored private var autoSummarizing = false
+    @ObservationIgnored var autoSummarizing = false
     /// 动态上下文 Sticky 黏性计数：记录各人物卡/事件卡/世界书词条剩余保持激活的轮数。
-    @ObservationIgnored private var stickyCharacterTurns: [String: Int] = [:]
-    @ObservationIgnored private var stickyEventTurns: [String: Int] = [:]
-    @ObservationIgnored private var stickyWorldbookTurns: [String: Int] = [:]
+    @ObservationIgnored var stickyCharacterTurns: [String: Int] = [:]
+    @ObservationIgnored var stickyEventTurns: [String: Int] = [:]
+    @ObservationIgnored var stickyWorldbookTurns: [String: Int] = [:]
 
     /// 正在后台组装提示词。此时还没有开始生成，界面显示「整理提示词…」。
     private(set) var isPreparing = false
 
     /// 正在执行只读工具回查时的轻量状态提示（无调用时为 nil）。
-    private(set) var activeToolStatus: String? = nil
+    var activeToolStatus: String? = nil
 
     private struct PreparedAssembly {
         let retryResult: WriterPromptRetryResult
@@ -78,28 +78,28 @@ final class WriterController {
 
     // MARK: - 内部状态
 
-    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored var task: Task<Void, Never>?
     /// 还没写进 session 的增量。攒着，按 `flushInterval` 批量落。
-    @ObservationIgnored private var pendingDelta = ""
+    @ObservationIgnored var pendingDelta = ""
     /// 自动摘要的后台任务；停止或切书时要能取消。
-    @ObservationIgnored private var summaryTask: Task<Void, Never>?
-    @ObservationIgnored private var reasoningBuffer = ""
-    @ObservationIgnored private var reasoningBufferCharacterCount = 0
-    @ObservationIgnored private var flushTask: Task<Void, Never>?
+    @ObservationIgnored var summaryTask: Task<Void, Never>?
+    @ObservationIgnored var reasoningBuffer = ""
+    @ObservationIgnored var reasoningBufferCharacterCount = 0
+    @ObservationIgnored var flushTask: Task<Void, Never>?
     /// 还没显示到气泡上的增量。按 `displayInterval` 刷新，避免一个 token 一帧。
-    @ObservationIgnored private var displayBuffer = ""
+    @ObservationIgnored var displayBuffer = ""
     /// `displayBuffer` 的字符数，增量维护。
-    @ObservationIgnored private var displayCharacterCount = 0
-    @ObservationIgnored private var displayTask: Task<Void, Never>?
+    @ObservationIgnored var displayCharacterCount = 0
+    @ObservationIgnored var displayTask: Task<Void, Never>?
     /// 切后台后向系统申请的额外执行时间；生成结束或过期时归还。
-    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// 系统收回后台时间：收尾时把消息标成中断。
-    @ObservationIgnored private var backgroundExpired = false
+    @ObservationIgnored var backgroundExpired = false
     /// 落盘间隔：只为防崩溃丢字，不驱动界面。
-    private let flushInterval: Duration = .seconds(3)
+    let flushInterval: Duration = .seconds(3)
 
     /// 界面刷新间隔：默认 33ms（约 30 帧/秒），低电量或机身过热时自动降频以省电控温。
-    private var displayInterval: Duration {
+    var displayInterval: Duration {
         let info = ProcessInfo.processInfo
         if info.isLowPowerModeEnabled { return .milliseconds(100) }
         switch info.thermalState {
@@ -141,7 +141,7 @@ final class WriterController {
     }
 
     /// 用户按过停止。流正常结束（没抛错）时也要按取消处理。
-    private var stopRequested = false
+    var stopRequested = false
 
     /// 上下文预算提示的内容。字段都在弹窗前算好，避免视图里再读供应方。
     struct BudgetAlert: Identifiable, Equatable {
@@ -704,7 +704,7 @@ final class WriterController {
 
     // MARK: - 上下文预算
 
-    private func activeClient(store: AppStore) throws -> (any LLMClient, ProviderSetting) {
+    func activeClient(store: AppStore) throws -> (any LLMClient, ProviderSetting) {
         guard let provider = store.settings.activeProvider else {
             throw LLMError.notConfigured
         }
@@ -716,7 +716,7 @@ final class WriterController {
     /// `effectiveInputBudget = min(inputBudget, contextWindow - outputBudget - 1024)`。
     ///
     /// 上下文窗口无法容纳输出预算时抛出异常，由上层统一处理错误并终止请求。
-    private func budget(for provider: ProviderSetting, settings: AppSettings) throws -> PromptBudget {
+    func budget(for provider: ProviderSetting, settings: AppSettings) throws -> PromptBudget {
         let window = settings.contextWindowTokens > 0
             ? settings.contextWindowTokens
             : TokenEstimator.contextWindow(for: provider.resolvedModel)
@@ -727,674 +727,4 @@ final class WriterController {
         )
     }
 
-    // MARK: - 流式
-
-    private func run(
-        client: any LLMClient,
-        provider: ProviderSetting,
-        plan: PromptBudget,
-        prepared: WriterPreparedPrompt,
-        session: ProjectSession,
-        store: AppStore,
-        messageID: String,
-        isNewMessage: Bool,
-        fallbackVariant: Int?
-    ) {
-        let messages = prepared.messages
-        isGenerating = true
-        streamingMessageID = messageID
-        streamingText = ""
-        streamingCharacterCount = 0
-        streamingReasoning = nil
-        streamingReasoningCharacterCount = 0
-        lastReasoningSyncTime = nil
-        displayTick = 0
-        pendingDelta = ""
-        reasoningBuffer = ""
-        reasoningBufferCharacterCount = 0
-        displayBuffer = ""
-        displayCharacterCount = 0
-        flushTask?.cancel()
-        flushTask = nil
-        displayTask?.cancel()
-        displayTask = nil
-        stopRequested = false
-        backgroundExpired = false
-        beginBackgroundTask()
-        session.beginGeneration(messageID: messageID)
-        // 先落一次盘，保证进程在首个 3 秒窗口内被杀也能看到“生成中”。
-        session.saveNow()
-
-        let request = LLMRequest(
-            model: provider.resolvedModel,
-            messages: messages,
-            stream: provider.stream,
-            temperature: provider.temperature,
-            maxTokens: plan.outputBudget,
-            // 思考档位由供应方设置统一决定。
-            attemptId: UUID().uuidString,
-            tools: prepared.tools.isEmpty ? nil : prepared.tools
-        )
-        let model = provider.resolvedModel
-        let useStreaming = provider.stream
-
-        // 记录这次实际发出去的提示词，供「提示词回看」。
-        session.recordRequestSnapshot(
-            model: model,
-            messages: messages,
-            sourceIds: prepared.sourceIds,
-            omittedHistoryMessages: prepared.omittedHistoryMessages,
-            maxTokens: request.maxTokens,
-            inputBudgetTokens: plan.effectiveInputBudget,
-            contextWindow: plan.contextWindow
-                ?? TokenEstimator.contextWindow(for: model),
-            estimatedInputTokens: prepared.estimatedInputTokens
-        )
-
-        let toolHistory = prepared.toolHistory
-        task = Task { @MainActor in
-            await runGeneration(
-                request: request,
-                client: client,
-                useStreaming: useStreaming,
-                toolHistory: toolHistory,
-                session: session,
-                store: store,
-                messageID: messageID,
-                isNewMessage: isNewMessage,
-                fallbackVariant: fallbackVariant,
-                model: model
-            )
-        }
-    }
-
-    private struct StreamRoundOutcome {
-        let toolCalls: [LLMToolCall]
-        let text: String
-        let reasoning: String
-        let finishReason: String?
-    }
-
-    @MainActor
-    private func runGeneration(
-        request: LLMRequest,
-        client: any LLMClient,
-        useStreaming: Bool,
-        toolHistory: [LLMMessage],
-        session: ProjectSession,
-        store: AppStore,
-        messageID: String,
-        isNewMessage: Bool,
-        fallbackVariant: Int?,
-        model: String
-    ) async {
-        var failure: Error?
-        do {
-            if useStreaming {
-                var currentRequest = request
-                var round = 0
-                while round <= NarrativeReadTools.maxStepsPerTurn {
-                    if round == NarrativeReadTools.maxStepsPerTurn {
-                        currentRequest.tools = nil
-                        currentRequest.toolChoiceName = nil
-                    }
-                    guard let outcome = try await streamSingleRound(
-                        currentRequest,
-                        round: round,
-                        client: client,
-                        session: session,
-                        messageID: messageID
-                    ) else {
-                        activeToolStatus = nil
-                        break
-                    }
-                    guard !Task.isCancelled, !stopRequested else {
-                        activeToolStatus = nil
-                        break
-                    }
-                    guard !outcome.toolCalls.isEmpty,
-                          round < NarrativeReadTools.maxStepsPerTurn else {
-                        if let finishReason = outcome.finishReason {
-                            handleStreamEvent(.finished(reason: finishReason), session: session, messageID: messageID)
-                        }
-                        activeToolStatus = nil
-                        break
-                    }
-
-                    if !outcome.text.isEmpty {
-                        resetRoundStreamingBuffers(session: session, messageID: messageID)
-                    }
-                    activeToolStatus = toolStatusDescription(for: outcome.toolCalls)
-                    let executions = await executeReadToolsInBackground(
-                        outcome.toolCalls,
-                        toolHistory: toolHistory,
-                        session: session,
-                        store: store
-                    )
-                    guard !Task.isCancelled, !stopRequested else {
-                        activeToolStatus = nil
-                        break
-                    }
-
-                    currentRequest.messages.append(
-                        .assistantToolCalls(
-                            outcome.toolCalls,
-                            content: outcome.text,
-                            reasoningContent: outcome.reasoning.isEmpty ? nil : outcome.reasoning
-                        )
-                    )
-                    for exec in executions {
-                        currentRequest.messages.append(
-                            .toolResult(callID: exec.callID, content: exec.output)
-                        )
-                    }
-                    currentRequest.attemptId = UUID().uuidString
-                    round += 1
-                }
-            } else {
-                // 用户在设置里关掉了流式：一次性拿完整段再落盘。
-                var directRequest = request
-                directRequest.tools = nil
-                let text = try await client.complete(directRequest)
-                if !text.isEmpty {
-                    streamingText = text
-                    streamingCharacterCount = text.count
-                    pendingDelta += text
-                    flushStreaming(session: session, messageID: messageID)
-                }
-            }
-        } catch {
-            failure = error
-        }
-        finish(
-            failure: failure,
-            session: session,
-            store: store,
-            messageID: messageID,
-            isNewMessage: isNewMessage,
-            fallbackVariant: fallbackVariant,
-            model: model
-        )
-    }
-
-    @MainActor
-    private func streamSingleRound(
-        _ request: LLMRequest,
-        round: Int,
-        client: any LLMClient,
-        session: ProjectSession,
-        messageID: String
-    ) async throws -> StreamRoundOutcome? {
-        var toolCalls: [LLMToolCall] = []
-        var roundText = ""
-        var roundReasoning = ""
-        var finishReason: String?
-        let initialRoundChars = streamingCharacterCount
-
-        do {
-            for try await event in client.stream(request) {
-                switch event {
-                case .delta(let text):
-                    if activeToolStatus != nil { activeToolStatus = nil }
-                    roundText += text
-                    handleStreamEvent(.delta(text), session: session, messageID: messageID)
-                case .reasoning(let text):
-                    if activeToolStatus != nil { activeToolStatus = nil }
-                    roundReasoning += text
-                    handleStreamEvent(.reasoning(text), session: session, messageID: messageID)
-                case .toolCalls(let calls):
-                    toolCalls.append(contentsOf: calls)
-                case .finished(let reason):
-                    finishReason = reason
-                }
-                if Task.isCancelled { break }
-            }
-            return StreamRoundOutcome(
-                toolCalls: toolCalls,
-                text: roundText,
-                reasoning: roundReasoning,
-                finishReason: finishReason
-            )
-        } catch {
-            let noContentYet = streamingCharacterCount == initialRoundChars
-                && pendingDelta.isEmpty
-                && displayBuffer.isEmpty
-                && toolCalls.isEmpty
-                && round == 0
-            guard noContentYet,
-                  !error.isLLMCancellation,
-                  !Task.isCancelled,
-                  let attemptId = request.attemptId,
-                  !attemptId.isEmpty else {
-                throw error
-            }
-            var compat = request
-            compat.stream = false
-            compat.tools = nil
-            compat.toolChoiceName = nil
-            compat.parallelToolCalls = nil
-            compat.attemptId = attemptId + "-compat"
-            let text = try await client.complete(compat)
-            if !text.isEmpty {
-                streamingText = text
-                streamingCharacterCount = text.count
-                pendingDelta += text
-                flushStreaming(session: session, messageID: messageID)
-            }
-            return nil
-        }
-    }
-
-    private func resetRoundStreamingBuffers(session: ProjectSession, messageID: String) {
-        flushTask?.cancel()
-        flushTask = nil
-        displayTask?.cancel()
-        displayTask = nil
-        pendingDelta = ""
-        displayBuffer = ""
-        displayCharacterCount = 0
-        streamingText = ""
-        streamingCharacterCount = 0
-        displayTick &+= 1
-        session.resetStreamingContent(of: messageID)
-    }
-
-    private func toolStatusDescription(for calls: [LLMToolCall]) -> String {
-        guard let first = calls.first else { return "正在查阅设定…" }
-        switch first.functionName {
-        case NarrativeReadTools.grepManuscriptName:
-            return "正在回查前文…"
-        case NarrativeReadTools.readEntityPageName:
-            return "正在查阅设定档案…"
-        case NarrativeReadTools.restoreTurnName:
-            return "正在回看前文对话…"
-        default:
-            return "正在检索前文…"
-        }
-    }
-
-    private func executeReadToolsInBackground(
-        _ calls: [LLMToolCall],
-        toolHistory: [LLMMessage],
-        session: ProjectSession,
-        store: AppStore
-    ) async -> [NarrativeToolExecution] {
-        let needsBodyPages = calls.contains { $0.functionName == NarrativeReadTools.grepManuscriptName }
-        let materializedState = session.ensureNarrativeWorkspace(
-            settingsCorpusLibraries: store.settings.corpusLibraries
-        ).currentState()
-        let causalLimit = session.payload.continuationAnchor
-        let losslessHistory = calls.contains { $0.functionName == NarrativeReadTools.restoreTurnName }
-            ? toolHistory
-            : []
-
-        let canReadByPage = session.canReadByPage
-        let pageCount = session.bodyPageCount
-        let fileStore = store.fileStore
-        let projectID = session.project.id
-        let fallbackManuscript = (!needsBodyPages || (canReadByPage && pageCount > 0)) ? nil : session.manuscript
-        let cachedBM25 = needsBodyPages ? session.cachedBM25Index() : nil
-
-        let toolTask = Task.detached(priority: .userInitiated) {
-            let pages: [String] = needsBodyPages
-                ? ProjectSession.loadManuscriptPages(
-                    projectID: projectID,
-                    canReadByPage: canReadByPage,
-                    bodyPageCount: pageCount,
-                    fileStore: fileStore,
-                    fallbackManuscript: fallbackManuscript
-                )
-                : []
-            let context = NarrativeToolContext(
-                pages: pages,
-                causalLimit: causalLimit,
-                materializedState: materializedState,
-                losslessHistory: losslessHistory,
-                bm25Index: cachedBM25
-            )
-            return calls.map { call in
-                if Task.isCancelled {
-                    return LLMToolResult(toolCallID: call.id, functionName: call.functionName, content: "")
-                }
-                return NarrativeReadTools.execute(call: call, context: context)
-            }
-        }
-        return await withTaskCancellationHandler {
-            await toolTask.value
-        } onCancel: {
-            toolTask.cancel()
-        }
-    }
-
-    @MainActor
-    private func handleStreamEvent(
-        _ event: LLMStreamEvent,
-        session: ProjectSession,
-        messageID: String
-    ) {
-        switch event {
-        case .delta(let text):
-            // 增量文本写入控制器内部缓冲区，按段落或时间节流合并更新视图。
-            pendingDelta += text
-            displayBuffer += text
-            displayCharacterCount += text.count
-            scheduleStreamingFlush(session: session, messageID: messageID)
-            if text.contains("\n") {
-                // 遇到换行即时刷新显示，确保段落边界完整呈现。
-                flushStreamingDisplay()
-            } else {
-                scheduleStreamingDisplay()
-            }
-        case .reasoning(let text):
-            reasoningBuffer += text
-            reasoningBufferCharacterCount += text.count
-            scheduleStreamingDisplay()
-        case .toolCalls, .finished:
-            break
-        }
-    }
-
-    /// 安排一次批量落盘。已有任务在等就不重复排，按 `flushInterval` 节流。
-    private func scheduleStreamingFlush(session: ProjectSession, messageID: String) {
-        guard flushTask == nil else { return }
-        let interval = flushInterval
-        flushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: interval)
-            guard let self, !Task.isCancelled else { return }
-            self.flushStreaming(session: session, messageID: messageID)
-            self.flushTask = nil
-        }
-    }
-
-    /// 安排一次气泡刷新。按设备状态合并到 `displayInterval` 一次。
-    ///
-    /// 思考过程增量内容在此调度刷新，确保思考流式展示实时响应。
-    private func scheduleStreamingDisplay() {
-        guard displayTask == nil else { return }
-        let interval = displayInterval
-        displayTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: interval)
-            guard let self, !Task.isCancelled else { return }
-            self.displayTask = nil
-            self.syncStreamingDisplay()
-        }
-    }
-
-    /// 立即把缓冲刷到气泡（段落边界用）。
-    private func flushStreamingDisplay() {
-        displayTask?.cancel()
-        displayTask = nil
-        syncStreamingDisplay()
-    }
-
-    /// 文本与思考过程共用一次显示刷新。
-    private func syncStreamingDisplay() {
-        let textChanged = streamingText != displayBuffer
-        let reasoningChanged =
-            streamingReasoningCharacterCount != reasoningBufferCharacterCount
-        guard textChanged || reasoningChanged else { return }
-        if reasoningChanged {
-            streamingReasoningCharacterCount = reasoningBufferCharacterCount
-            let now = ContinuousClock.now
-            let shouldSyncText = lastReasoningSyncTime.map { now - $0 >= .milliseconds(250) } ?? true
-            if shouldSyncText {
-                streamingReasoning = reasoningBuffer
-                lastReasoningSyncTime = now
-            }
-        }
-        if textChanged {
-            streamingText = displayBuffer
-            streamingCharacterCount = displayCharacterCount
-        }
-        displayTick &+= 1
-    }
-
-    /// 把缓冲里的增量并回 session 并安排一次生成检查点（按 `flushInterval` 降频）。
-    private func flushStreaming(session: ProjectSession, messageID: String) {
-        if !reasoningBuffer.isEmpty,
-           streamingReasoningCharacterCount != reasoningBufferCharacterCount {
-            streamingReasoning = reasoningBuffer
-            streamingReasoningCharacterCount = reasoningBufferCharacterCount
-        }
-        // 定时检查点（约 3 秒间隔）将增量内容持久化至会话存储。
-        checkpoint(session: session)
-    }
-
-    /// 把已收到的增量并回会话并安排一次检查点（定时落盘及切 Tab / 退后台时调用）。
-    func checkpoint(session: ProjectSession) {
-        guard isGenerating, let messageID = streamingMessageID else { return }
-        persistPendingDelta(session: session, messageID: messageID)
-        // 检查点只重写 payload；正文页没有变化，不必整份重编码。
-        session.scheduleGenerationCheckpoint()
-    }
-
-    /// 把待落盘的增量并回会话。
-    private func persistPendingDelta(session: ProjectSession, messageID: String) {
-        guard !pendingDelta.isEmpty else { return }
-        session.appendDelta(pendingDelta, to: messageID)
-        pendingDelta = ""
-    }
-
-    // MARK: - 后台执行
-
-    /// 进入后台后向系统申请约 30 秒的额外执行时间；生成结束或过期时归还。
-    private func beginBackgroundTask() {
-        guard backgroundTask == .invalid else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask(
-            withName: "Frthink.Generate"
-        ) { [weak self] in
-            // UIKit 在主线程同步调用过期回调，回调返回前必须同步归还 backgroundTask。
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if self.isGenerating {
-                    // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
-                    self.backgroundExpired = true
-                    self.stop()
-                }
-                self.endBackgroundTask()
-            }
-        }
-    }
-
-    private func endBackgroundTask() {
-        guard backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundTask)
-        backgroundTask = .invalid
-    }
-
-    private func finish(
-        failure: Error?,
-        session: ProjectSession,
-        store: AppStore,
-        messageID: String,
-        isNewMessage: Bool,
-        fallbackVariant: Int?,
-        model: String
-    ) {
-        defer {
-            endBackgroundTask()
-            if backgroundExpired,
-               session.payload.messages.contains(where: { $0.id == messageID }) {
-                session.markInterrupted(messageID)
-            }
-        }
-        // 完成阶段先将末尾缓冲区文本刷新落盘，再进行非空校验。
-        flushTask?.cancel()
-        flushTask = nil
-        displayTask?.cancel()
-        displayTask = nil
-        if !displayBuffer.isEmpty {
-            streamingText = displayBuffer
-            streamingCharacterCount = displayCharacterCount
-        }
-        if reasoningBufferCharacterCount != streamingReasoningCharacterCount {
-            streamingReasoning = reasoningBuffer
-            streamingReasoningCharacterCount = reasoningBufferCharacterCount
-        }
-        // 将末尾增量文本同步至消息会话；若消息已被删除则忽略以防状态回滚。
-        if session.payload.messages.contains(where: { $0.id == messageID }) {
-            persistPendingDelta(session: session, messageID: messageID)
-            flushStreaming(session: session, messageID: messageID)
-        }
-        session.finishGeneration()
-
-        let completedReasoning = reasoningBuffer.isEmpty ? nil : reasoningBuffer
-        let wasStopped = stopRequested
-        activeToolStatus = nil
-        isGenerating = false
-        streamingMessageID = nil
-        streamingReasoning = nil
-        streamingReasoningCharacterCount = 0
-        lastReasoningSyncTime = nil
-        streamingText = ""
-        streamingCharacterCount = 0
-        pendingDelta = ""
-        reasoningBuffer = ""
-        reasoningBufferCharacterCount = 0
-        displayBuffer = ""
-        displayCharacterCount = 0
-        stopRequested = false
-        task = nil
-
-        let produced = session.payload.messages.first(where: { $0.id == messageID })?.content ?? ""
-        let cancelled = wasStopped || isCancellation(failure)
-
-        if cancelled {
-            if !produced.isEmpty {
-                session.finishAssistantMessage(messageID, model: model, reasoning: completedReasoning)
-                store.toast = "生成已停止，已收到的部分内容保存在原气泡"
-            } else {
-                if isNewMessage {
-                    session.deleteMessage(messageID)
-                } else if fallbackVariant != nil {
-                    session.deleteSelectedVariant(for: messageID)
-                }
-                store.toast = "生成已停止"
-            }
-            return
-        }
-
-        if let failure {
-            if isNewMessage {
-                session.deleteMessage(messageID)
-            } else if fallbackVariant != nil {
-                session.deleteSelectedVariant(for: messageID)
-            }
-            store.errorMessage = failure.localizedDescription
-            return
-        }
-
-        // 若仅包含思考过程而无正文生成，视为无效结果并按失败逻辑处理。
-        guard !produced.isEmpty else {
-            if isNewMessage {
-                session.deleteMessage(messageID)
-            } else if fallbackVariant != nil {
-                session.deleteSelectedVariant(for: messageID)
-            }
-            store.errorMessage = "模型没有返回正文内容，请检查模型是否支持流式输出。"
-            return
-        }
-
-        session.finishAssistantMessage(messageID, model: model, reasoning: completedReasoning)
-        #if DEBUG
-        if LaunchArguments.mockStream {
-            print("[MOCK STREAM DONE] chars=\(produced.count)")
-        }
-        #endif
-        maybeAutoSummarize(session: session, store: store)
-    }
-
-    /// 当上下文使用率达到设定阈值时，自动提取未摘要的用户会话更新长期规则。
-    private func maybeAutoSummarize(session: ProjectSession, store: AppStore) {
-        let settings = store.settings
-        guard settings.autoConversationSummary, !autoSummarizing,
-              let provider = settings.activeProvider else { return }
-        let threshold = min(max(settings.conversationSummaryThresholdPercent, 1), 100)
-        let limit: Int
-        do {
-            limit = try budget(for: provider, settings: settings).effectiveInputBudget
-        } catch {
-            // 自动摘要属于后台静默任务，预算校验失败时直接返回，不展示错误弹窗。
-            return
-        }
-        let used = TokenEstimator.estimate(
-            messages: PromptComposer.llmMessages(from: session.payload.messages)
-        )
-        guard used * 100 >= limit * threshold else { return }
-
-        let summarized = Set(session.payload.world.summarizedMessageIDs)
-        let unsummarized = session.payload.messages
-            .filter { $0.role == .user && !summarized.contains($0.id) }
-            .suffix(12)
-        guard !unsummarized.isEmpty else { return }
-
-        let pendingMessages = Array(unsummarized).filter {
-            !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !pendingMessages.isEmpty else { return }
-        let ids = pendingMessages.map(\.id)
-
-        autoSummarizing = true
-        // 持有摘要异步任务句柄，支持切书或停止时统一取消后台任务。
-        summaryTask?.cancel()
-        summaryTask = Task { @MainActor in
-            defer {
-                autoSummarizing = false
-                summaryTask = nil
-            }
-            do {
-                _ = try await WorldRulesWorkflow.updateLongTermRules(
-                    session: session,
-                    store: store,
-                    sourceMessages: pendingMessages
-                )
-                for id in ids where !session.payload.world.summarizedMessageIDs.contains(id) {
-                    session.payload.world.summarizedMessageIDs.append(id)
-                }
-                session.scheduleSave()
-            } catch {
-                // 后台自动摘要异常时通过轻提示反馈。
-                guard !isCancellation(error) else { return }
-                store.toast = error.localizedDescription
-            }
-        }
-    }
-
-    private func isCancellation(_ error: Error?) -> Bool {
-        guard let error else { return false }
-        return error.isLLMCancellation
-    }
-
-    private func updateStickyCaches(
-        matchedCharacters: Set<String>,
-        matchedEvents: Set<String>,
-        matchedWorldbooks: Set<String>
-    ) {
-        stickyCharacterTurns = decayAndRefreshSticky(
-            stickyCharacterTurns,
-            matched: matchedCharacters
-        )
-        stickyEventTurns = decayAndRefreshSticky(
-            stickyEventTurns,
-            matched: matchedEvents
-        )
-        stickyWorldbookTurns = decayAndRefreshSticky(
-            stickyWorldbookTurns,
-            matched: matchedWorldbooks
-        )
-    }
-
-    private func decayAndRefreshSticky(
-        _ current: [String: Int],
-        matched: Set<String>
-    ) -> [String: Int] {
-        var next: [String: Int] = [:]
-        for (id, remaining) in current where remaining > 1 {
-            next[id] = remaining - 1
-        }
-        for id in matched {
-            next[id] = DynamicContextSelector.stickyDurationTurns
-        }
-        return next
-    }
 }
