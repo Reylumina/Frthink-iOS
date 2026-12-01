@@ -20,6 +20,34 @@ enum NarrativeCommitCoordinator {
 
     static let deltaExtractionTemperature: Double = 0.15
     private static var syncTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private static var lockedProjects: Set<String> = []
+    private static var lockWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    /// 按书目串行化后台同步、手动补抽与全书同步，避免并发重复应用增量与双倍折叠金字塔。
+    static func withProjectSyncLock<T>(
+        projectID: String,
+        _ operation: () async throws -> T
+    ) async rethrows -> T {
+        while lockedProjects.contains(projectID) {
+            await withCheckedContinuation { continuation in
+                lockWaiters[projectID, default: []].append(continuation)
+            }
+        }
+        lockedProjects.insert(projectID)
+        defer {
+            lockedProjects.remove(projectID)
+            if var waiters = lockWaiters[projectID], !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                if waiters.isEmpty {
+                    lockWaiters.removeValue(forKey: projectID)
+                } else {
+                    lockWaiters[projectID] = waiters
+                }
+                next.resume()
+            }
+        }
+        return try await operation()
+    }
 
     /// 采纳正文后的同步落盘主入口，并将符合条件的节拍登记至待同步队列按需后台提取。
     @discardableResult
@@ -227,47 +255,49 @@ enum NarrativeCommitCoordinator {
             throw LLMError.notConfigured
         }
         let client = try store.clientForNarrativeSync()
-
-        var workspace = session.ensureNarrativeWorkspace(
-            settingsCorpusLibraries: store.settings.corpusLibraries
-        )
-        let candidateIDs = Array(workspace.pendingSyncNodeIDs.prefix(maxCount))
-        guard !candidateIDs.isEmpty else { return 0 }
-
-        var syncedCount = 0
-        for nodeID in candidateIDs {
-            try Task.checkCancellation()
-            workspace = session.ensureNarrativeWorkspace(
+        return try await withProjectSyncLock(projectID: session.project.id) {
+            var workspace = session.ensureNarrativeWorkspace(
                 settingsCorpusLibraries: store.settings.corpusLibraries
             )
-            guard let node = workspace.storyGraph.nodes[nodeID] else {
-                dequeuePendingNode(nodeID, in: session)
-                continue
-            }
-            guard let slice = resolveExcerptSlice(for: node, session: session) else {
-                dequeuePendingNode(nodeID, in: session)
-                continue
+            let candidateIDs = Array(workspace.pendingSyncNodeIDs.prefix(maxCount))
+            guard !candidateIDs.isEmpty else { return 0 }
+
+            var syncedCount = 0
+            for nodeID in candidateIDs {
+                try Task.checkCancellation()
+                workspace = session.ensureNarrativeWorkspace(
+                    settingsCorpusLibraries: store.settings.corpusLibraries
+                )
+                guard workspace.pendingSyncNodeIDs.contains(nodeID) else { continue }
+                guard let node = workspace.storyGraph.nodes[nodeID] else {
+                    dequeuePendingNode(nodeID, in: session)
+                    continue
+                }
+                guard let slice = resolveExcerptSlice(for: node, session: session) else {
+                    dequeuePendingNode(nodeID, in: session)
+                    continue
+                }
+
+                try await extractAndApplyDelta(
+                    nodeID: nodeID,
+                    excerpt: slice.excerpt,
+                    pageIndex: slice.pageIndex,
+                    baseUTF16Offset: slice.baseUTF16Offset,
+                    client: client,
+                    provider: provider,
+                    session: session,
+                    store: store
+                )
+                syncedCount += 1
             }
 
-            try await extractAndApplyDelta(
-                nodeID: nodeID,
-                excerpt: slice.excerpt,
-                pageIndex: slice.pageIndex,
-                baseUTF16Offset: slice.baseUTF16Offset,
+            await consolidatePyramidIfNeeded(
                 client: client,
                 provider: provider,
-                session: session,
-                store: store
+                session: session
             )
-            syncedCount += 1
+            return syncedCount
         }
-
-        await consolidatePyramidIfNeeded(
-            client: client,
-            provider: provider,
-            session: session
-        )
-        return syncedCount
     }
 
     /// 按需规划下一步 2-3 个剧情分支选项（不修改任何账本，仅返回候选方案供作者抉择）。
@@ -371,32 +401,60 @@ enum NarrativeCommitCoordinator {
             guard !Task.isCancelled else { return }
 
             guard let provider = store.narrativeSyncProvider,
-                  let client = try? store.clientForNarrativeSync(),
-                  let currentWorkspace = session.narrativeWorkspace,
-                  currentWorkspace.storyGraph.nodes[nodeID] != nil
+                  let client = try? store.clientForNarrativeSync()
             else {
                 return
             }
 
-            do {
-                try await extractAndApplyDelta(
-                    nodeID: nodeID,
-                    excerpt: excerpt,
-                    pageIndex: pageIndex,
-                    baseUTF16Offset: baseUTF16Offset,
-                    client: client,
-                    provider: provider,
-                    session: session,
-                    store: store
-                )
-                await consolidatePyramidIfNeeded(
-                    client: client,
-                    provider: provider,
-                    session: session
-                )
-            } catch {
-                guard !Task.isCancelled, !error.isLLMCancellation else { return }
-                store.toast = "后台世界更新失败，可稍后在世界核查中重试"
+            await withProjectSyncLock(projectID: projectID) {
+                guard !Task.isCancelled else { return }
+                do {
+                    // 按入队顺序清空待同步队列，防止连续采纳 A -> B 时取消 A 导致 A 被永久跳过。
+                    let queuedIDs = session.narrativeWorkspace?.pendingSyncNodeIDs ?? []
+                    let targets = queuedIDs.contains(nodeID) ? queuedIDs : (queuedIDs + [nodeID])
+                    for targetID in targets {
+                        try Task.checkCancellation()
+                        guard let currentWorkspace = session.narrativeWorkspace,
+                              let targetNode = currentWorkspace.storyGraph.nodes[targetID]
+                        else {
+                            dequeuePendingNode(targetID, in: session)
+                            continue
+                        }
+                        if targetID == nodeID {
+                            try await extractAndApplyDelta(
+                                nodeID: targetID,
+                                excerpt: excerpt,
+                                pageIndex: pageIndex,
+                                baseUTF16Offset: baseUTF16Offset,
+                                client: client,
+                                provider: provider,
+                                session: session,
+                                store: store
+                            )
+                        } else if let slice = resolveExcerptSlice(for: targetNode, session: session) {
+                            try await extractAndApplyDelta(
+                                nodeID: targetID,
+                                excerpt: slice.excerpt,
+                                pageIndex: slice.pageIndex,
+                                baseUTF16Offset: slice.baseUTF16Offset,
+                                client: client,
+                                provider: provider,
+                                session: session,
+                                store: store
+                            )
+                        } else {
+                            dequeuePendingNode(targetID, in: session)
+                        }
+                    }
+                    await consolidatePyramidIfNeeded(
+                        client: client,
+                        provider: provider,
+                        session: session
+                    )
+                } catch {
+                    guard !Task.isCancelled, !error.isLLMCancellation else { return }
+                    store.toast = "后台世界更新失败，可稍后在世界核查中重试"
+                }
             }
         }
         syncTasks[projectID] = (token: taskToken, task: task)
@@ -545,7 +603,8 @@ enum NarrativeCommitCoordinator {
                 client: client,
                 provider: provider
             )
-            guard !Task.isCancelled, var latest = session.narrativeWorkspace else { return }
+        guard !Task.isCancelled, var latest = session.narrativeWorkspace else { return }
+        if Array(latest.pyramid.recentSceneCards.prefix(sceneCards.count)) == sceneCards {
             NarrativePyramidConsolidator.applySceneRollup(
                 summary: summary,
                 consumedCount: sceneCards.count,
@@ -553,6 +612,7 @@ enum NarrativeCommitCoordinator {
             )
             session.noteNarrativeWorkspaceUpdated(latest)
             workspace = latest
+        }
         }
 
         let plotlines = NarrativePyramidConsolidator.pendingPlotlinesForRollup(in: workspace.pyramid)
@@ -565,12 +625,14 @@ enum NarrativeCommitCoordinator {
                 provider: provider
             )
             guard !Task.isCancelled, var latest = session.narrativeWorkspace else { return }
-            NarrativePyramidConsolidator.applyVolumeRollup(
-                summary: summary,
-                consumedCount: plotlines.count,
-                to: &latest.pyramid
-            )
-            session.noteNarrativeWorkspaceUpdated(latest)
+            if Array(latest.pyramid.recentPlotlines.prefix(plotlines.count)) == plotlines {
+                NarrativePyramidConsolidator.applyVolumeRollup(
+                    summary: summary,
+                    consumedCount: plotlines.count,
+                    to: &latest.pyramid
+                )
+                session.noteNarrativeWorkspaceUpdated(latest)
+            }
         }
     }
 

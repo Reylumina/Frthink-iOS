@@ -400,7 +400,14 @@ enum ManuscriptIndex {
                     }
                     normalizedSpans.append(NSRange(location: offset, length: sliceLen))
                     if offset + sliceLen >= endLimit { break }
-                    offset += max(1, sliceLen - 40)
+                    var nextOffset = offset + max(1, sliceLen - 40)
+                    if nextOffset < endLimit {
+                        let ch = nsText.character(at: nextOffset)
+                        if ch >= 0xDC00, ch <= 0xDFFF {
+                            nextOffset = max(offset + 1, nextOffset - 1)
+                        }
+                    }
+                    offset = nextOffset
                 }
             }
         }
@@ -538,8 +545,12 @@ enum ManuscriptIndex {
 
             let visiblePage: String
             if let limit = causalLimit, pageStartUTF16 + rawLength > limit {
-                let cutoffLength = max(0, limit - pageStartUTF16)
-                visiblePage = (rawPage as NSString).substring(to: cutoffLength)
+                let rawNS = rawPage as NSString
+                let rawCutoff = max(0, min(limit - pageStartUTF16, rawNS.length))
+                let safeCutoff = rawCutoff < rawNS.length
+                    ? rawNS.rangeOfComposedCharacterSequence(at: rawCutoff).location
+                    : rawCutoff
+                visiblePage = rawNS.substring(to: safeCutoff)
             } else {
                 visiblePage = rawPage
             }
@@ -616,8 +627,8 @@ enum ManuscriptIndex {
                     )
                 }
 
-                // 单页内最多缓存前 maxMatches 条（全书单页时保证不丢）与最后 1 条，兼顾低内存与时间分桶完整覆盖。
-                let perPageCap = pages.count <= 2 ? maxMatches : max(2, min(4, maxMatches))
+                // 少页模式提高单页候选上限，确保时间分桶抽样能覆盖中段命中；多页模式保持低内存上限。
+                let perPageCap = pages.count <= 2 ? max(maxMatches * 4, 32) : max(2, min(4, maxMatches))
                 if pageKeptHead.count < perPageCap {
                     pageKeptHead.append(buildMatch())
                 } else {
@@ -800,9 +811,16 @@ enum ManuscriptIndex {
         activeWindowText: String,
         causalLimit: Int?
     ) -> String {
+        let ns = fullManuscript as NSString
         let causalText: String
-        if let limit = causalLimit, limit > 0, limit <= (fullManuscript as NSString).length {
-            causalText = (fullManuscript as NSString).substring(to: limit)
+        if let limit = causalLimit, limit >= 0, limit <= ns.length {
+            if limit == 0 {
+                return ""
+            }
+            let safeLimit = limit < ns.length
+                ? ns.rangeOfComposedCharacterSequence(at: limit).location
+                : limit
+            causalText = ns.substring(to: safeLimit)
         } else {
             causalText = fullManuscript
         }

@@ -106,6 +106,7 @@ struct StoryGraph: Codable, Hashable {
         case headNodeID
         case nodes
         case checkpoints
+        case walEpoch
     }
 
     var rootNodeID: String {
@@ -120,6 +121,8 @@ struct StoryGraph: Codable, Hashable {
     var checkpoints: [String: ReplayCheckpoint] {
         didSet { checkpointsRevision &+= 1 }
     }
+    /// 磁盘基线代次：每次全量重写 `story_graph.json` 时递增，用于重放阶段识别并丢弃崩溃遗留的旧 WAL。
+    var walEpoch: UInt64 = 0
 
     private(set) var lineageID = UUID()
     private(set) var topologyRevision: UInt64 = 0
@@ -129,12 +132,14 @@ struct StoryGraph: Codable, Hashable {
         rootNodeID: String,
         headNodeID: String,
         nodes: [String: PlotNode],
-        checkpoints: [String: ReplayCheckpoint] = [:]
+        checkpoints: [String: ReplayCheckpoint] = [:],
+        walEpoch: UInt64 = 0
     ) {
         self.rootNodeID = rootNodeID
         self.headNodeID = headNodeID
         self.nodes = nodes
         self.checkpoints = checkpoints
+        self.walEpoch = walEpoch
     }
 
     init(from decoder: Decoder) throws {
@@ -143,6 +148,7 @@ struct StoryGraph: Codable, Hashable {
         headNodeID = (try? c.decode(String.self, forKey: .headNodeID)) ?? rootNodeID
         nodes = (try? c.decode([String: PlotNode].self, forKey: .nodes)) ?? [:]
         checkpoints = (try? c.decode([String: ReplayCheckpoint].self, forKey: .checkpoints)) ?? [:]
+        walEpoch = (try? c.decode(UInt64.self, forKey: .walEpoch)) ?? 0
     }
 
     static func == (lhs: StoryGraph, rhs: StoryGraph) -> Bool {
@@ -160,12 +166,13 @@ struct StoryGraph: Codable, Hashable {
     }
 
     /// 返回剥离检查点缓存的纯拓扑视图，供 `story_graph.json` 轻量化持久化。
-    func withoutCheckpoints() -> StoryGraph {
+    func withoutCheckpoints(walEpoch: UInt64? = nil) -> StoryGraph {
         StoryGraph(
             rootNodeID: rootNodeID,
             headNodeID: headNodeID,
             nodes: nodes,
-            checkpoints: [:]
+            checkpoints: [:],
+            walEpoch: walEpoch ?? self.walEpoch
         )
     }
 

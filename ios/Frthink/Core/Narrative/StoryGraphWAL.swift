@@ -1,7 +1,8 @@
 import Foundation
 
-/// 剧情因果图谱 WAL 单条增量日志记录：支持节点新增/更新与头指针推进的 O(1) 追加持久化。
+/// 剧情因果图谱 WAL 单条增量日志记录：支持基线代次绑定、节点新增/更新与头指针推进的 O(1) 追加持久化。
 enum StoryGraphWALRecord: Codable, Hashable {
+    case epoch(UInt64)
     case upsertNode(PlotNode)
     case setHead(String)
 }
@@ -145,8 +146,21 @@ enum StoryGraphWAL {
             let cipherSlice = Data(data[payloadStart..<payloadEnd])
             let isLastFrame = (offset + 8 + frameLength == data.count)
 
-            guard let plain = try? PayloadCipher.open(cipherSlice),
-                  let record = try? decoder.decode(StoryGraphWALRecord.self, from: plain) else {
+            let plain: Data
+            do {
+                plain = try PayloadCipher.open(cipherSlice)
+            } catch PayloadCipherError.keyUnavailable {
+                // 密钥不可用属于临时访问失败，严禁按尾帧截断删除有效日志。
+                throw PayloadCipherError.keyUnavailable
+            } catch {
+                if isLastFrame {
+                    truncatedTail = true
+                    break
+                }
+                throw StoryGraphWALError.corruptedFrame
+            }
+
+            guard let record = try? decoder.decode(StoryGraphWALRecord.self, from: plain) else {
                 if isLastFrame {
                     truncatedTail = true
                     break
@@ -155,6 +169,12 @@ enum StoryGraphWAL {
             }
 
             switch record {
+            case .epoch(let walEpoch):
+                if walEpoch != graph.walEpoch {
+                    // WAL 属于旧基线代次（全量重写基线后未及删除旧 WAL 时崩溃），直接丢弃不重放。
+                    remove(at: url)
+                    return (0, false)
+                }
             case .upsertNode(let node):
                 graph.nodes[node.id] = node
             case .setHead(let headID):

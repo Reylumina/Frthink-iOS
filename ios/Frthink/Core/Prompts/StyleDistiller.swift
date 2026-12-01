@@ -165,10 +165,14 @@ enum StyleDistiller {
             return dialogueDist * 1.0 + shortDist * 0.7 + lenDist * 0.5 + dialogueSpike + openingPenalty
         }
 
+        func centroidBucket(_ c: ChunkCandidate) -> Int {
+            Int((centroidScore(c) * 200.0).rounded())
+        }
+
         guard let centroid = candidates.min(by: { lhs, rhs in
-            let lScore = centroidScore(lhs)
-            let rScore = centroidScore(rhs)
-            if abs(lScore - rScore) > 0.005 { return lScore < rScore }
+            let lBucket = centroidBucket(lhs)
+            let rBucket = centroidBucket(rhs)
+            if lBucket != rBucket { return lBucket < rBucket }
             return lhs.index < rhs.index
         }) else {
             return []
@@ -198,9 +202,9 @@ enum StyleDistiller {
             }
             let pool = spaced.isEmpty ? remaining : spaced
             if let best = pool.min(by: { lhs, rhs in
-                let lScore = score(lhs)
-                let rScore = score(rhs)
-                if abs(lScore - rScore) > 0.005 { return lScore < rScore }
+                let lBucket = Int((score(lhs) * 200.0).rounded())
+                let rBucket = Int((score(rhs) * 200.0).rounded())
+                if lBucket != rBucket { return lBucket < rBucket }
                 return lhs.index < rhs.index
             }) {
                 usedIndices.insert(best.index)
@@ -530,16 +534,19 @@ enum StyleDistiller {
                     return (idx, entry, score)
                 }
                 .sorted { lhs, rhs in
-                    if abs(lhs.score - rhs.score) > 0.001 { return lhs.score > rhs.score }
+                    let lBucket = Int((lhs.score * 1000.0).rounded())
+                    let rBucket = Int((rhs.score * 1000.0).rounded())
+                    if lBucket != rBucket { return lBucket > rBucket }
                     return lhs.offset < rhs.offset
                 }
                 .map(\.element)
 
             if anchorCentroid, maxCount >= 2, let centroid = samples.first, !scored.isEmpty {
-                let topSceneMatch = scored[0]
-                if topSceneMatch.entryID != centroid.entryID,
+                // 仅当质心本身通过语域筛选（仍在 scored 中）时置顶，避免在抑对话等场景强行回注被滤除的质心。
+                if scored.contains(where: { $0.entryID == centroid.entryID }),
                    !scored.prefix(maxCount).contains(where: { $0.entryID == centroid.entryID }) {
-                    scored = [centroid, topSceneMatch]
+                    let rest = scored.filter { $0.entryID != centroid.entryID }
+                    scored = [centroid] + rest.prefix(maxCount - 1)
                 }
             }
             orderedSamples = scored

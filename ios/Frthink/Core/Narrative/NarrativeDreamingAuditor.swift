@@ -148,7 +148,6 @@ enum NarrativeDreamingAuditor {
             depthByNodeID[node.id] = idx
         }
 
-        let cleanupNodeID = "cleanup_\(UUID().uuidString)"
         var replacementsByEntity: [String: EntityPage] = [:]
         var alignedBeliefsBySlot: [String: EpistemicBelief] = [:]
         var threadEventsByID: [String: ProspectiveThreadEvent] = [:]
@@ -185,7 +184,7 @@ enum NarrativeDreamingAuditor {
                     believedTruth: latestFact.value,
                     knowsSecret: true,
                     authority: max(belief.authority, latestFact.authority),
-                    updatedAtNodeID: cleanupNodeID,
+                    updatedAtNodeID: headID,
                     quoteAnchor: latestFact.quoteAnchor,
                     updatedAt: now
                 )
@@ -203,7 +202,7 @@ enum NarrativeDreamingAuditor {
                     threadID: thread.id,
                     kind: .promoteReady,
                     authority: max(thread.authority, .canonProseQuote),
-                    nodeID: cleanupNodeID,
+                    nodeID: headID,
                     createdAt: now
                 )
                 threadEventsByID[thread.id] = event
@@ -239,6 +238,7 @@ enum NarrativeDreamingAuditor {
 
         if let exactFact = state.activeFacts[belief.slotKey],
            !exactFact.isRetracted,
+           exactFact.authority >= belief.authority,
            let factDepth = depthByNodeID[exactFact.nodeID],
            factDepth > beliefDepth,
            exactFact.value != belief.believedTruth {
@@ -250,7 +250,7 @@ enum NarrativeDreamingAuditor {
 
         let candidates = state.facts(for: belief.characterID).compactMap { fact -> (fact: WorldFactEvent, depth: Int)? in
             guard !fact.isRetracted,
-                  fact.authority >= .canonProseQuote,
+                  fact.authority >= max(belief.authority, .canonProseQuote),
                   let factDepth = depthByNodeID[fact.nodeID],
                   factDepth > beliefDepth,
                   fact.value != belief.believedTruth else {

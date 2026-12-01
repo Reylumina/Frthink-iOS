@@ -118,7 +118,21 @@ final class AnthropicClient: LLMClient {
                         "input": parsedInput,
                     ])
                 }
-                chatMessages.append(["role": "assistant", "content": blocks])
+                if let lastRole = chatMessages.last?["role"] as? String, lastRole == "assistant" {
+                    var mergedBlocks: [[String: Any]]
+                    if let existingBlocks = chatMessages.last?["content"] as? [[String: Any]] {
+                        mergedBlocks = existingBlocks
+                    } else if let prevText = chatMessages.last?["content"] as? String,
+                              !prevText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        mergedBlocks = [["type": "text", "text": prevText]]
+                    } else {
+                        mergedBlocks = []
+                    }
+                    mergedBlocks.append(contentsOf: blocks)
+                    chatMessages[chatMessages.count - 1]["content"] = mergedBlocks
+                } else {
+                    chatMessages.append(["role": "assistant", "content": blocks])
+                }
                 continue
             }
 

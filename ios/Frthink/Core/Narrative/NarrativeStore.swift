@@ -20,6 +20,7 @@ private enum NarrativeProjectLock {
     private static var locks: [String: NSRecursiveLock] = [:]
     private static let tokenLock = NSLock()
     private static var writeTokens: [String: UInt64] = [:]
+    private static var graphEpochs: [String: UInt64] = [:]
 
     private static func lock(for projectID: String) -> NSRecursiveLock {
         registryLock.lock()
@@ -49,6 +50,27 @@ private enum NarrativeProjectLock {
         defer { tokenLock.unlock() }
         let next = writeTokens[projectID, default: 0] &+ 1
         writeTokens[projectID] = next
+        return next
+    }
+
+    static func currentGraphEpoch(for projectID: String) -> UInt64 {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return graphEpochs[projectID, default: 0]
+    }
+
+    static func setGraphEpoch(_ epoch: UInt64, for projectID: String) {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        graphEpochs[projectID] = epoch
+    }
+
+    static func nextGraphEpoch(for projectID: String, baseline: UInt64) -> UInt64 {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        let current = max(graphEpochs[projectID, default: 0], baseline)
+        let next = current &+ 1
+        graphEpochs[projectID] = next
         return next
     }
 }
@@ -290,6 +312,7 @@ struct NarrativeStore {
                 } catch {
                     return .corrupted
                 }
+                NarrativeProjectLock.setGraphEpoch(storyGraph.walEpoch, for: projectID)
 
                 for nodeID in manifest.checkpointNodeIDs {
                     if let cp: ReplayCheckpoint = readDecoded(
@@ -429,17 +452,30 @@ struct NarrativeStore {
                     if !walInfo.hasTrailingGarbage,
                        !walRecords.isEmpty,
                        walInfo.count + walRecords.count < StoryGraphWAL.compactionThreshold {
-                        try StoryGraphWAL.append(records: walRecords, to: walURL)
+                        var recordsToAppend = walRecords
+                        if walInfo.count == 0 {
+                            let epoch = NarrativeProjectLock.currentGraphEpoch(for: projectID)
+                            recordsToAppend.insert(.epoch(epoch), at: 0)
+                        }
+                        try StoryGraphWAL.append(records: recordsToAppend, to: walURL)
                     } else if !walRecords.isEmpty || fm.fileExists(atPath: walURL.path) || !sameGraphLineage {
+                        let nextEpoch = NarrativeProjectLock.nextGraphEpoch(
+                            for: projectID,
+                            baseline: workspace.storyGraph.walEpoch
+                        )
                         try fileStore.writeEncrypted(
-                            try encoder.encode(workspace.storyGraph.withoutCheckpoints()),
+                            try encoder.encode(workspace.storyGraph.withoutCheckpoints(walEpoch: nextEpoch)),
                             to: storyGraphURL(projectID)
                         )
                         StoryGraphWAL.remove(at: walURL)
                     }
                 } else {
+                    let nextEpoch = NarrativeProjectLock.nextGraphEpoch(
+                        for: projectID,
+                        baseline: workspace.storyGraph.walEpoch
+                    )
                     try fileStore.writeEncrypted(
-                        try encoder.encode(workspace.storyGraph.withoutCheckpoints()),
+                        try encoder.encode(workspace.storyGraph.withoutCheckpoints(walEpoch: nextEpoch)),
                         to: storyGraphURL(projectID)
                     )
                     StoryGraphWAL.remove(at: walURL)
@@ -467,12 +503,13 @@ struct NarrativeStore {
                 return sorted
             }
 
+            var expectedCPFiles: Set<String>?
             if checkpointsChanged {
-                var expectedCPFiles = Set<String>()
+                var expected = Set<String>()
                 for nodeID in sortedCheckpointIDs() {
                     guard let cp = workspace.storyGraph.checkpoints[nodeID] else { continue }
                     let fileName = Self.safeCheckpointFileName(for: nodeID)
-                    expectedCPFiles.insert(fileName)
+                    expected.insert(fileName)
                     let targetURL = cpDir.appendingPathComponent(fileName)
                     let cpChanged = !canDiff
                         || previous?.storyGraph.checkpoints[nodeID] != cp
@@ -484,11 +521,7 @@ struct NarrativeStore {
                         )
                     }
                 }
-                if let existing = try? fm.contentsOfDirectory(atPath: cpDir.path) {
-                    for name in existing where name.hasSuffix(".json") && !expectedCPFiles.contains(name) {
-                        try? fm.removeItem(at: cpDir.appendingPathComponent(name))
-                    }
-                }
+                expectedCPFiles = expected
             }
 
             let directivesChanged = !canDiff
@@ -583,12 +616,13 @@ struct NarrativeStore {
                 return sorted
             }
 
+            var expectedEntityFiles: Set<String>?
             if entitiesChanged {
-                var expectedFileNames = Set<String>()
+                var expected = Set<String>()
                 for entityID in sortedEntityIDs() {
                     guard let page = workspace.entityPages[entityID] else { continue }
                     let fileName = Self.safeEntityFileName(for: entityID)
-                    expectedFileNames.insert(fileName)
+                    expected.insert(fileName)
                     let targetURL = entDir.appendingPathComponent(fileName)
                     let entityChanged = !canDiff
                         || previous?.entityPages[entityID] != page
@@ -600,12 +634,7 @@ struct NarrativeStore {
                         )
                     }
                 }
-
-                if let existing = try? fm.contentsOfDirectory(atPath: entDir.path) {
-                    for name in existing where name.hasSuffix(".json") && !expectedFileNames.contains(name) {
-                        try? fm.removeItem(at: entDir.appendingPathComponent(name))
-                    }
-                }
+                expectedEntityFiles = expected
             }
 
             let manifestFieldChanged = sameLineage
@@ -646,6 +675,18 @@ struct NarrativeStore {
                     to: manifestURL(projectID)
                 )
             }
+
+            // 仅在 manifest.json 落盘后再清理孤立文件，防止崩溃时 manifest 引用已删文件导致工作区损坏。
+            if let expectedCPFiles, let existing = try? fm.contentsOfDirectory(atPath: cpDir.path) {
+                for name in existing where name.hasSuffix(".json") && !expectedCPFiles.contains(name) {
+                    try? fm.removeItem(at: cpDir.appendingPathComponent(name))
+                }
+            }
+            if let expectedEntityFiles, let existing = try? fm.contentsOfDirectory(atPath: entDir.path) {
+                for name in existing where name.hasSuffix(".json") && !expectedEntityFiles.contains(name) {
+                    try? fm.removeItem(at: entDir.appendingPathComponent(name))
+                }
+            }
         }
     }
 
@@ -684,10 +725,6 @@ struct NarrativeStore {
 
     func deleteEntityPage(id: String, projectID: String) throws {
         try NarrativeProjectLock.withLock(for: projectID) {
-            let url = entityFileURL(entityID: id, projectID: projectID)
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
-            }
             let decoder = Self.makeDecoder()
             let encoder = Self.makeEncoder()
             if case .loaded(let data) = fileStore.readEncryptedResult(manifestURL(projectID)),
@@ -698,6 +735,10 @@ struct NarrativeStore {
                     try encoder.encode(manifest),
                     to: manifestURL(projectID)
                 )
+            }
+            let url = entityFileURL(entityID: id, projectID: projectID)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
             }
         }
     }

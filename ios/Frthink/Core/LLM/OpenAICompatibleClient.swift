@@ -401,7 +401,15 @@ final class OpenAICompatibleClient: LLMClient {
             if let toolDeltas = delta?.tool_calls, !toolDeltas.isEmpty {
                 emittedAnything = true
                 for tc in toolDeltas {
-                    let idx = tc.index ?? (maxToolIndex + 1)
+                    let isArgumentsOnly = (tc.id?.isEmpty ?? true) && (tc.function?.name?.isEmpty ?? true)
+                    let idx: Int
+                    if let explicit = tc.index {
+                        idx = explicit
+                    } else if isArgumentsOnly, maxToolIndex >= 0 {
+                        idx = maxToolIndex
+                    } else {
+                        idx = maxToolIndex + 1
+                    }
                     maxToolIndex = max(maxToolIndex, idx)
                     var current = pendingToolCalls[idx] ?? (id: "", name: "", arguments: "")
                     if let id = tc.id, !id.isEmpty { current.id = id }

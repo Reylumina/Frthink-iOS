@@ -226,6 +226,9 @@ enum NarrativeContextOrchestrator {
             state: state
         )
         if !oneHopOffStagePages.isEmpty {
+            let oneHopPOVBlindSpots: [EpistemicBelief] = povCharacterID.map { povID in
+                state.beliefs(for: povID).filter { !$0.knowsSecret }
+            } ?? []
             var relatedLines = ["【关联离场实体（一跳）】"]
             for page in oneHopOffStagePages {
                 var briefParts: [String] = []
@@ -236,8 +239,11 @@ enum NarrativeContextOrchestrator {
                     let clipped = summaryRaw.count > 60 ? String(summaryRaw.prefix(60)) + "…" : summaryRaw
                     briefParts.append("简述：\(clipped)")
                 }
-                let keyFacts = state.facts(for: page.id).prefix(2)
-                for fact in keyFacts {
+                let visibleFacts = state.facts(for: page.id).filter { fact in
+                    oneHopPOVBlindSpots.isEmpty
+                        || !isFactMaskedByPOVBlindSpot(fact, page: page, povBlindSpots: oneHopPOVBlindSpots)
+                }
+                for fact in visibleFacts.prefix(2) {
                     let label = localizedFactAttribute(fact.attribute)
                     briefParts.append("\(label)：\(fact.value)")
                 }
@@ -504,6 +510,7 @@ enum NarrativeContextOrchestrator {
         povBlindSpots: [EpistemicBelief]
     ) -> Bool {
         let rawAttr = fact.attribute.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localizedAttr = localizedFactAttribute(rawAttr)
         let attrBody: String
         if let colonRange = rawAttr.range(of: ":") {
             attrBody = String(rawAttr[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -523,6 +530,8 @@ enum NarrativeContextOrchestrator {
             guard sameSubject else { return false }
 
             return rawAttr.localizedCaseInsensitiveContains(topic)
+                || localizedAttr.localizedCaseInsensitiveContains(topic)
+                || (localizedAttr.count >= 2 && topic.localizedCaseInsensitiveContains(localizedAttr))
                 || (!attrBody.isEmpty && attrBody.localizedCaseInsensitiveContains(topic))
                 || (attrBody.count >= 2 && topic.localizedCaseInsensitiveContains(attrBody))
                 || fact.value.localizedCaseInsensitiveContains(topic)
@@ -688,9 +697,17 @@ enum NarrativeContextOrchestrator {
         let nsManuscript = manuscript as NSString
         let causalPrefix: String
         let causalCutoff: Int?
-        if let anchor = continuationAnchor, anchor > 0, anchor <= nsManuscript.length {
-            causalPrefix = nsManuscript.substring(to: anchor)
-            causalCutoff = anchor
+        if let anchor = continuationAnchor, anchor >= 0, anchor <= nsManuscript.length {
+            if anchor == 0 {
+                causalPrefix = ""
+                causalCutoff = 0
+            } else {
+                let safeAnchor = anchor < nsManuscript.length
+                    ? nsManuscript.rangeOfComposedCharacterSequence(at: anchor).location
+                    : anchor
+                causalPrefix = nsManuscript.substring(to: safeAnchor)
+                causalCutoff = safeAnchor
+            }
         } else {
             causalPrefix = manuscript
             causalCutoff = nil
@@ -1005,8 +1022,14 @@ enum NarrativeContextOrchestrator {
         }
 
         let nsManuscript = manuscript as NSString
-        let safeStart = max(0, min(range.location, nsManuscript.length))
-        let safeEnd = max(safeStart, min(range.location + max(0, range.length), nsManuscript.length))
+        let rawStart = max(0, min(range.location, nsManuscript.length))
+        let safeStart = rawStart < nsManuscript.length
+            ? nsManuscript.rangeOfComposedCharacterSequence(at: rawStart).location
+            : rawStart
+        let rawEnd = safeStart + min(nsManuscript.length - safeStart, max(0, range.length))
+        let safeEnd = rawEnd < nsManuscript.length
+            ? nsManuscript.rangeOfComposedCharacterSequence(at: rawEnd).location
+            : rawEnd
         let beforeContext = PromptComposer.codePointTail(nsManuscript.substring(to: safeStart), limit: 500)
         let afterContext = String(nsManuscript.substring(from: safeEnd).prefix(300))
         let cleanInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1132,8 +1155,9 @@ enum NarrativeContextOrchestrator {
             if minOffset >= prefixNS.length {
                 excerpts = []
             } else {
+                let safeMinOffset = prefixNS.rangeOfComposedCharacterSequence(at: minOffset).location
                 excerpts = ManuscriptIndex.recallHistoricalExcerpts(
-                    fullManuscript: prefixNS.substring(from: minOffset),
+                    fullManuscript: prefixNS.substring(from: safeMinOffset),
                     activeWindowText: tailText,
                     queryTerms: onStageNames,
                     instructionText: cleanInstruction,

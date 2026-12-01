@@ -239,6 +239,7 @@ final class WriterController {
 
     /// 停止：准备阶段取消组装，生成阶段取消流。
     func stop() {
+        summaryTask?.cancel()
         if isPreparing {
             prepareGeneration &+= 1
             prepareTask?.cancel()
@@ -251,7 +252,6 @@ final class WriterController {
             // 否则会和气泡里的同一句话重复。
             return
         }
-        summaryTask?.cancel()
         guard isGenerating else { return }
         stopRequested = true
         task?.cancel()
@@ -1035,7 +1035,7 @@ final class WriterController {
         let fallbackManuscript = (!needsBodyPages || (canReadByPage && pageCount > 0)) ? nil : session.manuscript
         let cachedBM25 = needsBodyPages ? session.cachedBM25Index() : nil
 
-        return await Task.detached(priority: .userInitiated) {
+        let toolTask = Task.detached(priority: .userInitiated) {
             let pages: [String] = needsBodyPages
                 ? ProjectSession.loadManuscriptPages(
                     projectID: projectID,
@@ -1053,9 +1053,17 @@ final class WriterController {
                 bm25Index: cachedBM25
             )
             return calls.map { call in
-                NarrativeReadTools.execute(call: call, context: context)
+                if Task.isCancelled {
+                    return LLMToolResult(toolCallID: call.id, functionName: call.functionName, content: "")
+                }
+                return NarrativeReadTools.execute(call: call, context: context)
             }
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await toolTask.value
+        } onCancel: {
+            toolTask.cancel()
+        }
     }
 
     @MainActor
@@ -1175,11 +1183,15 @@ final class WriterController {
         backgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "Frthink.Generate"
         ) { [weak self] in
-            Task { @MainActor in
-                guard let self, self.isGenerating else { return }
-                // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
-                self.backgroundExpired = true
-                self.stop()
+            // UIKit 在主线程同步调用过期回调，回调返回前必须同步归还 backgroundTask。
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.isGenerating {
+                    // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
+                    self.backgroundExpired = true
+                    self.stop()
+                }
+                self.endBackgroundTask()
             }
         }
     }

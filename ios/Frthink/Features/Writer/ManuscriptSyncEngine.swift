@@ -137,6 +137,29 @@ enum ManuscriptSyncEngine {
         let client = try store.clientForNarrativeSync()
 
         let projectID = session.project.id
+        return try await NarrativeCommitCoordinator.withProjectSyncLock(projectID: projectID) {
+            try await syncManuscriptLocked(
+                session: session,
+                store: store,
+                provider: provider,
+                client: client,
+                rescanFromStart: rescanFromStart,
+                targetChunkUTF16: targetChunkUTF16,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    private static func syncManuscriptLocked(
+        session: ProjectSession,
+        store: AppStore,
+        provider: ProviderSetting,
+        client: any LLMClient,
+        rescanFromStart: Bool,
+        targetChunkUTF16: Int,
+        onProgress: (@MainActor (ManuscriptSyncProgress) -> Void)?
+    ) async throws -> ManuscriptSyncResult {
+        let projectID = session.project.id
         let canReadByPage = session.canReadByPage
         let pageCount = session.bodyPageCount
         let fileStore = store.fileStore
@@ -322,7 +345,13 @@ enum ManuscriptSyncEngine {
             let rawStage2 = try await client.complete(stage2Request)
             try Task.checkCancellation()
 
-            var finalWorkspace = workingWorkspace
+            // 重载最新工作区并按顺序重放两阶段增量，避免 stage 2 等待期间覆盖并发编辑。
+            var finalWorkspace = session.ensureNarrativeWorkspace(
+                settingsCorpusLibraries: store.settings.corpusLibraries
+            )
+            if !stage1Delta.isEmpty {
+                finalWorkspace.applyLedgerDelta(stage1Delta, sourceNodeID: nodeID)
+            }
             let finalState = finalWorkspace.currentState()
             let finalEntities = finalState.entityPages.values.sorted { $0.id < $1.id }
             let finalBeliefsByCharacter = Dictionary(
@@ -391,7 +420,7 @@ enum ManuscriptSyncEngine {
                 delta: combinedDelta
             )
 
-            try? finalWorkspace.storyGraph.appendNode(node)
+            try finalWorkspace.storyGraph.appendNode(node)
             var stage2ApplyDelta = stage2Result.delta
             stage2ApplyDelta.pyramidPatch = combinedDelta.pyramidPatch
             finalWorkspace.applyLedgerDelta(stage2ApplyDelta, sourceNodeID: nodeID)

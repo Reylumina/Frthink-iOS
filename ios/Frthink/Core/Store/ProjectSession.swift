@@ -20,6 +20,8 @@ final class ProjectSession {
     private(set) var isDirty = false
     /// 解密/解码失败时只读打开；所有保存入口直接返回，避免覆盖原文件。
     private(set) var isReadOnly = false
+    /// 叙事工作区磁盘状态损坏时阻止自动落盘覆盖，需用户显式重置或覆盖导入后才恢复写入。
+    private(set) var isNarrativeCorrupted = false
 
     /// 正文被「结构性地」改过几次（插入、撤销、导入替换）。
     ///
@@ -37,6 +39,8 @@ final class ProjectSession {
     private let store: FileStore
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var sourceSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var sourceSaveInFlight = false
+    @ObservationIgnored private var sourceSaveWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var narrativeSaveTask: Task<Void, Never>?
     @ObservationIgnored private var narrativeSaveInFlight = false
     @ObservationIgnored private var narrativeSaveQueued = false
@@ -167,9 +171,11 @@ final class ProjectSession {
             updateManuscript(text)
             return
         }
+        let previousText = window.text
         window.text = text
         window.totalLength = window.start + (text as NSString).length
         editorWindow = window
+        adjustOffsetsForManuscriptEdit(oldText: previousText, newText: text, baseOffset: window.start)
         bodyDirty = true
         manuscriptCharacterCount = window.prefixCharacterCount + text.count
         scheduleBodySave()
@@ -229,20 +235,27 @@ final class ProjectSession {
         }
     }
 
-    /// 外部需要整本正文时，把窗口拼回全文并退出窗口模式。
+    /// 外部需要整本正文时，只补读窗口之前的分页并拼回全文，避免与 `saveBodyWindow` 争抢磁盘全本读取。
     private func collapseEditorWindow() {
         guard let window = editorWindow else { return }
-        let loaded = store.loadBody(project.id)?.text
-        if loaded == nil && window.start > 0 { return }
-        let full = loaded ?? ""
-        guard (full as NSString).length >= window.start else { return }
-        let prefix = (full as NSString).substring(to: window.start)
-        payload.manuscript = prefix + window.text
+        let prefix: String
+        if window.startPage > 0 {
+            guard let loadedPrefix = loadBodyPageRange(0..<window.startPage) else {
+                isReadOnly = true
+                onSaveError?("正文前序分页读取失败，已切换只读以防止数据覆盖")
+                return
+            }
+            prefix = loadedPrefix
+        } else {
+            prefix = ""
+        }
+        let full = prefix + window.text
+        payload.manuscript = full
         bodyLoaded = true
         bodyDirty = true
         editorWindow = nil
-        lastSavedManuscript = full
-        manuscriptCharacterCount = payload.manuscript.count
+        lastSavedManuscript = nil
+        manuscriptCharacterCount = full.count
         // 退出窗口模式后绑定数据源切回全文，通知 UITextView 重新加载内容。
         manuscriptRevision += 1
         scheduleBodySave()
@@ -308,9 +321,19 @@ final class ProjectSession {
         if payload.chapters.isEmpty, !payload.manuscript.isEmpty {
             scanChaptersIfNeeded(payload.manuscript)
         }
-        if case .loaded(let workspace) = store.narrative.loadWorkspaceState(projectID: project.id) {
+        switch store.narrative.loadWorkspaceState(projectID: project.id) {
+        case .loaded(let workspace):
             self.narrativeWorkspace = workspace
             self.lastSavedNarrativeWorkspace = workspace
+            self.isNarrativeCorrupted = false
+        case .corrupted:
+            self.narrativeWorkspace = nil
+            self.lastSavedNarrativeWorkspace = nil
+            self.isNarrativeCorrupted = true
+        case .missing:
+            self.narrativeWorkspace = nil
+            self.lastSavedNarrativeWorkspace = nil
+            self.isNarrativeCorrupted = false
         }
     }
 
@@ -544,16 +567,8 @@ final class ProjectSession {
         }
         let source = fallbackManuscript ?? ""
         guard !source.isEmpty else { return [] }
-        let pageSize = max(1, FileStore.bodyPageSize)
         let ns = source as NSString
-        var pages: [String] = []
-        var offset = 0
-        while offset < ns.length {
-            let length = min(pageSize, ns.length - offset)
-            pages.append(ns.substring(with: NSRange(location: offset, length: length)))
-            offset += length
-        }
-        return pages
+        return FileStore.pageRanges(source).map { ns.substring(with: $0) }
     }
 
     /// 跨线程纯值类型分页增量同步 BM25 索引，避免长篇场景阻塞主线程。
@@ -629,7 +644,7 @@ final class ProjectSession {
     }
 
     func scheduleNarrativeWorkspaceSave() {
-        guard !isReadOnly, !savesQuiesced, narrativeWorkspace != nil else { return }
+        guard !isReadOnly, !isNarrativeCorrupted, !savesQuiesced, narrativeWorkspace != nil else { return }
         narrativeSaveTask?.cancel()
         narrativeSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
@@ -639,7 +654,7 @@ final class ProjectSession {
     }
 
     func saveNarrativeWorkspaceNow() throws {
-        guard !isReadOnly, !savesQuiesced, let narrativeWorkspace else { return }
+        guard !isReadOnly, !isNarrativeCorrupted, !savesQuiesced, let narrativeWorkspace else { return }
         narrativeSaveTask?.cancel()
         narrativeSaveTask = nil
         narrativeSaveQueued = false
@@ -666,7 +681,7 @@ final class ProjectSession {
     }
 
     func saveNarrativeWorkspaceAndWait() async {
-        guard !isReadOnly, !savesQuiesced, narrativeWorkspace != nil else { return }
+        guard !isReadOnly, !isNarrativeCorrupted, !savesQuiesced, narrativeWorkspace != nil else { return }
         flushNarrativeWorkspaceSave()
         for _ in 0..<3 {
             if !narrativeSaveInFlight { break }
@@ -675,7 +690,7 @@ final class ProjectSession {
     }
 
     private func flushNarrativeWorkspaceSave(bypassQuiesce: Bool = false) {
-        guard !isReadOnly, (!savesQuiesced || bypassQuiesce), let snapshot = narrativeWorkspace else { return }
+        guard !isReadOnly, !isNarrativeCorrupted, (!savesQuiesced || bypassQuiesce), let snapshot = narrativeWorkspace else { return }
         narrativeSaveTask?.cancel()
         narrativeSaveTask = nil
 
@@ -860,6 +875,7 @@ final class ProjectSession {
             await waitForSaveCompletion()
             if !saveInFlight { break }
         }
+        await waitForSourceSaveCompletion()
         await saveNarrativeWorkspaceAndWait()
     }
 
@@ -878,25 +894,41 @@ final class ProjectSession {
         queuedSaveKind = nil
         narrativeSaveQueued = false
         savesQuiesced = true
-        while saveInFlight || narrativeSaveInFlight {
+        while saveInFlight || sourceSaveInFlight || narrativeSaveInFlight {
             await waitForSaveCompletion()
+            await waitForSourceSaveCompletion()
             await waitForNarrativeSaveCompletion()
         }
         if !isReadOnly, isDirty {
             nextSaveKind = .all
             flushSave(bypassQuiesce: true)
         }
-        if !isReadOnly, hasUnsavedNarrativeWorkspace {
+        if !isReadOnly, !isNarrativeCorrupted, hasUnsavedNarrativeWorkspace {
             flushNarrativeWorkspaceSave(bypassQuiesce: true)
         }
-        while saveInFlight || narrativeSaveInFlight {
+        while saveInFlight || sourceSaveInFlight || narrativeSaveInFlight {
             await waitForSaveCompletion()
+            await waitForSourceSaveCompletion()
             await waitForNarrativeSaveCompletion()
         }
         queuedSaveKind = nil
         narrativeSaveQueued = false
         nextSaveKind = .bodyOnly
         isDirty = false
+    }
+
+    private func waitForSourceSaveCompletion() async {
+        guard sourceSaveInFlight else { return }
+        await withCheckedContinuation { continuation in
+            sourceSaveWaiters.append(continuation)
+        }
+    }
+
+    private func resumeSourceSaveWaiters() {
+        guard !sourceSaveWaiters.isEmpty else { return }
+        let waiters = sourceSaveWaiters
+        sourceSaveWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     private func waitForSaveCompletion() async {
@@ -1104,9 +1136,6 @@ final class ProjectSession {
             manuscriptCharacterCount = savedMeta.characterCount
         }
         saveInFlight = false
-        if writeResult.savedMeta != nil {
-            manuscriptRevision += 1
-        }
         resumeSaveWaiters()
         if let firstError = writeResult.firstError {
             // 保持 dirty，但不再自动重试：磁盘满时每 2 秒重试只会更糟。
@@ -1117,9 +1146,10 @@ final class ProjectSession {
             return
         }
         if savesQuiesced {
-            // 导入正在替换磁盘内容：旧快照不能再写回去。
+            // 静默期若有排队改动，保留 isDirty 交由 quiesceSaves 补写，避免丢弃写盘期间的新编辑。
+            let hadQueued = queuedSaveKind != nil
             queuedSaveKind = nil
-            isDirty = false
+            isDirty = hadQueued
         } else if let queued = queuedSaveKind {
             queuedSaveKind = nil
             nextSaveKind = Self.merge(nextSaveKind, queued)
@@ -1131,7 +1161,7 @@ final class ProjectSession {
     }
 
     func scheduleSourceSave() {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !savesQuiesced else { return }
         sourceSaveTask?.cancel()
         sourceSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
@@ -1141,12 +1171,13 @@ final class ProjectSession {
     }
 
     func saveSourceAsync() {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !savesQuiesced else { return }
         sourceSaveTask?.cancel()
         sourceSaveTask = nil
         let snapshot = sourceText
         let projectID = project.id
         let store = self.store
+        sourceSaveInFlight = true
         Task { [weak self] in
             do {
                 try await Task.detached(priority: .utility) {
@@ -1155,6 +1186,9 @@ final class ProjectSession {
             } catch {
                 self?.onSaveError?("原文保存失败：\(error.localizedDescription)")
             }
+            guard let self else { return }
+            self.sourceSaveInFlight = false
+            self.resumeSourceSaveWaiters()
         }
     }
 
@@ -1227,7 +1261,11 @@ final class ProjectSession {
     }
 
     /// 正文前中段增删改写时同步平移/裁剪基于 UTF-16 偏移的锚点、场景边界与事件索引，防止偏移静默漂移。
-    private func adjustOffsetsForManuscriptEdit(oldText: String, newText: String) {
+    private func adjustOffsetsForManuscriptEdit(
+        oldText: String,
+        newText: String,
+        baseOffset: Int = 0
+    ) {
         guard oldText != newText, !textHasPureTailAppend(oldText: oldText, newText: newText) else {
             return
         }
@@ -1258,28 +1296,30 @@ final class ProjectSession {
         let oldEditLength = oldEnd - prefix
         let newEditLength = newEnd - prefix
         let delta = newEditLength - oldEditLength
+        let globalPrefix = baseOffset + prefix
+        let globalOldEnd = baseOffset + oldEnd
 
         func shift(_ offset: Int) -> Int {
-            if offset >= oldEnd {
+            if offset >= globalOldEnd {
                 return max(0, offset + delta)
             }
-            if offset > prefix {
-                return prefix
+            if offset > globalPrefix {
+                return globalPrefix
             }
             return offset
         }
 
-        if let anchor = payload.continuationAnchor, anchor > prefix {
+        if let anchor = payload.continuationAnchor, anchor > globalPrefix {
             payload.continuationAnchor = shift(anchor)
         }
-        if let boundary = payload.sceneBoundaryOffset, boundary > prefix {
+        if let boundary = payload.sceneBoundaryOffset, boundary > globalPrefix {
             payload.sceneBoundaryOffset = shift(boundary)
         }
 
         guard var workspace = narrativeWorkspace else { return }
         var workspaceChanged = false
 
-        if workspace.syncedManuscriptUTF16Offset > prefix {
+        if workspace.syncedManuscriptUTF16Offset > globalPrefix {
             workspace.syncedManuscriptUTF16Offset = shift(workspace.syncedManuscriptUTF16Offset)
             workspaceChanged = true
         }
@@ -1288,7 +1328,7 @@ final class ProjectSession {
         var updatedNodes = workspace.storyGraph.nodes
         var nodesChanged = false
         for (nodeID, var node) in updatedNodes {
-            guard var anchor = node.manuscriptAnchor, anchor.utf16Start > prefix else { continue }
+            guard var anchor = node.manuscriptAnchor, anchor.utf16Start > globalPrefix else { continue }
             anchor.utf16Start = shift(anchor.utf16Start)
             anchor.pageIndex = anchor.utf16Start / safePageSize
             node.manuscriptAnchor = anchor
@@ -1302,9 +1342,9 @@ final class ProjectSession {
 
         if !workspace.anchorIndex.anchors.isEmpty {
             workspace.anchorIndex.adjustForEdit(
-                range: NSRange(location: prefix, length: oldEditLength),
+                range: NSRange(location: globalPrefix, length: oldEditLength),
                 replacementUTF16Length: newEditLength,
-                updatedText: newText,
+                updatedText: baseOffset == 0 ? newText : nil,
                 knownEntities: Array(workspace.currentState().entityPages.values)
             )
             workspaceChanged = true
@@ -1501,6 +1541,7 @@ final class ProjectSession {
         UserDefaults.standard.removeObject(forKey: ReaderStorageKey.bookmark(project.id))
 
         narrativeRevision &+= 1
+        isNarrativeCorrupted = false
         try? saveNarrativeWorkspaceNow()
         saveNow()
     }
@@ -1512,6 +1553,9 @@ final class ProjectSession {
     @discardableResult
     func insertIntoManuscript(_ text: String, at offset: Int) -> BodyAppendReceipt {
         loadManuscriptIfNeeded()
+        guard !isReadOnly, editorWindow == nil else {
+            return BodyAppendReceipt(location: max(0, offset), text: "")
+        }
         let ns = payload.manuscript as NSString
         let safe = max(0, min(offset, ns.length))
         payload.manuscript = ns.replacingCharacters(
@@ -1538,6 +1582,7 @@ final class ProjectSession {
     @discardableResult
     func undoLastBodyAppend() -> BodyAppendReceipt? {
         loadManuscriptIfNeeded()
+        guard !isReadOnly, editorWindow == nil else { return nil }
         guard let receipt = payload.bodyAppendReceipts.popLast() else { return nil }
         let ns = payload.manuscript as NSString
         let start = max(0, min(receipt.location, ns.length))
@@ -1628,6 +1673,8 @@ final class ProjectSession {
     func replaceLoadedState(project: Project, fileStore: FileStore) {
         saveTask?.cancel()
         saveTask = nil
+        sourceSaveTask?.cancel()
+        sourceSaveTask = nil
         narrativeSaveTask?.cancel()
         narrativeSaveTask = nil
         chapterScanTask?.cancel()
@@ -1637,14 +1684,17 @@ final class ProjectSession {
         narrativeSaveGeneration &+= 1
         NarrativeStore.advanceWriteToken(for: project.id)
         saveInFlight = false
+        sourceSaveInFlight = false
         narrativeSaveInFlight = false
         savesQuiesced = false
         resumeSaveWaiters()
+        resumeSourceSaveWaiters()
         resumeNarrativeSaveWaiters()
         queuedSaveKind = nil
         narrativeSaveQueued = false
         nextSaveKind = .all
         isReadOnly = false
+        isNarrativeCorrupted = false
         bodyLoaded = false
         bodyDirty = false
         lastSavedManuscript = nil
@@ -1656,12 +1706,19 @@ final class ProjectSession {
         sourceText = fileStore.loadSource(project.id)
         translations = fileStore.loadTranslations(project.id)
         incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
-        if case .loaded(let workspace) = fileStore.narrative.loadWorkspaceState(projectID: project.id) {
+        switch fileStore.narrative.loadWorkspaceState(projectID: project.id) {
+        case .loaded(let workspace):
             self.narrativeWorkspace = workspace
             self.lastSavedNarrativeWorkspace = workspace
-        } else {
+            self.isNarrativeCorrupted = false
+        case .corrupted:
             self.narrativeWorkspace = nil
             self.lastSavedNarrativeWorkspace = nil
+            self.isNarrativeCorrupted = true
+        case .missing:
+            self.narrativeWorkspace = nil
+            self.lastSavedNarrativeWorkspace = nil
+            self.isNarrativeCorrupted = false
         }
         narrativeRevision &+= 1
 

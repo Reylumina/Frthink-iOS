@@ -265,7 +265,7 @@ final class GeminiClient: LLMClient {
         }
 
         let normalizedBase = Self.normalizedBaseURL(baseURL)
-        let cacheKey = SummaryKey.sha256Hex("\(normalizedBase)|\(request.model)|\(systemText)|\(toolsJSON)")
+        let cacheKey = SummaryKey.sha256Hex("\(provider.id)|\(normalizedBase)|\(request.model)|\(systemText)|\(toolsJSON)")
         if let existing = Self.cacheRegistry.get(key: cacheKey) {
             return (cacheKey, existing)
         }
@@ -347,7 +347,7 @@ final class GeminiClient: LLMClient {
             } catch let error as LLMError {
                 if let explicitCache,
                    case .http(let status, _) = error,
-                   status == 400 || status == 404 {
+                   status == 400 || status == 403 || status == 404 {
                     Self.cacheRegistry.remove(key: explicitCache.key)
                     let fallbackRequest = try makeRequest(
                         v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
@@ -583,7 +583,7 @@ final class GeminiClient: LLMClient {
         } catch let error as LLMError {
             if let explicitCache,
                case .http(let status, _) = error,
-               status == 400 || status == 404 {
+               status == 400 || status == 403 || status == 404 {
                 Self.cacheRegistry.remove(key: explicitCache.key)
                 let fallbackRequest = try makeRequest(
                     v1betaSubpath: "/models/\(encodedModel):generateContent",

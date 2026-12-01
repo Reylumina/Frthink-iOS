@@ -506,7 +506,6 @@ enum NarrativeStateReducer {
             var event = rawEvent
             if event.isRetracted {
                 if state.activeFacts[event.slotKey] == nil,
-                   event.authority < .authorDirective,
                    let canonicalAttr = WorldFactEvent.canonicalAttribute(
                        event.attribute,
                        entityKind: state.entityPages[event.entityID]?.kind
@@ -514,14 +513,16 @@ enum NarrativeStateReducer {
                    state.activeFacts["\(event.entityID)\u{1F}\(canonicalAttr)"] != nil {
                     event.attribute = canonicalAttr
                 }
-            } else if event.authority < .authorDirective {
-                guard let canonicalAttr = WorldFactEvent.canonicalAttribute(
+            } else {
+                let canonicalAttr = WorldFactEvent.canonicalAttribute(
                     event.attribute,
                     entityKind: state.entityPages[event.entityID]?.kind
-                ) else {
+                )
+                if let canonicalAttr {
+                    event.attribute = canonicalAttr
+                } else if event.authority < .authorDirective {
                     continue
                 }
-                event.attribute = canonicalAttr
             }
             state.factHistory.append(event)
             affectedEntityIDs.insert(event.entityID)
@@ -579,14 +580,21 @@ enum NarrativeStateReducer {
             guard state.entityPages[belief.characterID] != nil else { continue }
             state.beliefHistory.append(belief)
 
-            // 若显式指向被覆盖的旧认知 ID，按 ID 定位原槽位以防止换措辞产生双份残影。
+            // 若显式指向被覆盖的旧认知 ID，仅限同一角色内按 ID 定位原槽位，防止跨角色误删或换措辞残留双份。
             let supersededEntry: (key: String, value: EpistemicBelief)?
             if let targetID = belief.supersedesBeliefID, !targetID.isEmpty {
-                supersededEntry = state.epistemicBeliefs.first { $0.value.id == targetID }
+                supersededEntry = state.epistemicBeliefs.first {
+                    $0.value.characterID == belief.characterID && $0.value.id == targetID
+                }
             } else {
                 supersededEntry = nil
             }
-            let current = supersededEntry?.value ?? state.epistemicBeliefs[belief.slotKey]
+            let targetSlotCurrent = state.epistemicBeliefs[belief.slotKey]
+            let candidates = [supersededEntry?.value, targetSlotCurrent].compactMap { $0 }
+            let current = candidates.max { lhs, rhs in
+                if lhs.authority != rhs.authority { return lhs.authority < rhs.authority }
+                return lhs.updatedAt < rhs.updatedAt
+            }
 
             if let current, belief.authority < current.authority {
                 if belief.isRetracted

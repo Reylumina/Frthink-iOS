@@ -59,7 +59,7 @@ extension FrthinkArchive {
             // 先按 iOS 自己的结构宽松解，再用原版的真实字段覆盖。
             // Android 的 StoredSettings 键名和 iOS 不同，这一步是能不能把
             // 全局预设 / 技能 / 世界书 / 语料库读进来的关键。
-            var merged = (try? c.decode(AppSettings.self, forKey: .settings)) ?? AppSettings()
+            var merged = (try? c.decode(AppSettings.self, forKey: .settings)) ?? AppSettings(providers: [])
             if let extra = try? c.decode(SettingsExtra.self, forKey: .settings) {
                 extra.apply(to: &merged)
             }
@@ -822,7 +822,7 @@ extension FrthinkArchive {
     ) -> AppSettings {
         var result = imported
         result.ownerID = local.ownerID
-        if result.providers.isEmpty {
+        if result.providers.isEmpty || (!archivedKeys.isEmpty && !archivedKeys.contains("providers")) {
             result.providers = local.providers
         }
         // 存档未包含 activeProviderID（如 Android 备份）时保留本地选中的供应方；
@@ -879,6 +879,11 @@ extension FrthinkArchive {
         keepLocal(\.globalPreset, unlessArchived: "globalPreset")
         keepLocal(\.aiFlavorRules, unlessArchived: "aiFlavorRules")
         keepLocal(\.skills, unlessArchived: "skills")
+        keepLocal(\.sleepTimeStateSync, unlessArchived: "sleepTimeStateSync")
+        keepLocal(\.autoSceneContextPruning, unlessArchived: "autoSceneContextPruning")
+        keepLocal(\.reasoningContextPolicy, unlessArchived: "reasoningContextPolicy")
+        keepLocal(\.dynamicContextActivation, unlessArchived: "dynamicContextActivation")
+        keepLocal(\.reinforceStyleAtTail, unlessArchived: "reinforceStyleAtTail")
         return result
     }
 
