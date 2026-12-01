@@ -1500,7 +1500,7 @@ enum NarrativeDeltaExtractor {
         return nil
     }
 
-    /// 对空白与全半角标点容错的原文对齐：仅在去标点长度 >= 4 时启用，返回原始 `excerpt` 的 UTF-16 区间。
+    /// 对空白与全半角标点容错的原文对齐：仅在去标点后不少于 4 个字符时启用，返回原始 `excerpt` 的 UTF-16 区间。
     private static func relaxedAnchorRange(of quote: String, in excerpt: String) -> NSRange? {
         let normalizedQuoteChars = quote.lowercased().filter { !relaxedAnchorIgnoredChars.contains($0) }
         guard normalizedQuoteChars.count >= 4 else { return nil }

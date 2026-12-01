@@ -146,7 +146,7 @@ enum NarrativeContextOrchestrator {
             }
         }
 
-        // 无显式命中时，仅在角色总量极小（不超过 3 人）时兜底全放入，避免大量离场角色稀释注意力。
+        // 无显式命中时，仅在角色总量极小（不超过 3 人）时默认全部带入，避免大量离场角色稀释注意力。
         if selectedPages.isEmpty {
             let characters = tier2Candidates.filter { $0.kind == .character }
             if characters.count <= 3 {

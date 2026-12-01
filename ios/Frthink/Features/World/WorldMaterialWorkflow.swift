@@ -415,7 +415,7 @@ enum WorldMaterialWorkflow {
         )
     }
 
-    /// 大书模式（≥ 50 万码点）：单次取当前上下文可容纳的前缀。
+    /// 大书模式（50 万码点及以上）：单次取当前上下文可容纳的前缀。
     private static func largeBookPrefix(_ text: String, budget: PromptBudget?) -> String {
         let tokenLimit = max(2_000, (budget?.effectiveInputBudget ?? 24_000) - 2_000)
         guard TokenEstimator.estimate(text) > tokenLimit else { return text }

@@ -78,7 +78,7 @@ struct SettingsStorageSection: View {
     }
 }
 
-/// 全局 Token 消耗：累计估算 + 现存正文的估算量。
+/// 全局 Token 消耗：累计估算与现存正文的估算量。
 struct SettingsTokenUsageSection: View {
     let store: AppStore
 

@@ -4,7 +4,7 @@ import Foundation
 /// 书稿落盘加密。
 ///
 /// 原版将正文持久化于 Room，并通过 AndroidKeyStore 中的主密钥加密；iOS 端
-/// 对应采用 Keychain + CryptoKit。落盘文件格式为「魔数 + nonce + 密文 + 标签」，
+/// 对应采用 Keychain + CryptoKit。落盘文件格式为「魔数与 nonce与密文与标签」，
 /// 魔数用于区分密文与迁移前的明文 JSON。
 ///
 /// 加密项目正文与配置数据（含 `payload.json`、`source.json`、`translations.json`、`body.meta.json` 及 `body.pages/*.bin`）。

@@ -15,7 +15,7 @@ struct BodyBlock: Codable, Hashable, Sendable {
 enum BodyBlockIndex {
     static let maxBlockLength = 1200
 
-    /// 空行：一个换行 + 行内空白 + 再一个换行（兼容 CRLF）。
+    /// 空行：一个换行与行内空白与再一个换行（兼容 CRLF）。
     private static let blankLine = try? NSRegularExpression(pattern: "\\n[ \\t\\r]*\\n")
 
     static func blocks(from text: String) -> [BodyBlock] {

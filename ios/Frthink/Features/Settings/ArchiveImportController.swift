@@ -260,7 +260,7 @@ final class ArchiveImportController {
 
     // MARK: - 重活
 
-    /// 读文件 + 解码。两段之间切一次进度文案。
+    /// 读文件与解码。两段之间切一次进度文案。
     ///
     /// 针对 iCloud 未下载文件，先确保本地可用再通过 `NSFileCoordinator` 读取，
     /// 防止直接读取导致界面挂起或与同步进程冲突。

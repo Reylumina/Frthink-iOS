@@ -104,7 +104,7 @@ struct SettingsProjectArchiveSection: View {
 
 // MARK: - 全量存档
 
-/// 全量存档 · .frthink：全部项目 + 设置（不含 API 信息）。
+/// 全量存档 · .frthink：全部项目与设置（不含 API 信息）。
 struct SettingsFullArchiveSection: View {
     let store: AppStore
     let onPickFile: () -> Void

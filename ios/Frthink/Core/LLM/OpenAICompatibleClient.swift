@@ -457,7 +457,7 @@ final class OpenAICompatibleClient: LLMClient {
 
     // MARK: - 一次性
 
-    /// 发送单次请求并统一收口 HTTP 状态：规范化取消异常，非 2xx 附带原始响应。
+    /// 发送单次请求并统一处理 HTTP 状态：规范化取消异常，非 2xx 附带原始响应。
     /// 供单次补全、连通性探测及模型列表查询复用，统一状态码判定逻辑。
     private func send(_ urlRequest: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await LLMHTTPTransport.performData(urlRequest, session: session)

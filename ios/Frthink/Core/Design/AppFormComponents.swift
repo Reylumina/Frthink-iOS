@@ -293,7 +293,7 @@ struct DestructiveActionRow: View {
                 Spacer(minLength: 0)
             }
             .font(.body)
-            // 这是列表行：行高由内容 + 系统内边距给，不再撑到 44（§5.1）。
+            // 这是列表行：行高由内容与系统内边距给，不再撑到 44（§5.1）。
             .frame(minHeight: Theme.Layout.rowContentHeight)
             .contentShape(Rectangle())
         }
@@ -303,7 +303,7 @@ struct DestructiveActionRow: View {
 
 // MARK: - 空态
 
-/// 区块内的轻量空态：一行图标 + 一句说明 + 可选一个动作。
+/// 区块内的轻量空态：一行图标与一句说明与可选一个动作。
 /// 整页空态继续用 `EmptyStateView`（ContentUnavailableView）。
 struct InlineEmptyState: View {
     let symbol: String
@@ -334,7 +334,7 @@ struct InlineEmptyState: View {
 
 // MARK: - 章节行
 
-/// 章节/索引行：序号 + 标题 +（可选）字数 + 当前标记。
+/// 章节/索引行：序号与标题 +（可选）字数与当前标记。
 ///
 /// 阅读目录与写作台章节表共用；两处只维护这一份视觉，避免再次分叉。
 struct ChapterNavigationRow: View {
@@ -421,7 +421,7 @@ struct SheetConfirmButton: View {
 /// iOS 26 用系统的玻璃按钮样式，iOS 18 回落到系统材质胶囊；系统补不了的
 /// 是「浮在滚动内容上方」这一层，所以只封装样式和热区，不带业务。
 ///
-/// 传 title 时是「图标 + 文字」的胶囊，不传是圆钮。会和一个圆形主操作
+/// 传 title 时是「图标与文字」的胶囊，不传是圆钮。会和一个圆形主操作
 /// （输入条的发送键）同屏出现的地方要用胶囊：两个一样大的玻璃圆叠在一起，
 /// 用户分不清哪个是发送、哪个是跳转。
 struct FloatingGlassButton: View {

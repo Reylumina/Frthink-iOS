@@ -238,7 +238,7 @@ struct FileStore {
               let payload = try? decoder.decode(ProjectPayload.self, from: plain)
         else { return .corrupted }
 
-        // 正文独立成文件后，payload.json 里的 manuscript 只是旧数据或兜底。
+        // 正文独立成文件后，payload.json 里的 manuscript 仅为旧数据兼容与备用。
         // `body.meta.json` 只含长度和章节，打开书不需要解密整份正文。
         if let meta = loadBodyMeta(projectID) {
             // 兼容旧版仅有 body.json 且元数据缺少页信息的情况：迁移为分页文件结构。

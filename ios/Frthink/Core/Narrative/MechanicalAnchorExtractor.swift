@@ -1,7 +1,7 @@
 import Foundation
 
 /// 纯确定性机械细节定位器：不依赖模型调用，从正文中抽取实体出现、章节/时间标记与计量物件短语，
-/// 为低延迟检索和实体回溯提供精确 UTF-16 锚点兜底。
+/// 为低延迟检索和实体回溯提供精确 UTF-16 锚点补充。
 enum MechanicalAnchorExtractor {
 
     private static let timeRegex = try? NSRegularExpression(

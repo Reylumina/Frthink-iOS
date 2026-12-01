@@ -10,10 +10,10 @@ enum WorldDigest {
     /// 段间重叠，避免跨段的人名/因果被切断（Android 96 token）。
     static let overlapTokens = 96
 
-    /// 超长文本阈值：码点数 ≥ 50 万时采用前缀截取分析模式。
+    /// 超长文本阈值：码点数不少于 50 万时采用前缀截取分析模式。
     static let wholeTextCodePointThreshold = 500_000
 
-    /// 一个正文分段：文本 + 在全文里的码点范围。
+    /// 一个正文分段：文本与在全文里的码点范围。
     ///
     /// 包含分段序号与在全文中的码点区间，为提示词提供精确上下文定位信息。
     struct Chunk: Hashable {

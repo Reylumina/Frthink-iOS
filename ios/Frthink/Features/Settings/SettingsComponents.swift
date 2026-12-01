@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 // MARK: - 行
 
-/// 二级、三级页的导航行：标题 + 行尾的值。
+/// 二级、三级页的导航行：标题与行尾的值。
 ///
 /// 二级页面采用简洁导航行样式，避免无明确语义的图标干扰内容展示，与系统设置保持一致。
 struct SettingsLabelRow: View {

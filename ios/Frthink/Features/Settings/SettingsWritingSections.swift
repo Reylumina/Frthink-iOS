@@ -100,7 +100,7 @@ struct SettingsContextBudgetPage: View {
 
 // MARK: - 外观
 
-/// 外观页的第一节：主题 + 正文字号 + 实时预览。
+/// 外观页的第一节：主题与正文字号与实时预览。
 struct SettingsAppearanceSection: View {
     let store: AppStore
 

@@ -1432,7 +1432,7 @@ extension SelfCheck {
             return "采纳保护 + 同页锚点保留 + 撤销重做 ok"
         }
 
-        // 验证离线记忆审计可检出矛盾认知、实体页膨胀、无凭据推断与超时伏笔，并在清理后稳定收敛。
+        // 验证离线记忆审计可检出矛盾认知、实体页膨胀、无凭据推断与超时伏笔，并在清理后不再复现。
         check("narrative.offlineDreamingAudit") {
             let t0 = Date(timeIntervalSince1970: 1_795_500_000)
             let longSummary = String(repeating: "旧档案条目；", count: 90)
@@ -1726,7 +1726,7 @@ extension SelfCheck {
             return "增量脏写保护 + 激活主路径布局 ok"
         }
 
-        // 验证分支作用域写作规则注入、回退历史后 ReFold 存根清理及叙事工作区超预算重试裁剪收敛。
+        // 验证分支作用域写作规则注入、回退历史后 ReFold 存根清理及叙事工作区超预算重试裁剪至预算内。
         check("narrative.branchDirectiveAndBudgetTrimming") {
             let t0 = Date(timeIntervalSince1970: 1_795_800_000)
             var graph = StoryGraph.makeInitial(rootID: "root", branchLabel: "主线", summary: "开篇", now: t0)
@@ -1804,7 +1804,7 @@ extension SelfCheck {
                 "对话回退缩短后必须清理失效的 ReFold 存根记录"
             )
 
-            // 验证开启叙事工作区且超预算时 retryAfterTrimming 可精确收敛并回传 ReFold 边界。
+            // 验证开启叙事工作区且超预算时 retryAfterTrimming 可准确裁至预算内并回传 ReFold 边界。
             let longBody = String(repeating: "城楼夜雪落满石阶与铁甲。", count: 500)
             let tightSnapshot = WriterPromptSnapshot(
                 action: .send(instruction: "继续写城楼"),
@@ -2588,7 +2588,7 @@ extension SelfCheck {
             return "分支账本隔离 + 混合预检 + 新实体自动发现 + 金字塔滚动 + POV/脏队列持久化 ok"
         }
 
-        // 验证剧情图加密 WAL 追加写、尾帧崩溃容错、自动压实、检查点独立落盘与子域修订号 O(1) 判脏。
+        // 验证剧情图加密 WAL 追加写、尾帧崩溃容错、自动合并回基线、检查点独立落盘与子域修订号 O(1) 判脏。
         check("narrative.walAndCheckpointPersistence") {
             let rootDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("frthink-wal-check-\(UUID().uuidString)")
@@ -2689,7 +2689,7 @@ extension SelfCheck {
             try files.narrative.saveWorkspace(ws3, previous: wsAfterCrash, projectID: projectID)
             try expect(!FileManager.default.fileExists(atPath: walURL.path), "节点被剪枝删除时应全量重写基线并清理 WAL")
 
-            // 连续追加达到 compactionThreshold (20 次 * 2 帧 = 40 帧)，验证自动压实回收 WAL。
+            // 连续追加达到 compactionThreshold (20 次 * 2 帧 = 40 帧)，验证自动合并写回基线并清空 WAL。
             var prevWS = ws3
             for i in 1...20 {
                 var nextWS = prevWS
@@ -3652,7 +3652,7 @@ extension SelfCheck {
             return "分段全书同步切片 + 同步位置序列化 ok"
         }
 
-        // 验证上下文剪枝（消息排除/摘要替身 + 换场起点隔离前文 + 检索防回流）及旧消息兼容解码。
+        // 验证上下文剪枝（消息排除/摘要替身与换场起点隔离前文与检索防回流）及旧消息兼容解码。
         check("narrative.contextPruningAndSceneBoundary") {
             let legacyJSON = """
             {"id":"m_legacy","role":"assistant","variants":["旧版正文"],"selectedVariant":0,"createdAt":1700000000}
@@ -3948,7 +3948,7 @@ extension SelfCheck {
                 updatedAt: t0
             )
 
-            // 1. Short-ID + NEW: 同响应不分裂 + 反向别名回填 + 泛称过滤 + 标点容错锚点
+            // 1. Short-ID + NEW: 同响应不分裂与反向别名回填与泛称过滤与标点容错锚点
             let excerpt1 = "雨棚下，林昭把铜牌递给沈清秋，陈远山（老陈）在旁望风；旁边一个黑衣人冷眼看着。"
             let payload = NarrativeDeltaExtractor.buildExtractionPayload(
                 excerpt: excerpt1,
@@ -4009,7 +4009,7 @@ extension SelfCheck {
                 "短编号与 NEW: 应正确映射且不产生幽灵卡，反向别名应回填原卡，泛称不得建卡或入别名，带引号引用应放行"
             )
 
-            // 2. 归约器孤儿防线 + 事件因果追加不覆盖
+            // 2. 归约器孤儿防线与事件因果追加不覆盖
             var state = MaterializedNarrativeState(
                 atNodeID: "root",
                 pathNodeIDs: ["root"],
@@ -4051,7 +4051,7 @@ extension SelfCheck {
                 "归约器必须拦截孤儿事实/认知防止新建幽灵卡，且事件进展应句级追加不覆盖旧因果"
             )
 
-            // 3. 跨分类同名不覆盖 + 同分类共享别名歧义不盲选
+            // 3. 跨分类同名不覆盖与同分类共享别名歧义不盲选
             let entityPayload = NarrativeEntityExtractor.buildExtractionPayload(
                 manuscriptTail: "一行人走进青云宗山门。",
                 existingPages: [loreSect]
@@ -4083,7 +4083,7 @@ extension SelfCheck {
                 try expect(false, "多候选共享别名必须触发歧义保护")
             }
 
-            // 4. 同步切片前情重叠区 + 候选去重响应解析校验
+            // 4. 同步切片前情重叠区与候选去重响应解析校验
             let seg1 = String(repeating: "第一段雨夜码头对峙。", count: 10)
             let seg2 = String(repeating: "第二段茶室密谈细节。", count: 10)
             let joinedBook = seg1 + "\n\n" + seg2
@@ -4144,7 +4144,7 @@ extension SelfCheck {
             )
             let excerpt = "茶室内，林昭把青铜钥匙拍在桌上，沉声道：“沈清秋，账本就在码头地窖。”沈清秋脸色微变，这才知道地窖早在半月前就已易主。"
 
-            // 1. 阶段 1：档案 + 精确动态事实专精提取
+            // 1. 阶段 1：档案与精确动态事实专精提取
             let stage1Payload = NarrativeEntityExtractor.buildExtractionPayload(
                 manuscriptTail: excerpt,
                 leadingContext: "夜雨未歇，两人刚从巷口闪进茶室。",
@@ -4571,7 +4571,7 @@ extension SelfCheck {
                 "Stage 2 应控制实体上限为 20 且把命中本段实体与场景的早期进行中事件优先排入前 12"
             )
 
-            // 验证只读工具：高频分布采样、多词空格降级 BM25、模糊/异类实体与事件兜底。
+            // 验证只读工具：高频分布采样、多词空格降级 BM25、模糊/异类实体与事件回退匹配。
             var repeatedLines = ["第1页开端：林昭初入茶馆。"]
             for idx in 2...12 {
                 repeatedLines.append("第\(idx)段：林昭翻看泛黄卷宗第\(idx)页。")
@@ -4814,7 +4814,7 @@ extension SelfCheck {
                 "旧存档遗留的瞬时脏事实应可被撤回事件清除"
             )
 
-            // 2. 完整现状投喂 + ACTOR changed 门控 + 快照替换去重 + negated_fact_ids 撤回
+            // 2. 完整现状投喂与 ACTOR changed 门控与快照替换去重与 negated_fact_ids 撤回
             let goalFact = WorldFactEvent(
                 id: "f_goal_1",
                 entityID: lin.id,
@@ -5406,7 +5406,7 @@ extension SelfCheck {
             )
             state.entityPages[lockedLin.id] = lockedLin
 
-            // 1. 别名展开 + 空格多词共现
+            // 1. 别名展开与空格多词共现
             let pages = (0..<12).map { idx -> String in
                 if idx == 5 {
                     return "第\(idx + 1)页：青衫客在破庙里取出了青铜匣。\n"
@@ -5446,7 +5446,7 @@ extension SelfCheck {
                 "超限时应按时间分桶保留中段命中并输出页段分布统计"
             )
 
-            // 3. 领域专名保护 + 中文单字停用词过滤
+            // 3. 领域专名保护与中文单字停用词过滤
             let tokens = ManuscriptIndex.tokenize(
                 "他的青云剑藏在北境幽篁谷里",
                 domainTerms: ["青云剑", "幽篁谷"]

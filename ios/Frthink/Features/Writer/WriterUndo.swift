@@ -6,7 +6,7 @@
 // 撤销栈有两处来源，优先级不同：
 // - 窗口栈：摇一摇、⌘Z、编辑菜单走的就是它。它只在响应链上有能提供栈的响应者
 //   （正在编辑的文本视图）时存在，输入框没聚焦时取不到。
-// - 兜底栈：无窗口栈时采用私有实例，并在菜单栏提供显式撤销操作入口。
+// - 备用撤销栈：无窗口栈时采用私有实例，并在菜单栏提供显式撤销操作入口。
 
 import UIKit
 
@@ -15,7 +15,7 @@ import UIKit
 /// 撤销操作通过 `ProjectSession` 插入回执移除文本，重做时基于原位置与内容重新插入。
 /// 文本编辑器内部的逐字符编辑撤销由 UITextView 自行管理。
 ///
-/// 兜底栈下同样完整保留撤销动作，确保正文插入操作始终可逆。
+/// 备用撤销栈下同样完整保留撤销动作，确保正文插入操作始终可逆。
 ///
 /// UndoManager 仅持有 target 的 unowned 引用，生命周期内需维持强引用，且每次插入对应独立动作实例。
 @MainActor
@@ -50,7 +50,7 @@ final class WriterBodyUndoAction {
         self.onRedo = onRedo
     }
 
-    /// 把这次插入的撤销动作登记进系统栈（窗口栈或兜底栈，一定有）。
+    /// 把这次插入的撤销动作登记进系统栈（窗口栈或备用撤销栈）。
     func registerInitialUndo() {
         undoManager.registerUndo(withTarget: self) { target in
             target.undo()
@@ -119,10 +119,10 @@ final class WriterBodyUndoAction {
 }
 
 enum WriterUndo {
-    /// 响应链无活跃输入响应者时采用兜底撤销栈。
+    /// 响应链无活跃输入响应者时采用备用撤销栈。
     @MainActor private static let fallback = UndoManager()
 
-    /// 优先获取当前窗口撤销栈，无可用窗口栈时返回兜底栈。
+    /// 优先获取当前窗口撤销栈，无可用窗口栈时返回备用撤销栈。
     @MainActor
     static func manager() -> UndoManager {
         windowManager() ?? fallback

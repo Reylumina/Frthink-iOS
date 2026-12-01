@@ -91,7 +91,7 @@ struct WriterMessageBubble: View {
             .frame(maxWidth: .infinity, alignment: .center)
     }
 
-    /// 用户气泡：实底 + 反色文字（§1.3）。收发关系由实底/无底表达，
+    /// 用户气泡：实底与反色文字（§1.3）。收发关系由实底/无底表达，
     /// 和系统「信息」一致；不加描边、不加投影，宽度不超过列宽 80%（§5.3），文本采用两端对齐。
     private var userRow: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -281,7 +281,7 @@ private struct WriterAssistantBodyView: View, Equatable {
     }
 }
 
-/// 码字机的身份标记：圆形符号 + 名字，完成与流式气泡共用。
+/// 码字机的身份标记：圆形符号与名字，完成与流式气泡共用。
 struct WriterAssistantBadge: View {
     /// 圆标直径跟随字号缩放（§5.1、§2.4），图标尺寸由所在文字决定。
     @ScaledMetric(relativeTo: .caption) private var markDiameter: CGFloat = 18
@@ -332,7 +332,7 @@ struct WriterStreamingBubble: View {
         .padding(.vertical, Theme.Spacing.xs)
     }
 
-    /// 生成中的状态行：仅显示「创作中 + 字数」（停止入口在输入条主操作键）。
+    /// 生成中的状态行：仅显示「创作中与字数」（停止入口在输入条主操作键）。
     private var header: some View {
         HStack(spacing: Theme.Spacing.s) {
             WriterAssistantBadge()

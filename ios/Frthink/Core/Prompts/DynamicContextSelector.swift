@@ -21,7 +21,7 @@ enum DynamicContextSelector {
         let activatedWorldbookKeys: [String]
     }
 
-    /// 构造扫描文本：本轮指令 + 历史消息 + 当前实际发送的正文窗口。
+    /// 构造扫描文本：本轮指令与历史消息与当前实际发送的正文窗口。
     static func makeScanText(
         instruction: String?,
         messages: [ChatMessage],

@@ -326,7 +326,7 @@ extension FrthinkArchive {
             refreshedUpTo: 0
         )
 
-        // 世界分析断点：正文哈希 + 每段完成状态。放在 `world` 赋值之后，
+        // 世界分析断点：正文哈希与每段完成状态。放在 `world` 赋值之后，
         // 否则是在用未初始化的属性。
         if let checkpoint = try? c.decode(
             AnalysisCheckpointJSON.self,

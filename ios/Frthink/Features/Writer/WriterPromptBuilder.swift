@@ -528,7 +528,7 @@ enum WriterPromptBuilder {
 
 /// 把正文裁到 token 预算内，保留末尾。
 ///
-/// 基于预算九成字符量初始化探测窗口并二分折半，最后由 `TokenEstimator.trimTail` 进行精确收口截断。
+/// 基于预算九成字符量初始化探测窗口并二分折半，最后由 `TokenEstimator.trimTail` 执行精确截断。
 enum WriterBudgeting {
     static func trimTail(_ text: String, toTokens budget: Int) throws -> String {
         guard budget > 0 else { return "" }

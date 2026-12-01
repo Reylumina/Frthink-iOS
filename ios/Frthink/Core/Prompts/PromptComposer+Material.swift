@@ -18,7 +18,7 @@ extension PromptComposer {
         var blocks: [PromptBlock] = []
 
         // P35 · task:material-contract（locked）
-        // 未验证：触发点不明确（§14 第 5 条：契约 = 预设 + 附录 属强推断）
+        // 未验证：触发点不明确（§14 第 5 条：契约 = 预设与附录 属强推断）
         blocks.append(PromptBlock(
             key: "task:material-contract",
             category: .agentPrompt,

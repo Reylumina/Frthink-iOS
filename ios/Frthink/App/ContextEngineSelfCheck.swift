@@ -3,7 +3,7 @@ import Foundation
 extension SelfCheck {
 
     static func runContextEngineChecks() {
-        // WorldBook v2 Phase 1：场次瞬态覆盖更新 + P11 目标/记忆统一写入 + 未决伏笔流转
+        // WorldBook v2 Phase 1：场次瞬态覆盖更新与 P11 目标/记忆统一写入与未决伏笔流转
         check("world.stateSyncUpsert") {
             let initialSnap = CharacterDynamicSnapshot(
                 location: "青云山门",
@@ -138,7 +138,7 @@ extension SelfCheck {
                 "场景工作记忆块应包含在场快照、L1 未出场名录、认知信息差与 open 伏笔"
             )
 
-            // 场景动态匹配文风参考（MUSE 语域对齐 + 宁缺毋滥门控）
+            // 场景动态匹配文风参考（MUSE 语域对齐与宁缺毋滥门控）
             let combatSample = PromptAssembly.Corpus(
                 libraryID: "lib",
                 libraryName: "节选",

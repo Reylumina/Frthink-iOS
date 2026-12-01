@@ -657,7 +657,7 @@ struct AppSettings: Codable {
         providers.first { $0.id == activeProviderID } ?? providers.first
     }
 
-    /// 本书实际注入的宇宙条目：全局启用 + 本书勾选，两者缺一不可。
+    /// 本书实际注入的宇宙条目：全局启用与本书勾选，两者缺一不可。
     func enabledUniverseEntries(for projectEntryIDs: [String]) -> [UniverseEntry] {
         let selected = Set(projectEntryIDs)
         return universeEntries.filter { $0.enabled && selected.contains($0.id) }

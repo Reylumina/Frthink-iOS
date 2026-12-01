@@ -1671,7 +1671,7 @@ enum SelfCheck {
             return "同名合并 / 空标题跳过 / 新事件保留 ok"
         }
 
-        // 宇宙条目：全局启用 + 本书勾选，缺一不可
+        // 宇宙条目：全局启用与本书勾选，缺一不可
         check("universe.enabledGate") {
             var settings = AppSettings()
             settings.universeEntries = [
@@ -1799,7 +1799,7 @@ enum SelfCheck {
             return "事件字段并段与标点修复 ok"
         }
 
-        // 大作品模式：≥50 万码点采用单前缀策略，前缀按 1.2 安全系数控制上下文预算
+        // 大作品模式：不少于 50 万码点采用单前缀策略，前缀按 1.2 安全系数控制上下文预算
         check("world.wholeTextPlan") {
             let threshold = WorldDigest.wholeTextCodePointThreshold
             try expect(
@@ -2156,7 +2156,7 @@ enum SelfCheck {
             return "跨页切片 / 块索引 ok"
         }
 
-        // 提示词组装迁移至后台后，输出结构需严格保持：system + 历史上下文 + 当前轮指令；
+        // 提示词组装迁移至后台后，输出结构需严格保持：system与历史上下文与当前轮指令；
         // 续写场景将正文片段注入为 assistant 消息。
         check("writer.promptAssembly") {
             var settings = AppSettings()

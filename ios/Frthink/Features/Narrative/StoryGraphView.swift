@@ -1,4 +1,4 @@
-// 剧情线视图：Focus + Context 线性激活主路径 + 分叉点内联切换 + 伏笔入口。
+// 剧情线视图：Focus + Context 线性激活主路径与分叉点内联切换与伏笔入口。
 
 import Foundation
 import SwiftUI

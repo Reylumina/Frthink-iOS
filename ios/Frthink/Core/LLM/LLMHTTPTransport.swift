@@ -55,7 +55,7 @@ enum LLMHTTPTransport {
         return collected
     }
 
-    /// 包装流式执行体，将结构化并发取消与 URLError 取消统一收口为 `LLMError.cancelled`。
+    /// 包装流式执行体，将结构化并发取消与 URLError 取消统一归类为 `LLMError.cancelled`。
     static func runStream(
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
         operation: () async throws -> Void

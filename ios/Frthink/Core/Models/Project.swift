@@ -141,7 +141,7 @@ struct Chapter: Identifiable, Codable, Hashable {
 /// 书项目的全部内容。对应 Android 端 `project_manuscripts` / `project_snapshots`
 /// 里 `payload` 列存的 JSON。
 ///
-/// 拆成 `payload.json` + `source.json` 两个文件，是因为原文（翻译源）和书稿的
+/// 拆成 `payload.json` 与 `source.json` 两个文件，是因为原文（翻译源）和书稿的
 /// 读写时机完全不同：原文只在导入和翻译时碰。
 struct ProjectPayload: Codable {
     /// 结构版本。Android 端遇到不认识的值会报「书项目数据版本不受支持」。

@@ -70,7 +70,7 @@ enum SceneMemoryBuilder {
         )
     }
 
-    /// 3+2 伏笔配额：最多 3 条在场关联伏笔 + 最多 2 条最久未推进的跨线远期伏笔，避免陷入局部舒适区。
+    /// 3+2 伏笔配额：最多 3 条在场关联伏笔与最多 2 条最久未推进的跨线远期伏笔，避免陷入局部舒适区。
     static func prioritizedThreads(
         from threads: [PlotThread],
         activeCharacters: [CharacterCard]

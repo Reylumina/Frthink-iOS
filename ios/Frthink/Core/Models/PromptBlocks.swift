@@ -33,7 +33,7 @@ struct Skill: Identifiable, Codable, Hashable {
         ])
     }
 
-    /// P01 的自由写作 Agent 基础规范：默认技能，也是没有自定义技能时的兜底人格。
+    /// P01 的自由写作 Agent 基础规范：默认技能，也是没有自定义技能时的默认规范。
     static var builtinFreeWritingAgent: Skill {
         Skill(
             id: "builtin-free-writing-agent",

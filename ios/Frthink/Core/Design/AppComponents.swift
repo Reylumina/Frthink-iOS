@@ -38,7 +38,7 @@ extension View {
 
 // MARK: - 行内控件
 
-/// 行内圆形图标按钮的可见部分：36pt 圆 + 居中符号（§5.1）。
+/// 行内圆形图标按钮的可见部分：36pt 圆与居中符号（§5.1）。
 ///
 /// 仅绘制视觉外形，点击热区由外层 `CircleIconButton` 或调用方补足至 44pt。
 /// 独立拆分以便 `Menu` 组件复用该圆形样式作为 label。
@@ -85,7 +85,7 @@ struct CircleIconButton: View {
     }
 }
 
-/// 行内搜索框：36pt 胶囊 + 放大镜 + 清除键（§5.1）。
+/// 行内搜索框：36pt 胶囊与放大镜与清除键（§5.1）。
 ///
 /// 清除按钮与胶囊等高，不参与行高计算：若设为 44pt 会导致输入文字后整栏高度增加 8pt。
 /// 焦点由组件自己持有，调用方不关心。
@@ -172,7 +172,7 @@ struct IconTile: View {
     var tint: Color = Theme.accent
     /// 显式尺寸（可选，用于特殊场合）。不传就按 28pt 基准跟随 Dynamic Type 缩放。
     var size: CGFloat? = nil
-    /// 实底 + 白色符号（一级分类用，和 Apple 设置同一个做法）；默认是淡底 + tint 符号。
+    /// 实底与白色符号（一级分类用，和 Apple 设置同一个做法）；默认是淡底与 tint 符号。
     var filled: Bool = false
 
     /// 基准 28pt、圆角 22.6%、字形 54%、medium：对齐系统设置规范度量。
@@ -259,7 +259,7 @@ struct AppSectionHeader: View {
 
 // MARK: - 行
 
-/// 设置/索引页的统一导航行：图标 + 标题 + 右侧值。
+/// 设置/索引页的统一导航行：图标与标题与右侧值。
 ///
 /// 放在 `NavigationLink` 里由系统补 chevron；单独使用时自行决定是否可点。
 struct AppSettingsRow: View {
@@ -447,7 +447,7 @@ struct AppStatusLine: View {
 
 // MARK: - 字段
 
-/// 输入框的共用外观：填充底 + 一级圆角 + 聚焦描边。
+/// 输入框的共用外观：填充底与一级圆角与聚焦描边。
 ///
 /// 内边距由调用方给：单行/多行字段是 m × s，长正文编辑器是 xs × xs（编辑器自带内边距）。
 struct FieldChrome: ViewModifier {

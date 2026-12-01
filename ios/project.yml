@@ -1,4 +1,4 @@
-# XcodeGen 兜底方案。
+# XcodeGen 备用工程定义。
 #
 # 主工程是手写的 `Frthink.xcodeproj/project.pbxproj`（文件夹同步分组，Xcode 16+）。
 # 万一那份 pbxproj 在某个 Xcode 版本上打不开，用这个文件重新生成：

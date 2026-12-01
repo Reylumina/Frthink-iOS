@@ -1,4 +1,4 @@
-// 本文件负责：码字机 —— ChatBot 单栏对话 + 全屏正文。
+// 本文件负责：码字机 —— ChatBot 单栏对话与全屏正文。
 //
 // 界面采用对话优先布局，底部常驻输入条；正文承载于独立全屏页面，保障移动端横向展示空间。
 
@@ -908,7 +908,7 @@ struct WriterPane: View {
 
     // MARK: - 输入区
 
-    /// 顶栏标题：书名 + 当前模型；点开在已配置 API Key 的启用服务商之间切换。
+    /// 顶栏标题：书名与当前模型；点开在已配置 API Key 的启用服务商之间切换。
     private var modelMenu: some View {
         Menu {
             if configuredProviders.isEmpty {

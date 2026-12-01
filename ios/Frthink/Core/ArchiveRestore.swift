@@ -509,7 +509,7 @@ extension FrthinkArchive {
     /// 那不是用户的错。这里先按格式判定，再分派。
     ///
     /// 两种格式的白名单有交集（`writing-workspace-backup`），旧实现先试全量、
-    /// 失败再试书项目，同一份文件要解压 + 解析两遍。现在内层 JSON 只解一次，
+    /// 失败再试书项目，同一份文件要解压与解析两遍。现在内层 JSON 只解一次，
     /// 两个解码器共用它。
     static func openAny(_ data: Data) throws -> FrthinkArchive.AnyArchive {
         let envelope = try? jsonDecoder.decode(Envelope.self, from: data)
@@ -780,7 +780,7 @@ extension FrthinkArchive {
             do {
                 try stagedFiles.saveProject(project)
                 try stagedFiles.savePayload(payload, projectID: project.id)
-                // payload.json 里的正文只是兜底；正文实际由分页文件承载。
+                // payload.json 里的正文仅作备用；正文实际由分页文件承载。
                 // 覆盖导入时必须一并重写，否则旧 body.pages 会盖住新正文。
                 try stagedFiles.saveBody(
                     payload.manuscript,
@@ -807,7 +807,7 @@ extension FrthinkArchive {
     /// - 本机身份（译文 `owner`）不换；
     /// - 存档未包含供应方信息（Android 备份仅包含 `credentials`）时保留本地供应方，
     ///   API Key 存储于 Keychain 并通过供应方 id 索引，替换 id 会导致凭据丢失；
-    /// - 存档未指定当前供应方（或指定了本地不存在的项）时保留本地选中项，兜底采用列表首项；
+    /// - 存档未指定当前供应方（或指定了本地不存在的项）时保留本地选中项，默认回退至列表首项；
     /// - 宇宙条目按 id 合并，不删本机条目；
     /// - 外观类本机偏好（主题、正文字号、动效、触感）保留本机值；
     /// - 存档里没有写出的字段保留本机值：Android 备份没有 iOS 的流式开关、

@@ -20,7 +20,7 @@ enum PromptCategory: String {
     case skill = "技能"
 }
 
-/// 一条提示词块（Android 端是 `LL1/f3`：键 + 分类 + 正文 + 是否锁定 + 标题 + 优先级）。
+/// 一条提示词块（Android 端是 `LL1/f3`：键与分类与正文与是否锁定与标题与优先级）。
 struct PromptBlock {
     var key: String
     var category: PromptCategory
@@ -30,7 +30,7 @@ struct PromptBlock {
     /// 正文自带 `# <名称>` 标题（P04/P06/P09/P10/P11），渲染时不再补一行 `# <标题>`。
     var hasOwnHeading: Bool = false
 
-    /// 块的渲染形态：`# <标题>` + 换行 + 正文。
+    /// 块的渲染形态：`# <标题>` 与换行与正文。
     ///
     /// 标题行用 `# ` 前缀，是因为规格里世界资料 / 技能 / 人物卡块的正文本身就是
     /// `# <名称>\n<内容>`（P04/P06/P09/P10/P11），块标题沿用的是同一套 Markdown 写法。

@@ -2,7 +2,7 @@ import Foundation
 
 /// 分层记忆金字塔滚动巩固器：
 /// 将溢出的场拍卡滚动合并为阶段/章节摘要（`closedPlotlines`），
-/// 并将溢出的阶段摘要滚动合成为全书卷纲（`volumeOneLiners`），保持上下文常量预算且有确定性离线兜底。
+/// 并将溢出的阶段摘要滚动合成为全书卷纲（`volumeOneLiners`），保持上下文常量预算且有确定性离线回退。
 enum NarrativePyramidConsolidator {
 
     static let sceneCardRollupThreshold = 6

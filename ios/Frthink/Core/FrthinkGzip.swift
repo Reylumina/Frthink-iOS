@@ -25,7 +25,7 @@ enum FrthinkGzip {
     /// 解压。`maxOutputBytes` 是解压后的上限，超了抛
     /// `.outputLimitExceeded`（对应「解压后的备份超过 300 MiB」）。
     static func decompress(_ data: Data, maxOutputBytes: Int = FrthinkArchive.maxBytes) throws -> Data {
-        // 最小合法 gzip：10 字节头 + 空 DEFLATE 块 + 8 字节尾。
+        // 最小合法 gzip：10 字节头与空 DEFLATE 块与 8 字节尾。
         guard data.count >= 19 else { throw FrthinkGzipError.truncated }
         guard data[data.startIndex] == 0x1F, data[data.startIndex + 1] == 0x8B else {
             throw FrthinkGzipError.notGzip
