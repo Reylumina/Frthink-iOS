@@ -66,3 +66,33 @@ custom_rules:
     regex: '\.frame\((?:width|height):\s*(?![01](?:\.[0-9]+)?\b)[0-9]'
     message: "确认不是套在文字上的固定尺寸（DESIGN.md §5）。"
     severity: warning
+
+  swiftui_any_view:
+    name: "SwiftUI · 禁止 AnyView"
+    regex: '\bAnyView\s*\('
+    message: "AnyView 会破坏属性图依赖追踪，请改用 @ViewBuilder 或 Group。"
+    severity: error
+
+  swiftui_deprecated_apis:
+    name: "SwiftUI · 禁止过时视图与修饰符"
+    regex: '\bNavigationView\b|\.cornerRadius\s*\(|\.tabItem\s*\{'
+    message: "请改用 NavigationStack、clipShape(.rect(cornerRadius:)) 或 iOS 18 Tab 构造器。"
+    severity: error
+
+  swiftui_legacy_observation:
+    name: "SwiftUI · 禁止旧版 ObservableObject"
+    regex: '\b(?:ObservableObject|@StateObject|@ObservedObject|@EnvironmentObject)\b'
+    message: "统一使用 @Observable、@State、@Bindable 与 @Environment(Type.self)。"
+    severity: error
+
+  swiftui_implicit_animation:
+    name: "SwiftUI · animation 必须绑定 value"
+    regex: '\.animation\([^,\)]+\)'
+    message: "显式指定 value: 触发器，防止动画意外扩散。"
+    severity: error
+
+  swiftui_single_arg_onchange:
+    name: "SwiftUI · 禁止单参数 onChange"
+    regex: '\.onChange\(of:[^\{]+\{\s*[A-Za-z_][A-Za-z0-9_]*\s+in\b'
+    message: "请使用双参数 { oldValue, newValue in } 或零参数闭包。"
+    severity: error

@@ -39,7 +39,7 @@ struct WriterComposerBar: View {
     }
 
     var body: some View {
-        // 材质与形状见 `WriterComposerShell`：iOS 26 玻璃胶囊，17–25 回落 `.bar`（§1.6）。
+        // 材质与形状见 `WriterComposerShell`：iOS 26 玻璃胶囊，iOS 18 回落 `.bar`（§1.6）。
         WriterComposerShell {
             HStack(alignment: .center, spacing: Theme.Spacing.s) {
                 // 一块输入区域把续写、输入、发送包在一起（§5.9）：三件控件共用同一个
@@ -232,7 +232,7 @@ private struct WriterComposerShell<Content: View>: View {
     }
 }
 
-/// 输入框表面。iOS 26 用 interactive 玻璃胶囊；17–25 用实底胶囊，避免在 `.bar` 上再叠材质。
+/// 输入框表面。iOS 26 用 interactive 玻璃胶囊；iOS 18 用实底胶囊，避免在 `.bar` 上再叠材质。
 private struct WriterComposerFieldSurface: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {

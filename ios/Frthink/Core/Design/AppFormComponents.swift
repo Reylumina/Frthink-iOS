@@ -379,10 +379,10 @@ struct ChapterNavigationRow: View {
 
 /// sheet / 编辑页的关闭按钮。
 ///
-/// iOS 26 起 `Button(role: .close)` 由系统画 × 并定位置；17–25 没有这个 role，
+/// iOS 26 起 `Button(role: .close)` 由系统画 × 并定位置；iOS 18 没有这个 role，
 /// 退回文字按钮。关闭不丢数据，所以不用 `.cancel`。页面里不写版本分支。
 struct SheetCloseButton: View {
-    /// 17–25 的文字；iOS 26 由系统给图标。
+    /// iOS 18 的文字；iOS 26 由系统给图标。
     var title: String = "取消"
     let action: () -> Void
 
@@ -398,7 +398,7 @@ struct SheetCloseButton: View {
 
 /// sheet / 编辑页的确认按钮（自动保存的页面只显示完成）。
 struct SheetConfirmButton: View {
-    /// 17–25 的文字；iOS 26 由系统给图标。
+    /// iOS 18 的文字；iOS 26 由系统给图标。
     var title: String = "完成"
     var isEnabled = true
     let action: () -> Void
@@ -418,7 +418,7 @@ struct SheetConfirmButton: View {
 // MARK: - 浮层按钮
 /// 浮在内容上的按钮（回到最新、回到底部）。
 ///
-/// iOS 26 用系统的玻璃按钮样式，17–25 回落到系统材质胶囊；系统补不了的
+/// iOS 26 用系统的玻璃按钮样式，iOS 18 回落到系统材质胶囊；系统补不了的
 /// 是「浮在滚动内容上方」这一层，所以只封装样式和热区，不带业务。
 ///
 /// 传 title 时是「图标 + 文字」的胶囊，不传是圆钮。会和一个圆形主操作

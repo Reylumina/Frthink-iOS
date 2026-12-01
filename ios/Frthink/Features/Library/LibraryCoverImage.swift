@@ -25,7 +25,7 @@ struct LibraryCoverImage: View {
         height * 3 / 4
     }
 
-    /// 封面形状：iOS 26+ 与所在行容器保持同心圆角，iOS 17–25 回退至 8pt 圆角。
+    /// 封面形状：iOS 26+ 与所在行容器保持同心圆角，iOS 18 回退至 8pt 圆角。
     private var shape: AnyShape {
         Theme.containerShape(minimum: Theme.Radius.small)
     }
