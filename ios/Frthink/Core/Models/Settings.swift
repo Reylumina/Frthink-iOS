@@ -10,13 +10,14 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
     case anthropic = "ANTHROPIC"
     case gemini = "GEMINI"
     case openAICompatible = "OPENAI_COMPATIBLE"
+    case openAIResponses = "OPENAI_RESPONSES"
     case openCodeGo = "OPENCODE_GO"
 
     var id: String { rawValue }
 
-    /// 新建供应方时可选类型；OpenCode 已并入 OpenAI 兼容预设。
+    /// 新建供应方时可选类型；OpenCode 已并入 OpenAI 兼容端点。
     static var selectableCases: [ProviderKind] {
-        [.deepseek, .openRouter, .anthropic, .gemini, .openAICompatible]
+        [.deepseek, .openRouter, .anthropic, .gemini, .openAICompatible, .openAIResponses]
     }
 
     var displayName: String {
@@ -26,6 +27,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "Claude"
         case .gemini: return "Gemini"
         case .openAICompatible: return "OpenAI 兼容"
+        case .openAIResponses: return "OpenAI Responses"
         case .openCodeGo: return "OpenAI 兼容"
         }
     }
@@ -38,6 +40,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "sparkle"
         case .gemini: return "wand.and.stars.inverse"
         case .openAICompatible: return "server.rack"
+        case .openAIResponses: return "bolt.horizontal.circle"
         case .openCodeGo: return "chevron.left.forwardslash.chevron.right"
         }
     }
@@ -55,7 +58,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "ProviderAnthropic"
         case .gemini: return "ProviderGemini"
         case .openCodeGo: return "ProviderOpenCode"
-        case .openAICompatible:
+        case .openAICompatible, .openAIResponses:
             return Self.matchedBrandAsset(for: baseURL) ?? "ProviderOpenAI"
         }
     }
@@ -99,6 +102,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "https://api.anthropic.com"
         case .gemini: return "https://generativelanguage.googleapis.com"
         case .openAICompatible: return ""
+        case .openAIResponses: return "https://api.openai.com/v1"
         case .openCodeGo: return "https://opencode.ai/zen/go/v1"
         }
     }
@@ -212,6 +216,56 @@ enum OpenAICompatiblePreset: String, Codable, CaseIterable, Identifiable, Hashab
         case .custom, .miniMax, .hunyuan, .ollamaCloud, .commandCode, .openDesign:
             return .none
         }
+    }
+}
+
+/// 「OpenAI Responses」协议（`POST /responses`）的常用服务端点。
+enum OpenAIResponsesPreset: String, Codable, CaseIterable, Identifiable, Hashable {
+    case custom
+    case openAI
+    case openRouter
+    case qwen
+    case qwenCoding
+    case ark
+    case grok
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .custom: return "自定义"
+        case .openAI: return "OpenAI"
+        case .openRouter: return "OpenRouter"
+        case .qwen: return "阿里云百炼（通义千问）"
+        case .qwenCoding: return "阿里云百炼 Coding Plan"
+        case .ark: return "火山方舟（豆包）"
+        case .grok: return "Grok（xAI）"
+        }
+    }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .custom: return ""
+        case .openAI: return "https://api.openai.com/v1"
+        case .openRouter: return "https://openrouter.ai/api/v1"
+        case .qwen: return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        case .qwenCoding: return "https://coding.dashscope.aliyuncs.com/v1"
+        case .ark: return "https://ark.cn-beijing.volces.com/api/v3"
+        case .grok: return "https://api.x.ai/v1"
+        }
+    }
+
+    static func match(baseURL: String) -> OpenAIResponsesPreset {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return .custom }
+        let host = URL(string: trimmed)?.host?.lowercased() ?? trimmed
+        if host.contains("coding.dashscope.aliyuncs.com") { return .qwenCoding }
+        if host.contains("dashscope.aliyuncs.com") { return .qwen }
+        if host.contains("openrouter.ai") { return .openRouter }
+        if host.contains("volces.com") { return .ark }
+        if host.contains("api.x.ai") { return .grok }
+        if host.contains("api.openai.com") { return .openAI }
+        return .custom
     }
 }
 

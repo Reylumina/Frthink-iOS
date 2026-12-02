@@ -9,7 +9,7 @@ import Foundation
 /// - DeepSeek：`deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 弃用，现行模型名
 ///   `deepseek-flash`（指向 DeepSeek-V4.1-Flash-1017），上下文 1M，最大输出 384K；
 /// - OpenRouter：使用最新快照 `deepseek/deepseek-v4.1-flash-1017`；
-/// - Anthropic：使用最新 Sonnet 5.5 系列 `claude-sonnet-5-5`（上下文 1M）。
+/// - Anthropic：使用最新 Opus 5.5 系列 `claude-opus-5-5`（上下文 1M）。
 ///
 /// 此列表仅用于**占位与缺省兜底**。实际发送请求时，优先使用用户配置；
 /// 用户未配置时采用该默认值，确保未指定模型时流程仍可正常执行。
@@ -29,10 +29,10 @@ enum ModelCatalog {
             // 比滚动别名 `deepseek/deepseek-v4.1-flash` 更新，取快照版。
             return "deepseek/deepseek-v4.1-flash-1017"
         case .anthropic:
-            return "claude-sonnet-5-5"
+            return "claude-opus-5-5"
         case .gemini:
-            return "gemini-4-argon"
-        case .openAICompatible:
+            return "gemini-4-carbon"
+        case .openAICompatible, .openAIResponses:
             return nil
         case .openCodeGo:
             return "deepseek-v4.1-flash"

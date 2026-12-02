@@ -439,7 +439,7 @@ final class GeminiClient: LLMClient {
 
     func testConnection() async throws {
         let model = provider.model.trimmingCharacters(in: .whitespaces).isEmpty
-            ? (ModelCatalog.latest(for: .gemini) ?? "gemini-4-argon")
+            ? (ModelCatalog.latest(for: .gemini) ?? "gemini-4-carbon")
             : provider.model.trimmingCharacters(in: .whitespaces)
         let probe = LLMRequest(
             model: model,
