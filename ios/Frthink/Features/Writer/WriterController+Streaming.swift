@@ -330,7 +330,7 @@ extension WriterController {
             )
             return calls.map { call in
                 if Task.isCancelled {
-                    return LLMToolResult(toolCallID: call.id, functionName: call.functionName, content: "")
+                    return NarrativeToolExecution(callID: call.id, toolName: call.functionName, output: "")
                 }
                 return NarrativeReadTools.execute(call: call, context: context)
             }

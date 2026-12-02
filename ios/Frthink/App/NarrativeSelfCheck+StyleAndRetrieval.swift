@@ -258,7 +258,7 @@ extension SelfCheck {
                 functionName: NarrativeReadTools.grepManuscriptName,
                 arguments: #"{"pattern":"林昭 青铜匣","regex":false}"#
             )
-            let cooccurOut = NarrativeReadTools.execute(call: cooccurCall, context: toolCtx).content
+            let cooccurOut = NarrativeReadTools.execute(call: cooccurCall, context: toolCtx).output
             try expect(
                 cooccurOut.contains("青衫客在破庙里取出了青铜匣")
                     && cooccurOut.contains("仅作回忆与措辞参照"),
