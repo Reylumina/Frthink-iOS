@@ -427,12 +427,17 @@ final class AppStore {
         refreshAPIKeyCache()
     }
 
-    /// 返回服务商绑定的钥匙串账号：OpenAI 兼容的具名预设各自独立存储 Key。
+    /// 返回服务商绑定的钥匙串账号：具名服务端点各自独立存储 Key。
     func keyAccount(for provider: ProviderSetting) -> String {
         if provider.kind == .openAICompatible,
            let preset = provider.resolvedPreset,
            preset != .custom {
             return "\(provider.id).\(preset.rawValue)"
+        }
+        if provider.kind == .openAIResponses,
+           let preset = provider.resolvedResponsesPreset,
+           preset != .custom {
+            return "\(provider.id).responses.\(preset.rawValue)"
         }
         return provider.id
     }
@@ -596,6 +601,13 @@ final class AppStore {
             )
         case .gemini:
             return GeminiClient(
+                baseURL: provider.baseURLForDisplay,
+                apiKey: key,
+                provider: provider,
+                onUsage: usageHandler
+            )
+        case .openAIResponses:
+            return OpenAIResponsesClient(
                 baseURL: provider.baseURLForDisplay,
                 apiKey: key,
                 provider: provider,

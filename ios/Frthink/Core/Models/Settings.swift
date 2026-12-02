@@ -10,13 +10,14 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
     case anthropic = "ANTHROPIC"
     case gemini = "GEMINI"
     case openAICompatible = "OPENAI_COMPATIBLE"
+    case openAIResponses = "OPENAI_RESPONSES"
     case openCodeGo = "OPENCODE_GO"
 
     var id: String { rawValue }
 
-    /// 新建供应方时可选类型；OpenCode 已并入 OpenAI 兼容预设。
+    /// 新建供应方时可选类型；OpenCode 已并入 OpenAI 兼容端点。
     static var selectableCases: [ProviderKind] {
-        [.deepseek, .openRouter, .anthropic, .gemini, .openAICompatible]
+        [.deepseek, .openRouter, .anthropic, .gemini, .openAICompatible, .openAIResponses]
     }
 
     var displayName: String {
@@ -26,6 +27,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "Claude"
         case .gemini: return "Gemini"
         case .openAICompatible: return "OpenAI 兼容"
+        case .openAIResponses: return "OpenAI Responses"
         case .openCodeGo: return "OpenAI 兼容"
         }
     }
@@ -38,6 +40,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "sparkle"
         case .gemini: return "wand.and.stars.inverse"
         case .openAICompatible: return "server.rack"
+        case .openAIResponses: return "bolt.horizontal.circle"
         case .openCodeGo: return "chevron.left.forwardslash.chevron.right"
         }
     }
@@ -55,7 +58,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "ProviderAnthropic"
         case .gemini: return "ProviderGemini"
         case .openCodeGo: return "ProviderOpenCode"
-        case .openAICompatible:
+        case .openAICompatible, .openAIResponses:
             return Self.matchedBrandAsset(for: baseURL) ?? "ProviderOpenAI"
         }
     }
@@ -97,6 +100,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "https://api.anthropic.com"
         case .gemini: return "https://generativelanguage.googleapis.com"
         case .openAICompatible: return ""
+        case .openAIResponses: return "https://api.openai.com/v1"
         case .openCodeGo: return "https://opencode.ai/zen/go/v1"
         }
     }
@@ -213,6 +217,56 @@ enum OpenAICompatiblePreset: String, Codable, CaseIterable, Identifiable, Hashab
     }
 }
 
+/// 「OpenAI Responses」协议（`POST /responses`）的常用服务端点。
+enum OpenAIResponsesPreset: String, Codable, CaseIterable, Identifiable, Hashable {
+    case custom
+    case openAI
+    case openRouter
+    case qwen
+    case qwenCoding
+    case ark
+    case grok
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .custom: return "自定义"
+        case .openAI: return "OpenAI"
+        case .openRouter: return "OpenRouter"
+        case .qwen: return "阿里云百炼（通义千问）"
+        case .qwenCoding: return "阿里云百炼 Coding Plan"
+        case .ark: return "火山方舟（豆包）"
+        case .grok: return "Grok（xAI）"
+        }
+    }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .custom: return ""
+        case .openAI: return "https://api.openai.com/v1"
+        case .openRouter: return "https://openrouter.ai/api/v1"
+        case .qwen: return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        case .qwenCoding: return "https://coding.dashscope.aliyuncs.com/v1"
+        case .ark: return "https://ark.cn-beijing.volces.com/api/v3"
+        case .grok: return "https://api.x.ai/v1"
+        }
+    }
+
+    static func match(baseURL: String) -> OpenAIResponsesPreset {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return .custom }
+        let host = URL(string: trimmed)?.host?.lowercased() ?? trimmed
+        if host.contains("coding.dashscope.aliyuncs.com") { return .qwenCoding }
+        if host.contains("dashscope.aliyuncs.com") { return .qwen }
+        if host.contains("openrouter.ai") { return .openRouter }
+        if host.contains("volces.com") { return .ark }
+        if host.contains("api.x.ai") { return .grok }
+        if host.contains("api.openai.com") { return .openAI }
+        return .custom
+    }
+}
+
 /// 思考档位。关闭时不发任何推理参数。
 enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Hashable {
     case off
@@ -307,8 +361,10 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
     var thinkingLevel: ThinkingLevel?
     /// 关闭思考时发什么字段；nil 等同 `.none`（原版行为）。
     var reasoningOffStyle: ReasoningOffStyle?
-    /// 绑定的「OpenAI 兼容」预设供应商，nil 时按地址反推。
+    /// 绑定的「OpenAI 兼容」端点，nil 时按地址反推。
     var preset: OpenAICompatiblePreset?
+    /// 绑定的「OpenAI Responses」端点，nil 时按地址反推。
+    var responsesPreset: OpenAIResponsesPreset?
 
     init(
         id: String = UUID().uuidString,
@@ -322,7 +378,8 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         thinking: Bool? = nil,
         thinkingLevel: ThinkingLevel? = nil,
         reasoningOffStyle: ReasoningOffStyle? = nil,
-        preset: OpenAICompatiblePreset? = nil
+        preset: OpenAICompatiblePreset? = nil,
+        responsesPreset: OpenAIResponsesPreset? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -336,6 +393,7 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.thinkingLevel = thinkingLevel
         self.reasoningOffStyle = reasoningOffStyle
         self.preset = preset
+        self.responsesPreset = responsesPreset
     }
 
     init(from decoder: Decoder) throws {
@@ -353,24 +411,34 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.thinkingLevel = try? c.decodeIfPresent(ThinkingLevel.self, forKey: .thinkingLevel)
         self.reasoningOffStyle = try? c.decodeIfPresent(ReasoningOffStyle.self, forKey: .reasoningOffStyle)
         self.preset = try? c.decodeIfPresent(OpenAICompatiblePreset.self, forKey: .preset)
+        self.responsesPreset = try? c.decodeIfPresent(OpenAIResponsesPreset.self, forKey: .responsesPreset)
     }
 
-    /// 解析当前生效的预设；非 OpenAI 兼容服务商返回 nil。
+    /// 解析当前生效的 OpenAI 兼容端点；非该类型返回 nil。
     var resolvedPreset: OpenAICompatiblePreset? {
         switch kind {
         case .openAICompatible:
             return preset ?? OpenAICompatiblePreset.match(baseURL: baseURLForDisplay)
         case .openCodeGo:
             return .openCodeGo
-        case .deepseek, .openRouter, .anthropic, .gemini:
+        case .deepseek, .openRouter, .anthropic, .gemini, .openAIResponses:
             return nil
         }
     }
 
-    /// 列表与编辑页展示用名称：OpenAI 兼容且绑定了具名预设时显示预设名。
+    /// 解析当前生效的 Responses API 端点；非该类型返回 nil。
+    var resolvedResponsesPreset: OpenAIResponsesPreset? {
+        guard kind == .openAIResponses else { return nil }
+        return responsesPreset ?? OpenAIResponsesPreset.match(baseURL: baseURLForDisplay)
+    }
+
+    /// 列表与编辑页展示用名称：绑定具名端点时显示端点名称。
     var displayTitle: String {
         if kind == .openAICompatible, let resolved = resolvedPreset, resolved != .custom {
             return resolved.title
+        }
+        if kind == .openAIResponses, let resolved = resolvedResponsesPreset, resolved != .custom {
+            return "\(resolved.title) (Responses)"
         }
         return kind.displayName
     }

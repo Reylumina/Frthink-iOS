@@ -62,13 +62,14 @@ Trama 在保留原版创作流、提示词体系与 `.frthink` 存档兼容的�
 
 在设置页配置服务地址与模型。API Key 保存在 iOS 系统 Keychain 中，不写入普通文件或备份存档。支持服务端返回用量（含 Prompt Cache 命中统计）与本地单遍 $O(N)$ 估算结合的 Token 统计与动态上下文预算管理。任务模型按职责拆分为「翻译模型」与「世界更新模型」（统一负责后台状态抽取、档案提取与长期规则归纳）；提示词管理分为「全局写作基准」（全局预设、去 AI 味规则、技能）、「单书规则」（仿写模板、写作规则）与「长期规则摘要」三层。
 
-| 供应方 | 默认地址 | 默认模型 | 说明 |
+| 供应方 | 协议 / 默认地址 | 默认模型 | 说明 |
 |---|---|---|---|
 | DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | 支持原生思维链分流与 `prompt_cache_hit_tokens` 观测（1M 上下文） |
-| Claude（Anthropic） | `https://api.anthropic.com` | `claude-sonnet-5-5` | 原生 `/v1/messages` 协议，支持 Extended Thinking、Prompt Caching 与 `cache_read_input_tokens` 观测 |
+| Claude（Anthropic） | `https://api.anthropic.com` | `claude-sonnet-5-5` | 原生 `/v1/messages` 协议，支持 Extended Thinking、双缓存断点与 `cache_read_input_tokens` 观测；支持自定义地址接入智谱、Kimi、MiniMax 等 Anthropic 兼容端点 |
 | Gemini（Google） | `https://generativelanguage.googleapis.com` | `gemini-4-argon` | 原生 `/v1beta` REST 协议，支持 `thinkingConfig`、工具调用、显式 `cachedContents`（自动回退隐式缓存）与 `cachedContentTokenCount` 观测 |
 | OpenRouter | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1017` | 支持统一 `reasoning` 参数、可选 `min_p` 采样参数透传与 `cached_tokens` 观测 |
-| OpenAI 兼容 | 自定义或内置预设 | 自定义（`OpenCode Go` 默认 `deepseek-v4.1-flash`） | 内置 OpenAI、Kimi（Moonshot）、智谱 Z.ai、通义千问（DashScope）、MiniMax、腾讯混元、Grok（xAI）、Ollama Cloud、OpenCode Go、Command Code、OpenDesign 预设，支持 `cached_tokens` 观测 |
+| OpenAI Responses | `POST /responses`（默认 `https://api.openai.com/v1`） | 自定义 | 原生 Responses API 协议（默认 `store: false` 无状态隐私模式），支持流式输出、思考摘要、工具调用与 `cached_tokens` 观测；提供 OpenAI、OpenRouter、阿里云百炼 / Coding Plan、火山方舟、Grok 等常用服务端点 |
+| OpenAI 兼容 | `POST /chat/completions`（自定义或常用服务端点） | 自定义（`OpenCode Go` 默认 `deepseek-v4.1-flash`） | 提供 OpenAI、Kimi（Moonshot）、智谱 Z.ai、通义千问（DashScope）、MiniMax、腾讯混元、Grok（xAI）、Ollama Cloud、OpenCode Go、Command Code、OpenDesign 等常用按量端点，支持 `cached_tokens` 观测 |
 
 ## 5. 数据与存储
 

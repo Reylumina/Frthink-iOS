@@ -133,6 +133,26 @@ struct ProviderEditorView: View {
         )
     }
 
+    private var responsesPresetBinding: Binding<OpenAIResponsesPreset> {
+        Binding(
+            get: { draft.resolvedResponsesPreset ?? .custom },
+            set: { preset in
+                let previous = draft.resolvedResponsesPreset ?? .custom
+                draft.responsesPreset = preset
+                if preset == .custom {
+                    if previous != .custom {
+                        draft.baseURL = ""
+                        draft.model = ""
+                    }
+                } else {
+                    draft.baseURL = preset.defaultBaseURL
+                }
+                models = []
+                keyInput = ""
+            }
+        )
+    }
+
     private var connectionSection: some View {
         Section {
             HStack(spacing: Theme.Spacing.m) {
@@ -149,8 +169,15 @@ struct ProviderEditorView: View {
             .frame(minHeight: Theme.Layout.rowContentHeight)
 
             if draft.kind == .openAICompatible {
-                Picker("预设", selection: presetBinding) {
+                Picker("服务端点", selection: presetBinding) {
                     ForEach(OpenAICompatiblePreset.allCases) { preset in
+                        Text(preset.title).tag(preset)
+                    }
+                }
+                .pickerStyle(.menu)
+            } else if draft.kind == .openAIResponses {
+                Picker("服务端点", selection: responsesPresetBinding) {
+                    ForEach(OpenAIResponsesPreset.allCases) { preset in
                         Text(preset.title).tag(preset)
                     }
                 }
