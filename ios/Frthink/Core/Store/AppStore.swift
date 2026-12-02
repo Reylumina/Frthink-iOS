@@ -434,11 +434,6 @@ final class AppStore {
            preset != .custom {
             return "\(provider.id).\(preset.rawValue)"
         }
-        if provider.kind == .openAIResponses,
-           let preset = provider.resolvedResponsesPreset,
-           preset != .custom {
-            return "\(provider.id).responses.\(preset.rawValue)"
-        }
         return provider.id
     }
 
@@ -606,14 +601,31 @@ final class AppStore {
                 provider: provider,
                 onUsage: usageHandler
             )
-        case .openAIResponses:
-            return OpenAIResponsesClient(
-                baseURL: provider.baseURLForDisplay,
-                apiKey: key,
-                provider: provider,
-                onUsage: usageHandler
-            )
-        case .deepseek, .openRouter, .openAICompatible, .openCodeGo:
+        case .openAICompatible:
+            switch provider.effectiveWireProtocol {
+            case .chatCompletions:
+                return OpenAICompatibleClient(
+                    baseURL: provider.baseURLForDisplay,
+                    apiKey: key,
+                    provider: provider,
+                    onUsage: usageHandler
+                )
+            case .responses:
+                return OpenAIResponsesClient(
+                    baseURL: provider.baseURLForDisplay,
+                    apiKey: key,
+                    provider: provider,
+                    onUsage: usageHandler
+                )
+            case .anthropicMessages:
+                return AnthropicClient(
+                    baseURL: provider.baseURLForDisplay,
+                    apiKey: key,
+                    provider: provider,
+                    onUsage: usageHandler
+                )
+            }
+        case .deepseek, .openRouter, .openCodeGo:
             return OpenAICompatibleClient(
                 baseURL: provider.baseURLForDisplay,
                 apiKey: key,
