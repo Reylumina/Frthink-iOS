@@ -230,12 +230,12 @@ extension SelfCheck {
             try expect(
                 normalizedGeminiURL == "https://generativelanguage.googleapis.com"
                     && ProviderKind.gemini.defaultBaseURL == "https://generativelanguage.googleapis.com"
-                    && ModelCatalog.latest(for: .gemini) == "gemini-4-argon",
+                    && ModelCatalog.latest(for: .gemini) == "gemini-4-carbon",
                 "Gemini 独立服务商的域名规范化与默认模型应正确"
             )
             let geminiBody = GeminiClient.requestBody(
                 for: LLMRequest(
-                    model: "gemini-4-argon",
+                    model: "gemini-4-carbon",
                     messages: [.system("系统设定"), .user("第一句"), .assistant("回复")],
                     stream: true,
                     temperature: 0.7,

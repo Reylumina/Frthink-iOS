@@ -65,8 +65,8 @@ Trama 在保留原版创作流、提示词体系与 `.frthink` 存档兼容的�
 | 供应方 | 协议 / 默认地址 | 默认模型 | 说明 |
 |---|---|---|---|
 | DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | 支持原生思维链分流与 `prompt_cache_hit_tokens` 观测（1M 上下文） |
-| Claude（Anthropic） | `https://api.anthropic.com` | `claude-sonnet-5-5` | 原生 `/v1/messages` 协议，支持 Extended Thinking、双缓存断点与 `cache_read_input_tokens` 观测；支持自定义地址接入智谱、Kimi、MiniMax 等 Anthropic 兼容端点 |
-| Gemini（Google） | `https://generativelanguage.googleapis.com` | `gemini-4-argon` | 原生 `/v1beta` REST 协议，支持 `thinkingConfig`、工具调用、显式 `cachedContents`（自动回退隐式缓存）与 `cachedContentTokenCount` 观测 |
+| Claude（Anthropic） | `https://api.anthropic.com` | `claude-opus-5-5` | 原生 `/v1/messages` 协议，支持 Extended Thinking、双缓存断点与 `cache_read_input_tokens` 观测；支持自定义地址接入智谱、Kimi、MiniMax 等 Anthropic 兼容端点 |
+| Gemini（Google） | `https://generativelanguage.googleapis.com` | `gemini-4-carbon` | 原生 `/v1beta` REST 协议，支持 `thinkingConfig`、工具调用、显式 `cachedContents`（自动回退隐式缓存）与 `cachedContentTokenCount` 观测 |
 | OpenRouter | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1017` | 支持统一 `reasoning` 参数、可选 `min_p` 采样参数透传与 `cached_tokens` 观测 |
 | OpenAI Responses | `POST /responses`（默认 `https://api.openai.com/v1`） | 自定义 | 原生 Responses API 协议（默认 `store: false` 无状态隐私模式），支持流式输出、思考摘要、工具调用与 `cached_tokens` 观测；提供 OpenAI、OpenRouter、阿里云百炼 / Coding Plan、火山方舟、Grok 等常用服务端点 |
 | OpenAI 兼容 | `POST /chat/completions`（自定义或常用服务端点） | 自定义（`OpenCode Go` 默认 `deepseek-v4.1-flash`） | 提供 OpenAI、Kimi（Moonshot）、智谱 Z.ai、通义千问（DashScope）、MiniMax、腾讯混元、Grok（xAI）、Ollama Cloud、OpenCode Go、Command Code、OpenDesign 等常用按量端点，支持 `cached_tokens` 观测 |
