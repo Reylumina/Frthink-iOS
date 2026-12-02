@@ -32,7 +32,7 @@ enum ModelCatalog {
             return "claude-opus-5-5"
         case .gemini:
             return "gemini-4-carbon"
-        case .openAICompatible, .openAIResponses:
+        case .openAICompatible:
             return nil
         case .openCodeGo:
             return "deepseek-v4.1-flash"

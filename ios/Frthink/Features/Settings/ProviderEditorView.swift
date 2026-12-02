@@ -133,23 +133,10 @@ struct ProviderEditorView: View {
         )
     }
 
-    private var responsesPresetBinding: Binding<OpenAIResponsesPreset> {
+    private var wireProtocolBinding: Binding<OpenAIWireProtocol> {
         Binding(
-            get: { draft.resolvedResponsesPreset ?? .custom },
-            set: { preset in
-                let previous = draft.resolvedResponsesPreset ?? .custom
-                draft.responsesPreset = preset
-                if preset == .custom {
-                    if previous != .custom {
-                        draft.baseURL = ""
-                        draft.model = ""
-                    }
-                } else {
-                    draft.baseURL = preset.defaultBaseURL
-                }
-                models = []
-                keyInput = ""
-            }
+            get: { draft.effectiveWireProtocol },
+            set: { draft.wireProtocol = $0 }
         )
     }
 
@@ -175,10 +162,10 @@ struct ProviderEditorView: View {
                     }
                 }
                 .pickerStyle(.menu)
-            } else if draft.kind == .openAIResponses {
-                Picker("服务端点", selection: responsesPresetBinding) {
-                    ForEach(OpenAIResponsesPreset.allCases) { preset in
-                        Text(preset.title).tag(preset)
+
+                Picker("接口协议", selection: wireProtocolBinding) {
+                    ForEach(OpenAIWireProtocol.allCases) { proto in
+                        Text(proto.title).tag(proto)
                     }
                 }
                 .pickerStyle(.menu)
