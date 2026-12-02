@@ -62,7 +62,7 @@ Trama 在保留原版创作流、提示词体系与 `.frthink` 存档兼容的�
 
 在设置页配置服务地址与模型。API Key 保存在 iOS 系统 Keychain 中，不写入普通文件或备份存档。支持服务端返回用量（含 Prompt Cache 命中统计）与本地单遍 $O(N)$ 估算结合的 Token 统计与动态上下文预算管理。任务模型按职责拆分为「翻译模型」与「世界更新模型」（统一负责后台状态抽取、档案提取与长期规则归纳）；提示词管理分为「全局写作基准」（全局预设、去 AI 味规则、技能）、「单书规则」（仿写模板、写作规则）与「长期规则摘要」三层。
 
-| 供应方 | 默认地址 | 默认模型（截至 2026-11-14） | 说明 |
+| 供应方 | 默认地址 | 默认模型 | 说明 |
 |---|---|---|---|
 | DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | 支持原生思维链分流与 `prompt_cache_hit_tokens` 观测（1M 上下文） |
 | Claude（Anthropic） | `https://api.anthropic.com` | `claude-sonnet-5-5` | 原生 `/v1/messages` 协议，支持 Extended Thinking、Prompt Caching 与 `cache_read_input_tokens` 观测 |
