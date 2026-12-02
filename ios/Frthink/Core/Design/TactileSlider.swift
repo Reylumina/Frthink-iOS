@@ -107,7 +107,7 @@ struct TactileSlider: View {
                 .frame(width: thumbDiameter, height: thumbDiameter)
                 .offset(x: thumbCenterX - thumbDiameter / 2)
         }
-        .frame(maxWidth: .infinity, height: sliderHeight, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: sliderHeight, maxHeight: sliderHeight, alignment: .leading)
         .contentShape(Rectangle())
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
