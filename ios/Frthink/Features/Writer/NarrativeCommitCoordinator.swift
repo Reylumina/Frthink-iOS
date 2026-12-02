@@ -625,7 +625,7 @@ enum NarrativeCommitCoordinator {
                 provider: provider
             )
             guard !Task.isCancelled, var latest = session.narrativeWorkspace else { return }
-            if Array(latest.pyramid.recentPlotlines.prefix(plotlines.count)) == plotlines {
+            if Array(latest.pyramid.closedPlotlines.prefix(plotlines.count)) == plotlines {
                 NarrativePyramidConsolidator.applyVolumeRollup(
                     summary: summary,
                     consumedCount: plotlines.count,
