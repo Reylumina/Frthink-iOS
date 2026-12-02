@@ -343,8 +343,10 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
     var thinkingLevel: ThinkingLevel?
     /// 关闭思考时发什么字段；nil 等同 `.none`（原版行为）。
     var reasoningOffStyle: ReasoningOffStyle?
-    /// OpenAI 兼容服务商的显式预设；历史数据 nil 时由 `baseURL` 推断。
+    /// OpenAI 兼容服务商的显式端点；历史数据 nil 时由 `baseURL` 推断。
     var preset: OpenAICompatiblePreset?
+    /// OpenAI Responses 服务商的显式端点；历史数据 nil 时由 `baseURL` 推断。
+    var responsesPreset: OpenAIResponsesPreset?
 
     init(
         id: String = UUID().uuidString,
@@ -358,7 +360,8 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         thinking: Bool? = nil,
         thinkingLevel: ThinkingLevel? = nil,
         reasoningOffStyle: ReasoningOffStyle? = nil,
-        preset: OpenAICompatiblePreset? = nil
+        preset: OpenAICompatiblePreset? = nil,
+        responsesPreset: OpenAIResponsesPreset? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -372,6 +375,7 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.thinkingLevel = thinkingLevel
         self.reasoningOffStyle = reasoningOffStyle
         self.preset = preset
+        self.responsesPreset = responsesPreset
     }
 
     init(from decoder: Decoder) throws {
@@ -389,18 +393,28 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.thinkingLevel = try? c.decodeIfPresent(ThinkingLevel.self, forKey: .thinkingLevel)
         self.reasoningOffStyle = try? c.decodeIfPresent(ReasoningOffStyle.self, forKey: .reasoningOffStyle)
         self.preset = try? c.decodeIfPresent(OpenAICompatiblePreset.self, forKey: .preset)
+        self.responsesPreset = try? c.decodeIfPresent(OpenAIResponsesPreset.self, forKey: .responsesPreset)
     }
 
-    /// 实际生效的 OpenAI 兼容预设；历史记录缺失时按服务地址反推。
+    /// 实际生效的 OpenAI 兼容端点；历史记录缺失时按服务地址反推。
     var resolvedPreset: OpenAICompatiblePreset? {
         guard kind == .openAICompatible else { return nil }
         return preset ?? OpenAICompatiblePreset.match(baseURL: baseURLForDisplay)
+    }
+
+    /// 实际生效的 OpenAI Responses 端点；历史记录缺失时按服务地址反推。
+    var resolvedResponsesPreset: OpenAIResponsesPreset? {
+        guard kind == .openAIResponses else { return nil }
+        return responsesPreset ?? OpenAIResponsesPreset.match(baseURL: baseURLForDisplay)
     }
 
     /// 供连接页与模型选择器展示的服务商标题。
     var displayTitle: String {
         if let resolved = resolvedPreset, resolved != .custom {
             return resolved.title
+        }
+        if let resolved = resolvedResponsesPreset, resolved != .custom {
+            return "\(resolved.title) (Responses)"
         }
         return kind.displayName
     }
