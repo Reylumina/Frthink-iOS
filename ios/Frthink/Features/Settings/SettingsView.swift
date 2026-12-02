@@ -105,7 +105,7 @@ struct SettingsView: View {
                 case .provider:
                     previewProvider = store.settings.activeProvider
                         ?? store.settings.providers.first
-                case .modelResponse, .contextBudget:
+                case .contextBudget:
                     path.append(editor)
                 }
             } else if let launch = SettingsView.launchCategory {
