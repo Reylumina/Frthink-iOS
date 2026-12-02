@@ -228,7 +228,7 @@ extension SelfCheck {
         // 验证别名展开与多词共现 Grep、时间分桶与页段分布、专名分词与停用词过滤，以及锁定档案防覆写。
         check("narrative.aliasGrepTimeBucketsLexiconAndLockedEntity") {
             let t0 = Date(timeIntervalSince1970: 1_798_000_000)
-            var state = MaterializedNarrativeState()
+            var state = MaterializedNarrativeState(atNodeID: "root", pathNodeIDs: ["root"])
             let lockedLin = EntityPage(
                 id: "char_lin",
                 kind: .character,
@@ -258,7 +258,7 @@ extension SelfCheck {
                 functionName: NarrativeReadTools.grepManuscriptName,
                 arguments: #"{"pattern":"林昭 青铜匣","regex":false}"#
             )
-            let cooccurOut = NarrativeReadTools.execute(call: cooccurCall, context: toolCtx).output
+            let cooccurOut = NarrativeReadTools.execute(call: cooccurCall, context: toolCtx).content
             try expect(
                 cooccurOut.contains("青衫客在破庙里取出了青铜匣")
                     && cooccurOut.contains("仅作回忆与措辞参照"),
@@ -295,8 +295,8 @@ extension SelfCheck {
             )
 
             // 4. 锁定档案跳过自动增量覆写与离线膨胀审计
-            let overwriteDelta = NarrativeStateDelta(
-                entityUpserts: [
+            let overwriteDelta = PlotNodeDelta(
+                entityPageUpserts: [
                     EntityPage(
                         id: "char_lin",
                         kind: .character,
@@ -307,15 +307,7 @@ extension SelfCheck {
                 ]
             )
             var reduced = state
-            let dummyNode = PlotNode(
-                id: "n_locked_test",
-                parentID: "root",
-                branchLabel: "主线",
-                summary: "测试锁定保护",
-                delta: overwriteDelta,
-                createdAt: t0.addingTimeInterval(60)
-            )
-            NarrativeStateReducer.apply(node: dummyNode, to: &reduced)
+            NarrativeStateReducer.apply(delta: overwriteDelta, nodeID: "n_locked_test", to: &reduced)
             var ws = NarrativeWorkspace(
                 storyGraph: StoryGraph.makeInitial(rootID: "root", now: t0)
             )
