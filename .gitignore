@@ -1,0 +1,35 @@
+# 本地开发与内部参考文档，不进仓库
+out/
+out-*/
+reverse/
+tools/
+script/
+docs/
+.ryugi/
+.archify/
+.agents/
+
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+*.xcodeproj/xcuserdata/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+
+# macOS
+.DS_Store
+
+# 本地密钥
+*.secrets
+.env
+AGENTS.md
+PLAN.md
+CONTRACTS.md
+project.yml
+.periphery.yml
+.swiftlint.yml
+artifacts/
