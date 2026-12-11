@@ -1,0 +1,1101 @@
+// 写作台生成状态机：负责请求组装、上下文预算校验、流式增量写入、取消与重试调度。
+
+import Foundation
+import Observation
+import UIKit
+
+/// 码字机一次生成的完整流程。
+///
+/// 生成状态由 `@Observable` 类管理，生命周期脱离视图局部渲染，确保单请求约束与取消句柄的有效持有。
+///
+/// 流式回调调度于 MainActor 执行，确保对 `ProjectSession` 状态的增量更新处于主线程。
+@MainActor
+@Observable
+final class WriterController {
+
+    // MARK: - 对外状态
+
+    /// 正在生成：从发起请求到最后一个增量落盘。
+    private(set) var isGenerating = false
+
+    /// 正在流式写入的助手消息 id。气泡据此显示「正在生成」。
+    private(set) var streamingMessageID: String?
+
+    /// 正在生成的正文（控制器侧缓冲）。流式期间气泡只读这里。
+    private(set) var streamingText = ""
+
+    /// 已生成字符数；增量累加，避免气泡每帧对全文做一次 `count`。
+    private(set) var streamingCharacterCount = 0
+
+    /// 气泡显示刷新的次数（按 `displayInterval` 节流）。
+    private(set) var displayTick = 0
+
+    /// 本次请求的思考过程。
+    private(set) var streamingReasoning: String?
+    /// 已收到的思考字符数。流式期间只靠它判断要不要刷新思考区，
+    /// 不必每次刷新都比较长字符串。
+    private(set) var streamingReasoningCharacterCount = 0
+
+    /// 自动摘要进行中，避免并发重复请求。
+    private var autoSummarizing = false
+
+    /// 正在后台组装提示词。此时还没有开始生成，界面显示「整理提示词…」。
+    private(set) var isPreparing = false
+
+    /// 准备阶段的 Task；点停止或切页时取消。
+    @ObservationIgnored private var prepareTask: Task<Void, Never>?
+    /// 后台组装任务句柄；取消操作显式触发该句柄以防止旧任务并发运行。
+    @ObservationIgnored private var prepareAssemblyTask: Task<WriterPromptRetryResult, Error>?
+    /// 每次开始准备 +1。旧任务晚一步收尾时靠它认出自己已经过期，
+    /// 不去改新一轮的 `isPreparing` / `prepareTask`。
+    @ObservationIgnored private var prepareGeneration = 0
+
+    /// 非 nil 时弹上下文预算提示；由视图观察后弹 alert。
+    private(set) var budgetAlert: BudgetAlert?
+
+    /// 裁剪重试失败时保留用户输入指令，便于输入框还原。
+    private(set) var instructionToRestore: String?
+
+    /// 视图取走指令后清空，避免重复回填。
+    func consumeInstructionToRestore() -> String? {
+        defer { instructionToRestore = nil }
+        return instructionToRestore
+    }
+
+    // MARK: - 内部状态
+
+    @ObservationIgnored private var task: Task<Void, Never>?
+    /// 还没写进 session 的增量。攒着，按 `flushInterval` 批量落。
+    @ObservationIgnored private var pendingDelta = ""
+    /// 自动摘要的后台任务；停止或切书时要能取消。
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var reasoningBuffer = ""
+    @ObservationIgnored private var reasoningBufferCharacterCount = 0
+    @ObservationIgnored private var flushTask: Task<Void, Never>?
+    /// 还没显示到气泡上的增量。按 `displayInterval` 刷新，避免一个 token 一帧。
+    @ObservationIgnored private var displayBuffer = ""
+    /// `displayBuffer` 的字符数，增量维护。
+    @ObservationIgnored private var displayCharacterCount = 0
+    @ObservationIgnored private var displayTask: Task<Void, Never>?
+    /// 切后台后向系统申请的额外执行时间；生成结束或过期时归还。
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// 系统收回后台时间：收尾时把消息标成中断。
+    @ObservationIgnored private var backgroundExpired = false
+    /// 落盘间隔：只为防崩溃丢字，不驱动界面。
+    private let flushInterval: Duration = .seconds(3)
+
+    /// 界面刷新间隔：默认 33ms（约 30 帧/秒），低电量或机身过热时自动降频以省电控温。
+    private var displayInterval: Duration {
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled { return .milliseconds(100) }
+        switch info.thermalState {
+        case .serious, .critical:
+            return .milliseconds(80)
+        case .fair:
+            return .milliseconds(50)
+        default:
+            return .milliseconds(33)
+        }
+    }
+
+    /// 预算不足时挂起的发送。
+    ///
+    /// 用户气泡在弹窗期间一直保留在会话里——只有「取消」和重试失败才收回，
+    /// 「查看提示词回看」只是离开弹窗，挂起状态原样保留，回来后再弹一次确认。
+    private struct SuspendedSend {
+        let action: PendingAction
+        /// 已经落盘的用户气泡；重试时复用它，不再加第二条。
+        let userMessageID: String?
+        /// 弹窗内容，回看结束后重新弹出时用同一份。
+        let alert: BudgetAlert
+    }
+
+    private var suspended: SuspendedSend?
+
+    /// 预算弹窗的关闭方式。
+    enum BudgetDismissal {
+        /// 先去看提示词回看：挂起的发送和用户气泡都保留。
+        case inspectPrompt
+        /// 用户明确取消：收回用户气泡，把指令还给输入框。
+        case cancel
+
+        /// 是否收回已经落盘的用户气泡。只有明确取消才收。
+        var retractsUserMessage: Bool { self == .cancel }
+
+        /// 是否把用户指令还给输入框。
+        var restoresInstruction: Bool { self == .cancel }
+    }
+
+    /// 用户按过停止。流正常结束（没抛错）时也要按取消处理。
+    private var stopRequested = false
+
+    /// 上下文预算提示的内容。字段都在弹窗前算好，避免视图里再读供应方。
+    struct BudgetAlert: Identifiable, Equatable {
+        let id = UUID()
+        let estimated: Int
+        let limit: Int
+        let window: Int
+        let reserve: Int
+
+        var message: String {
+            """
+            模型上下文窗不足以同时预留输出和安全空间。
+            本轮提示词与正文估算约 \(estimated) tokens，安全输入上限约 \(limit) tokens（上下文窗 \(window) tokens，为输出预留 \(reserve) tokens）。
+            可以只把正文末尾的部分发给模型后重试，正文本身不会被改动。
+            """
+        }
+    }
+
+    private enum PendingAction {
+        case send(String)
+        case regenerate(String)
+        case continuation
+    }
+
+    /// 某条消息是否正在被流式写入。
+    func isStreaming(_ messageID: String) -> Bool {
+        isGenerating && streamingMessageID == messageID
+    }
+
+    #if DEBUG
+    /// 截图流水线用：把控制器置成“正在流式”的静态状态，不发起网络请求。
+    ///
+    /// 这样 CI 能真的渲染一次 `StreamingTextView`，验证增量文本的排版与高度，
+    /// 而不是只验证普通气泡。
+    func debugStartPreview(text: String, messageID: String) {
+        isGenerating = true
+        streamingMessageID = messageID
+        streamingText = text
+        streamingCharacterCount = text.count
+        streamingReasoning = nil
+    }
+    #endif
+
+    // MARK: - 入口
+
+    /// 发送一条指令。返回 false 表示请求根本没发出去（没配置供应方等），
+    /// 视图据此把输入框里的文字还回去。
+    @discardableResult
+    func send(_ text: String, session: ProjectSession, store: AppStore) -> Bool {
+        let instruction = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instruction.isEmpty, !isGenerating, !isPreparing else { return false }
+        return start(
+            action: .send(instruction: instruction),
+            session: session,
+            store: store,
+            manuscript: session.manuscript,
+            bodyRange: .full
+        )
+    }
+
+    /// 续写：不带用户输入，从正文末尾接着写（正文末尾片段作为 assistant 回灌）。
+    func continueWriting(session: ProjectSession, store: AppStore) {
+        guard !isGenerating, !isPreparing else { return }
+        _ = start(
+            action: .continueWriting,
+            session: session,
+            store: store,
+            manuscript: session.manuscript,
+            bodyRange: .full
+        )
+    }
+
+    /// 重新生成某条助手回复：旧内容留作上一个版本，新内容写进新版本。
+    func regenerate(messageID: String, session: ProjectSession, store: AppStore) {
+        guard !isGenerating, !isPreparing else { return }
+        guard let index = session.payload.messages.firstIndex(where: { $0.id == messageID }),
+              session.payload.messages[index].role == .assistant else {
+            store.toast = "该助手消息已不存在"
+            return
+        }
+        session.clearInterrupted(messageID)
+        let previousVariant = session.payload.messages[index].selectedVariant
+        _ = start(
+            action: .regenerate(beforeIndex: index),
+            session: session,
+            store: store,
+            manuscript: session.manuscript,
+            bodyRange: .full,
+            regenerateFallbackVariant: previousVariant
+        )
+    }
+
+    /// 生成或准备中：界面上的编辑/删除动作都要禁用。
+    var isBusy: Bool { isGenerating || isPreparing }
+
+    /// 停止：准备阶段取消组装，生成阶段取消流。
+    func stop() {
+        summaryTask?.cancel()
+        if isPreparing {
+            prepareGeneration &+= 1
+            prepareTask?.cancel()
+            prepareTask = nil
+            // 显式取消后台组装任务，防止重发请求时出现并发执行。
+            prepareAssemblyTask?.cancel()
+            prepareAssemblyTask = nil
+            isPreparing = false
+            // 指令在准备开始时已经作为用户气泡落盘，这里不再把它吐回输入框，
+            // 否则会和气泡里的同一句话重复。
+            return
+        }
+        guard isGenerating else { return }
+        stopRequested = true
+        task?.cancel()
+    }
+
+    /// 预算弹窗的所有关闭路径都走这里，避免视图和控制器各改一半状态。
+    ///
+    /// - `.inspectPrompt`：只是先去看提示词回看，挂起的发送和用户气泡都保留；
+    /// - `.cancel`：用户明确取消，收回用户气泡并把指令还给输入框。
+    func dismissBudget(_ intent: BudgetDismissal, session: ProjectSession) {
+        if intent.retractsUserMessage, let suspended {
+            retractSend(
+                suspended.action,
+                userMessageID: suspended.userMessageID,
+                session: session
+            )
+            self.suspended = nil
+        }
+        budgetAlert = nil
+    }
+
+    /// 看完提示词回看回到创作页：挂起的发送还在，重新弹一次预算确认。
+    func republishBudgetAlert() {
+        guard let suspended else { return }
+        budgetAlert = suspended.alert
+    }
+
+    /// 预算弹窗里点「裁剪正文后重试」。
+    ///
+    /// 裁剪与重新组装都放后台；用户气泡沿用弹窗前那一条，不再新增，
+    /// 失败时才收回并把指令还给输入框。
+    func retryAfterTrimming(session: ProjectSession, store: AppStore) {
+        guard let suspended else {
+            budgetAlert = nil
+            return
+        }
+        guard let builderAction = builderAction(for: suspended.action, session: session) else {
+            budgetAlert = nil
+            self.suspended = nil
+            retractSend(
+                suspended.action,
+                userMessageID: suspended.userMessageID,
+                session: session
+            )
+            store.errorMessage = "上下文预算信息已过期，请重新发送。"
+            return
+        }
+        let started = start(
+            action: builderAction,
+            session: session,
+            store: store,
+            manuscript: session.manuscript,
+            bodyRange: .full,
+            retry: suspended.action,
+            preparedUserMessageID: suspended.userMessageID
+        )
+        if started {
+            // 重试接管了那条用户气泡：挂起状态到此为止，后面的失败由
+            // `finishPreparation` 用 `Preparation` 里的回执处理。
+            budgetAlert = nil
+            self.suspended = nil
+        } else {
+            // 连请求都没开始：收回挂起的用户气泡，把指令还给输入框。
+            budgetAlert = nil
+            self.suspended = nil
+            retractSend(
+                suspended.action,
+                userMessageID: suspended.userMessageID,
+                session: session
+            )
+        }
+    }
+
+    /// 这次发送没成：收回提前落盘的用户气泡，把指令还给输入框（只有「发送」有文本）。
+    private func retractSend(
+        _ action: PendingAction,
+        userMessageID: String?,
+        session: ProjectSession
+    ) {
+        if let userMessageID {
+            session.deleteMessage(userMessageID)
+        }
+        if case .send(let text) = action {
+            instructionToRestore = text
+        }
+    }
+
+    // MARK: - 准备与提交
+
+    private struct Preparation {
+        /// 预算弹窗挂起的动作；提交成功前不清。
+        let action: PendingAction
+        /// 重新生成时旧版本的下标；生成成功后才加新版本。
+        let regenerateFallbackVariant: Int?
+        /// 发送时提前落盘的用户气泡。预算弹窗取消或准备失败时删掉它。
+        let userMessageID: String?
+        let client: any LLMClient
+        let provider: ProviderSetting
+    }
+
+    /// 拍快照、后台组装、回主线程提交。返回 false 表示连请求都没开始。
+    private func start(
+        action: WriterPromptAction,
+        session: ProjectSession,
+        store: AppStore,
+        manuscript: String,
+        bodyRange: PromptLibrary.BodyRange,
+        retry: PendingAction? = nil,
+        regenerateFallbackVariant: Int? = nil,
+        preparedUserMessageID: String? = nil
+    ) -> Bool {
+        do {
+            let (client, provider) = try activeClient(store: store)
+            let snapshot = try promptSnapshot(
+                action: action,
+                session: session,
+                store: store,
+                manuscript: manuscript,
+                bodyRange: bodyRange,
+                provider: provider,
+                excludingMessageID: preparedUserMessageID
+            )
+            // 提前将用户指令消息持久化，防止后台准备阶段进程退出丢失内容；
+            // 历史快照已排重，重试场景复用既有记录。
+            var userMessageID = preparedUserMessageID
+            if userMessageID == nil, case .send(let instruction) = action {
+                userMessageID = session.addUserMessage(instruction).id
+                session.saveNow()
+            }
+            let preparation = Preparation(
+                action: pendingAction(for: snapshot.action, messages: snapshot.messages),
+                regenerateFallbackVariant: regenerateFallbackVariant
+                    ?? fallbackVariant(for: snapshot.action, session: session),
+                userMessageID: userMessageID,
+                client: client,
+                provider: provider
+            )
+            isPreparing = true
+            prepareGeneration &+= 1
+            let generation = prepareGeneration
+            prepareTask?.cancel()
+            prepareAssemblyTask?.cancel()
+            // 提示词组装在后台线程执行，取消需显式调用对应句柄。
+            let assembly = Task.detached(priority: .userInitiated) { () throws in
+                if retry == nil {
+                    return WriterPromptRetryResult.prepared(
+                        try WriterPromptBuilder.prepareCancellable(snapshot)
+                    )
+                }
+                return try WriterPromptBuilder.retryAfterTrimming(snapshot)
+            }
+            prepareAssemblyTask = assembly
+            prepareTask = Task { @MainActor [weak self] in
+                let result: WriterPromptRetryResult
+                do {
+                    result = try await assembly.value
+                } catch {
+                    // 忽略过期批次的准备回调，防止状态竞争。
+                    guard let self, self.prepareGeneration == generation else { return }
+                    self.prepareAssemblyTask = nil
+                    self.isPreparing = false
+                    self.prepareTask = nil
+                    // 取消来自 stop()/重发：状态已经复位，不提交半成品、不弹错。
+                    guard !Task.isCancelled, !(error is CancellationError) else { return }
+                    self.retractSend(
+                        preparation.action,
+                        userMessageID: preparation.userMessageID,
+                        session: session
+                    )
+                    store.errorMessage = error.localizedDescription
+                    return
+                }
+                guard let self,
+                      self.prepareGeneration == generation,
+                      !Task.isCancelled else { return }
+                self.prepareAssemblyTask = nil
+                self.isPreparing = false
+                self.prepareTask = nil
+                self.finishPreparation(
+                    result,
+                    preparation: preparation,
+                    session: session,
+                    store: store
+                )
+            }
+            return true
+        } catch {
+            store.errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// 主线程拍值类型快照；组装工作不碰会话对象。
+    ///
+    /// 完成上下文预算推导：若窗口大小低于基础输出需求则抛出异常中断请求。
+    private func promptSnapshot(
+        action: WriterPromptAction,
+        session: ProjectSession,
+        store: AppStore,
+        manuscript: String,
+        bodyRange: PromptLibrary.BodyRange,
+        provider: ProviderSetting,
+        excludingMessageID: String? = nil
+    ) throws -> WriterPromptSnapshot {
+        let plan = try budget(for: provider, settings: store.settings)
+        return WriterPromptSnapshot(
+            action: action,
+            manuscript: manuscript,
+            // 预算重试时排除当前已持久化的用户指令消息，避免重复追加。
+            messages: session.payload.messages.filter { $0.id != excludingMessageID },
+            world: session.payload.world,
+            assistantSupplement: session.payload.assistantSupplement,
+            settings: store.settings,
+            projectID: session.project.id,
+            enabledUniverseEntryIDs: session.payload.enabledUniverseEntryIDs,
+            bodyPromptSendWhole: session.payload.bodyPromptSendWhole,
+            bodyPromptTailCodePoints: session.payload.bodyPromptTailCodePoints,
+            continuationAnchor: session.payload.continuationAnchor,
+            explicitBodyRange: bodyRange,
+            inputBudget: plan.effectiveInputBudget
+        )
+    }
+
+    private func finishPreparation(
+        _ result: WriterPromptRetryResult,
+        preparation: Preparation,
+        session: ProjectSession,
+        store: AppStore
+    ) {
+        let plan: PromptBudget
+        do {
+            plan = try budget(for: preparation.provider, settings: store.settings)
+        } catch {
+            // 预算推导异常时中止发送，回滚预存消息与挂起状态并抛出错误。
+            budgetAlert = nil
+            suspended = nil
+            retractSend(
+                preparation.action,
+                userMessageID: preparation.userMessageID,
+                session: session
+            )
+            store.errorMessage = error.localizedDescription
+            return
+        }
+        switch result {
+        case .cannotTrim:
+            budgetAlert = nil
+            suspended = nil
+            retractSend(
+                preparation.action,
+                userMessageID: preparation.userMessageID,
+                session: session
+            )
+            store.errorMessage = "上下文放不下：裁剪正文后仍然超出模型上下文窗。可以先回退几轮对话、精简正文，或在设置里调小输出上限。"
+        case .stillTooLarge(let characters):
+            budgetAlert = nil
+            suspended = nil
+            retractSend(
+                preparation.action,
+                userMessageID: preparation.userMessageID,
+                session: session
+            )
+            store.errorMessage = "上下文放不下：只保留正文末尾 \(characters) 字仍然超出模型上下文窗，请在设置里调小输出上限。"
+        case .prepared(let prepared):
+            if prepared.estimatedInputTokens > plan.effectiveInputBudget {
+                // 气泡保留：弹窗只决定「怎么发」，用户点取消才收回（§4.3）。
+                let alert = BudgetAlert(
+                    estimated: prepared.estimatedInputTokens,
+                    limit: plan.effectiveInputBudget,
+                    window: plan.contextWindow ?? 0,
+                    reserve: plan.outputBudget
+                )
+                suspended = SuspendedSend(
+                    action: preparation.action,
+                    userMessageID: preparation.userMessageID,
+                    alert: alert
+                )
+                budgetAlert = alert
+                return
+            }
+            budgetAlert = nil
+            suspended = nil
+            commit(
+                prepared,
+                plan: plan,
+                preparation: preparation,
+                session: session,
+                store: store
+            )
+        }
+    }
+
+    private func commit(
+        _ prepared: WriterPreparedPrompt,
+        plan: PromptBudget,
+        preparation: Preparation,
+        session: ProjectSession,
+        store: AppStore
+    ) {
+        switch preparation.action {
+        case .send:
+            // 用户气泡在准备阶段已经落盘，这里只接助手回复。
+            let assistant = session.beginAssistantMessage(
+                model: preparation.provider.resolvedModel
+            )
+            run(
+                client: preparation.client,
+                provider: preparation.provider,
+                plan: plan,
+                prepared: prepared,
+                session: session,
+                store: store,
+                messageID: assistant.id,
+                isNewMessage: true,
+                fallbackVariant: nil
+            )
+        case .continuation:
+            let assistant = session.beginAssistantMessage(
+                model: preparation.provider.resolvedModel
+            )
+            run(
+                client: preparation.client,
+                provider: preparation.provider,
+                plan: plan,
+                prepared: prepared,
+                session: session,
+                store: store,
+                messageID: assistant.id,
+                isNewMessage: true,
+                fallbackVariant: nil
+            )
+        case .regenerate(let messageID):
+            guard let index = session.payload.messages.firstIndex(where: {
+                $0.id == messageID
+            }), session.payload.messages[index].role == .assistant else {
+                store.toast = "该助手消息已不存在"
+                return
+            }
+            // 新版本是空的并被选中，后面的 appendDelta 会写进它。
+            session.addVariant(to: messageID)
+            run(
+                client: preparation.client,
+                provider: preparation.provider,
+                plan: plan,
+                prepared: prepared,
+                session: session,
+                store: store,
+                messageID: messageID,
+                isNewMessage: false,
+                fallbackVariant: preparation.regenerateFallbackVariant
+            )
+        }
+    }
+
+    /// 快照里的动作 ↔ 预算弹窗挂起的动作。
+    private func pendingAction(
+        for action: WriterPromptAction,
+        messages: [ChatMessage]
+    ) -> PendingAction {
+        switch action {
+        case .send(let instruction):
+            return .send(instruction)
+        case .continueWriting:
+            return .continuation
+        case .regenerate(let index):
+            let id = messages.indices.contains(index) ? messages[index].id : ""
+            return .regenerate(id)
+        }
+    }
+
+    /// 重新生成失败时要回退到的旧版本下标。
+    private func fallbackVariant(
+        for action: WriterPromptAction,
+        session: ProjectSession
+    ) -> Int? {
+        guard case .regenerate(let index) = action,
+              session.payload.messages.indices.contains(index)
+        else { return nil }
+        return session.payload.messages[index].selectedVariant
+    }
+
+    private func builderAction(
+        for action: PendingAction,
+        session: ProjectSession
+    ) -> WriterPromptAction? {
+        switch action {
+        case .send(let text):
+            return .send(instruction: text)
+        case .continuation:
+            return .continueWriting
+        case .regenerate(let messageID):
+            guard let index = session.payload.messages.firstIndex(where: {
+                $0.id == messageID
+            }) else { return nil }
+            return .regenerate(beforeIndex: index)
+        }
+    }
+
+    // MARK: - 上下文预算
+
+    private func activeClient(store: AppStore) throws -> (any LLMClient, ProviderSetting) {
+        guard let provider = store.settings.activeProvider else {
+            throw LLMError.notConfigured
+        }
+        let client = try store.clientForActiveProvider()
+        return (client, provider)
+    }
+
+    /// 预算推导，照抄原版 `L1/e3.java:22-55`：
+    /// `effectiveInputBudget = min(inputBudget, contextWindow - outputBudget - 1024)`。
+    ///
+    /// 上下文窗口无法容纳输出预算时抛出异常，由上层统一处理错误并终止请求。
+    private func budget(for provider: ProviderSetting, settings: AppSettings) throws -> PromptBudget {
+        let window = settings.contextWindowTokens > 0
+            ? settings.contextWindowTokens
+            : TokenEstimator.contextWindow(for: provider.resolvedModel)
+        return try PromptBudget.make(
+            settings: settings,
+            model: provider.resolvedModel,
+            contextWindowOverride: window
+        )
+    }
+
+    // MARK: - 流式
+
+    private func run(
+        client: any LLMClient,
+        provider: ProviderSetting,
+        plan: PromptBudget,
+        prepared: WriterPreparedPrompt,
+        session: ProjectSession,
+        store: AppStore,
+        messageID: String,
+        isNewMessage: Bool,
+        fallbackVariant: Int?
+    ) {
+        let messages = prepared.messages
+        isGenerating = true
+        streamingMessageID = messageID
+        streamingText = ""
+        streamingCharacterCount = 0
+        streamingReasoning = nil
+        streamingReasoningCharacterCount = 0
+        displayTick = 0
+        pendingDelta = ""
+        reasoningBuffer = ""
+        reasoningBufferCharacterCount = 0
+        displayBuffer = ""
+        displayCharacterCount = 0
+        flushTask?.cancel()
+        flushTask = nil
+        displayTask?.cancel()
+        displayTask = nil
+        stopRequested = false
+        backgroundExpired = false
+        beginBackgroundTask()
+        session.beginGeneration(messageID: messageID)
+        // 先落一次盘，保证进程在首个 3 秒窗口内被杀也能看到“生成中”。
+        session.saveNow()
+
+        let request = LLMRequest(
+            model: provider.resolvedModel,
+            messages: messages,
+            stream: provider.stream,
+            temperature: provider.temperature,
+            maxTokens: plan.outputBudget,
+            // 思考档位由供应方设置统一决定。
+            attemptId: UUID().uuidString
+        )
+        let model = provider.resolvedModel
+        let useStreaming = provider.stream
+
+        // 记录这次实际发出去的提示词，供「提示词回看」。
+        session.recordRequestSnapshot(
+            model: model,
+            messages: messages,
+            sourceIds: prepared.sourceIds,
+            omittedHistoryMessages: prepared.omittedHistoryMessages,
+            maxTokens: request.maxTokens,
+            inputBudgetTokens: plan.effectiveInputBudget,
+            contextWindow: plan.contextWindow
+                ?? TokenEstimator.contextWindow(for: model),
+            estimatedInputTokens: prepared.estimatedInputTokens
+        )
+
+        task = Task { @MainActor in
+            await runGeneration(
+                request: request,
+                client: client,
+                useStreaming: useStreaming,
+                session: session,
+                store: store,
+                messageID: messageID,
+                isNewMessage: isNewMessage,
+                fallbackVariant: fallbackVariant,
+                model: model
+            )
+        }
+    }
+
+    @MainActor
+    private func runGeneration(
+        request: LLMRequest,
+        client: any LLMClient,
+        useStreaming: Bool,
+        session: ProjectSession,
+        store: AppStore,
+        messageID: String,
+        isNewMessage: Bool,
+        fallbackVariant: Int?,
+        model: String
+    ) async {
+        var failure: Error?
+        let initialChars = streamingCharacterCount
+        do {
+            if useStreaming {
+                do {
+                    for try await event in client.stream(request) {
+                        handleStreamEvent(event, session: session, messageID: messageID)
+                        if Task.isCancelled { break }
+                    }
+                } catch {
+                    // 流式未收到任何可见正文且非取消时，按原版 `-compat` 改用非流式重发一次。
+                    let noContentYet = streamingCharacterCount == initialChars
+                        && pendingDelta.isEmpty
+                        && displayBuffer.isEmpty
+                    if noContentYet,
+                       !error.isLLMCancellation,
+                       !Task.isCancelled,
+                       let attemptId = request.attemptId,
+                       !attemptId.isEmpty {
+                        var compat = request
+                        compat.stream = false
+                        compat.attemptId = attemptId + "-compat"
+                        let text = try await client.complete(compat)
+                        if !text.isEmpty {
+                            streamingText = text
+                            streamingCharacterCount = text.count
+                            pendingDelta += text
+                            flushStreaming(session: session, messageID: messageID)
+                        }
+                    } else {
+                        throw error
+                    }
+                }
+            } else {
+                // 用户在设置里关掉了流式：一次性拿完整段再落盘。
+                let text = try await client.complete(request)
+                if !text.isEmpty {
+                    streamingText = text
+                    streamingCharacterCount = text.count
+                    pendingDelta += text
+                    flushStreaming(session: session, messageID: messageID)
+                }
+            }
+        } catch {
+            failure = error
+        }
+        finish(
+            failure: failure,
+            session: session,
+            store: store,
+            messageID: messageID,
+            isNewMessage: isNewMessage,
+            fallbackVariant: fallbackVariant,
+            model: model
+        )
+    }
+
+    @MainActor
+    private func handleStreamEvent(
+        _ event: LLMStreamEvent,
+        session: ProjectSession,
+        messageID: String
+    ) {
+        switch event {
+        case .delta(let text):
+            // 增量文本写入控制器内部缓冲区，按段落或时间节流合并更新视图。
+            pendingDelta += text
+            displayBuffer += text
+            displayCharacterCount += text.count
+            scheduleStreamingFlush(session: session, messageID: messageID)
+            if text.contains("\n") {
+                // 遇到换行即时刷新显示，确保段落边界完整呈现。
+                flushStreamingDisplay()
+            } else {
+                scheduleStreamingDisplay()
+            }
+        case .reasoning(let text):
+            reasoningBuffer += text
+            reasoningBufferCharacterCount += text.count
+            scheduleStreamingDisplay()
+        case .finished:
+            break
+        }
+    }
+
+    /// 安排一次批量落盘。已有任务在等就不重复排，按 `flushInterval` 节流。
+    private func scheduleStreamingFlush(session: ProjectSession, messageID: String) {
+        guard flushTask == nil else { return }
+        let interval = flushInterval
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: interval)
+            guard let self, !Task.isCancelled else { return }
+            self.flushStreaming(session: session, messageID: messageID)
+            self.flushTask = nil
+        }
+    }
+
+    /// 安排一次气泡刷新。按设备状态合并到 `displayInterval` 一次。
+    ///
+    /// 思考过程增量内容在此调度刷新，确保思考流式展示实时响应。
+    private func scheduleStreamingDisplay() {
+        guard displayTask == nil else { return }
+        let interval = displayInterval
+        displayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: interval)
+            guard let self, !Task.isCancelled else { return }
+            self.displayTask = nil
+            self.syncStreamingDisplay()
+        }
+    }
+
+    /// 立即把缓冲刷到气泡（段落边界用）。
+    private func flushStreamingDisplay() {
+        displayTask?.cancel()
+        displayTask = nil
+        syncStreamingDisplay()
+    }
+
+    /// 文本与思考过程共用一次显示刷新。
+    private func syncStreamingDisplay() {
+        let textChanged = streamingText != displayBuffer
+        let reasoningChanged =
+            streamingReasoningCharacterCount != reasoningBufferCharacterCount
+        guard textChanged || reasoningChanged else { return }
+        if reasoningChanged {
+            streamingReasoning = reasoningBuffer
+            streamingReasoningCharacterCount = reasoningBufferCharacterCount
+        }
+        if textChanged {
+            streamingText = displayBuffer
+            streamingCharacterCount = displayCharacterCount
+        }
+        displayTick &+= 1
+    }
+
+    /// 把缓冲里的增量并回 session 并安排一次生成检查点（按 `flushInterval` 降频）。
+    private func flushStreaming(session: ProjectSession, messageID: String) {
+        if !reasoningBuffer.isEmpty,
+           streamingReasoningCharacterCount != reasoningBufferCharacterCount {
+            streamingReasoning = reasoningBuffer
+            streamingReasoningCharacterCount = reasoningBufferCharacterCount
+        }
+        // 定时检查点（约 3 秒间隔）将增量内容持久化至会话存储。
+        checkpoint(session: session)
+    }
+
+    /// 把已收到的增量并回会话并安排一次检查点（定时落盘及切 Tab / 退后台时调用）。
+    func checkpoint(session: ProjectSession) {
+        guard isGenerating, let messageID = streamingMessageID else { return }
+        persistPendingDelta(session: session, messageID: messageID)
+        // 检查点只重写 payload；正文页没有变化，不必整份重编码。
+        session.scheduleGenerationCheckpoint()
+    }
+
+    /// 把待落盘的增量并回会话。
+    private func persistPendingDelta(session: ProjectSession, messageID: String) {
+        guard !pendingDelta.isEmpty else { return }
+        session.appendDelta(pendingDelta, to: messageID)
+        pendingDelta = ""
+    }
+
+    // MARK: - 后台执行
+
+    /// 进入后台后向系统申请约 30 秒的额外执行时间；生成结束或过期时归还。
+    private func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "Frthink.Generate"
+        ) { [weak self] in
+            // UIKit 在主线程同步调用过期回调，回调返回前必须同步归还 backgroundTask。
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.isGenerating {
+                    // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
+                    self.backgroundExpired = true
+                    self.stop()
+                }
+                self.endBackgroundTask()
+            }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    private func finish(
+        failure: Error?,
+        session: ProjectSession,
+        store: AppStore,
+        messageID: String,
+        isNewMessage: Bool,
+        fallbackVariant: Int?,
+        model: String
+    ) {
+        defer {
+            endBackgroundTask()
+            if backgroundExpired,
+               session.payload.messages.contains(where: { $0.id == messageID }) {
+                session.markInterrupted(messageID)
+            }
+        }
+        // 完成阶段先将末尾缓冲区文本刷新落盘，再进行非空校验。
+        flushTask?.cancel()
+        flushTask = nil
+        displayTask?.cancel()
+        displayTask = nil
+        if !displayBuffer.isEmpty {
+            streamingText = displayBuffer
+            streamingCharacterCount = displayCharacterCount
+        }
+        if reasoningBufferCharacterCount != streamingReasoningCharacterCount {
+            streamingReasoning = reasoningBuffer
+            streamingReasoningCharacterCount = reasoningBufferCharacterCount
+        }
+        // 将末尾增量文本同步至消息会话；若消息已被删除则忽略以防状态回滚。
+        if session.payload.messages.contains(where: { $0.id == messageID }) {
+            persistPendingDelta(session: session, messageID: messageID)
+            flushStreaming(session: session, messageID: messageID)
+        }
+        session.finishGeneration()
+
+        let completedReasoning = reasoningBuffer.isEmpty ? nil : reasoningBuffer
+        let wasStopped = stopRequested
+        isGenerating = false
+        streamingMessageID = nil
+        streamingReasoning = nil
+        streamingReasoningCharacterCount = 0
+        streamingText = ""
+        streamingCharacterCount = 0
+        pendingDelta = ""
+        reasoningBuffer = ""
+        reasoningBufferCharacterCount = 0
+        displayBuffer = ""
+        displayCharacterCount = 0
+        stopRequested = false
+        task = nil
+
+        let produced = session.payload.messages.first(where: { $0.id == messageID })?.content ?? ""
+        let cancelled = wasStopped || isCancellation(failure)
+
+        if cancelled {
+            if !produced.isEmpty {
+                session.finishAssistantMessage(messageID, model: model, reasoning: completedReasoning)
+                store.toast = "生成已停止，已收到的部分内容保存在原气泡"
+            } else {
+                if isNewMessage {
+                    session.deleteMessage(messageID)
+                } else if fallbackVariant != nil {
+                    session.deleteSelectedVariant(for: messageID)
+                }
+                store.toast = "生成已停止"
+            }
+            return
+        }
+
+        if let failure {
+            if isNewMessage {
+                session.deleteMessage(messageID)
+            } else if fallbackVariant != nil {
+                session.deleteSelectedVariant(for: messageID)
+            }
+            store.errorMessage = failure.localizedDescription
+            return
+        }
+
+        // 若仅包含思考过程而无正文生成，视为无效结果并按失败逻辑处理。
+        guard !produced.isEmpty else {
+            if isNewMessage {
+                session.deleteMessage(messageID)
+            } else if fallbackVariant != nil {
+                session.deleteSelectedVariant(for: messageID)
+            }
+            store.errorMessage = "模型没有返回正文内容，请检查模型是否支持流式输出。"
+            return
+        }
+
+        session.finishAssistantMessage(messageID, model: model, reasoning: completedReasoning)
+        #if DEBUG
+        if LaunchArguments.mockStream {
+            print("[MOCK STREAM DONE] chars=\(produced.count)")
+        }
+        #endif
+        maybeAutoSummarize(session: session, store: store)
+    }
+
+    /// 当上下文使用率达到设定阈值时，自动提取未摘要的用户会话更新长期规则。
+    private func maybeAutoSummarize(session: ProjectSession, store: AppStore) {
+        let settings = store.settings
+        guard settings.autoConversationSummary, !autoSummarizing,
+              let provider = settings.activeProvider else { return }
+        let threshold = min(max(settings.conversationSummaryThresholdPercent, 1), 100)
+        let limit: Int
+        do {
+            limit = try budget(for: provider, settings: settings).effectiveInputBudget
+        } catch {
+            // 自动摘要属于后台静默任务，预算校验失败时直接返回，不展示错误弹窗。
+            return
+        }
+        let used = TokenEstimator.estimate(
+            messages: PromptComposer.llmMessages(from: session.payload.messages)
+        )
+        guard used * 100 >= limit * threshold else { return }
+
+        let summarized = Set(session.payload.world.summarizedMessageIDs)
+        let unsummarized = session.payload.messages
+            .filter { $0.role == .user && !summarized.contains($0.id) }
+            .suffix(12)
+        guard !unsummarized.isEmpty else { return }
+
+        let pendingMessages = Array(unsummarized).filter {
+            !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !pendingMessages.isEmpty else { return }
+        let ids = pendingMessages.map(\.id)
+
+        autoSummarizing = true
+        // 持有摘要异步任务句柄，支持切书或停止时统一取消后台任务。
+        summaryTask?.cancel()
+        summaryTask = Task { @MainActor in
+            defer {
+                autoSummarizing = false
+                summaryTask = nil
+            }
+            do {
+                _ = try await WorldRulesWorkflow.updateLongTermRules(
+                    session: session,
+                    store: store,
+                    sourceMessages: pendingMessages
+                )
+                for id in ids where !session.payload.world.summarizedMessageIDs.contains(id) {
+                    session.payload.world.summarizedMessageIDs.append(id)
+                }
+                session.scheduleSave()
+            } catch {
+                // 后台自动摘要异常时通过轻提示反馈。
+                guard !isCancellation(error) else { return }
+                store.toast = error.localizedDescription
+            }
+        }
+    }
+
+    private func isCancellation(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        return error.isLLMCancellation
+    }
+}
