@@ -644,7 +644,7 @@ extension SelfCheck {
             let androidImported = try Archive.restore(
                 androidBackups,
                 into: files,
-                existingProjects: []
+                ownerID: "local-owner"
             )
             try expect(androidImported.count == 2, "全量备份样本应导入 2 本书")
             if let firstPayload = try? files.loadVerifiedFullPayload(ArchiveFixture.firstProjectID) {
