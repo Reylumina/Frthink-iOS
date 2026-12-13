@@ -797,13 +797,13 @@ extension Archive {
                 coverImagePayload: backup.coverImageBase64.isEmpty
                     ? nil
                     : backup.coverImageBase64,
-                bodyCharacterCount: payload.manuscript.count,
-                bodyUTF16Length: payload.manuscript.utf16.count,
                 branchRootId: backup.branchRootId,
                 branchOrder: backup.branchOrder,
                 trashedAt: backup.trashedAt > 0
                     ? Date(timeIntervalSince1970: TimeInterval(backup.trashedAt) / 1000)
-                    : nil
+                    : nil,
+                bodyCharacterCount: payload.manuscript.count,
+                bodyUTF16Length: payload.manuscript.utf16.count
             )
             // 锚点为 UTF-16 偏移量，若存档来自其他版本可能出现越界，此时直接丢弃。
             if let anchor = payload.continuationAnchor,
