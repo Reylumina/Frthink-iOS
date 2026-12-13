@@ -649,9 +649,9 @@ extension SelfCheck {
             try expect(androidImported.count == 2, "全量备份样本应导入 2 本书")
             if let firstPayload = try? files.loadVerifiedFullPayload(ArchiveFixture.firstProjectID) {
                 let firstWS = LegacyArchiveImporter.importFromPayload(
+                    firstPayload,
                     projectID: ArchiveFixture.firstProjectID,
                     projectTitle: androidImported.first?.title ?? "",
-                    payload: firstPayload,
                     settingsCorpusLibraries: []
                 )
                 try expect(
@@ -726,9 +726,9 @@ extension SelfCheck {
                 )
             ]
             let importedWorkspace = LegacyArchiveImporter.importFromPayload(
+                payload,
                 projectID: projectID,
                 projectTitle: title,
-                payload: payload,
                 settingsCorpusLibraries: corpusLibraries
             )
             try expect(
