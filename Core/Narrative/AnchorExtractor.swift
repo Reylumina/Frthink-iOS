@@ -154,7 +154,7 @@ enum AnchorExtractor {
         )
         var merged = index.anchors.filter { anchor in
             let aStart = anchor.span.utf16Start
-            let aEnd = max(aStart + 1, anchor.span.utf16End)
+            let aEnd = aStart + max(1, anchor.span.utf16Length)
             // 仅替换与本次文本区间 [rangeStart, rangeEnd) 重叠的锚点，避免分块同步时整页清空。
             return aEnd <= rangeStart || aStart >= rangeEnd
         }
