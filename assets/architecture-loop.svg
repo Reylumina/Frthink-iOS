@@ -46,10 +46,10 @@
 
   <!-- Step 3 -->
   <rect x="578" y="62" width="246" height="106" class="card-blue"/>
-  <text x="592" y="86" class="title">3. 流式续写与只读工具</text>
+  <text x="592" y="86" class="title">3. 流式续写与 BM25F 预检</text>
   <text x="592" y="108" class="desc">流式输出与缓存命中率观测</text>
-  <text x="592" y="126" class="desc">按需调用全文检索、读档案、展开对话</text>
-  <text x="592" y="144" class="desc">无工具自动本地 BM25 按时间序预检</text>
+  <text x="592" y="126" class="desc">默认单轮直出，经 BM25F 按时间序预检</text>
+  <text x="592" y="144" class="desc">可选实验开关启用只读回查工具</text>
 
   <!-- Step 4 -->
   <rect x="854" y="62" width="228" height="106" class="card-emerald"/>
@@ -70,7 +70,7 @@
   <!-- Step 8 -->
   <rect x="38" y="258" width="234" height="106" class="card-slate"/>
   <text x="52" y="282" class="title">8. 推演与世界核查</text>
-  <text x="52" y="304" class="desc">依全局预设与人设推演 2–3 条走向</text>
+  <text x="52" y="304" class="desc">依全局预设与人设进行 6 轴正交推演</text>
   <text x="52" y="322" class="desc">查已知情过时认知（护盲区）与伏笔</text>
   <text x="52" y="340" class="desc">逐级归纳场次卡、阶段剧情线与卷纲</text>
 
@@ -93,7 +93,7 @@
   <text x="868" y="282" class="title">5. 增量日志与本地索引</text>
   <text x="868" y="304" class="desc">追加剧情图谱增量加密日志 (WAL)</text>
   <text x="868" y="322" class="desc">提取已知实体/章回锚点（改稿同步平移）</text>
-  <text x="868" y="340" class="desc">按页增量更新本地 BM25 索引</text>
+  <text x="868" y="340" class="desc">按页增量更新本地 BM25F 多字段索引</text>
 
   <path d="M 968 168 L 968 254" class="arrow-loop"/>
   <text x="978" y="204" class="tag">采纳正文</text>
