@@ -90,9 +90,9 @@ struct ProjectArchiveSection: View {
                     case .missing:
                         narrative = nil
                     case .corrupted:
-                        throw ArchiveError.corruptedDetail("《\(project.title)》的叙事账本已损坏，已中止导出以防静默丢数据。")
+                        throw ArchiveError.corruptedDetail(isFull: false, detail: "《\(project.title)》的叙事账本已损坏，已中止导出以防静默丢数据。")
                     case .keyUnavailable:
-                        throw ArchiveError.corruptedDetail("设备密钥暂不可用，无法读取《\(project.title)》的叙事账本。")
+                        throw ArchiveError.corruptedDetail(isFull: false, detail: "设备密钥暂不可用，无法读取《\(project.title)》的叙事账本。")
                     }
                     let backup = Archive.ProjectBackup(
                         project: project,
@@ -211,9 +211,9 @@ struct FullArchiveSection: View {
             case .missing:
                 narrative = nil
             case .corrupted:
-                throw ArchiveError.corruptedDetail("《\(project.title)》的叙事账本已损坏，已中止导出以防静默丢数据。")
+                throw ArchiveError.corruptedDetail(isFull: true, detail: "《\(project.title)》的叙事账本已损坏，已中止导出以防静默丢数据。")
             case .keyUnavailable:
-                throw ArchiveError.corruptedDetail("设备密钥暂不可用，无法读取《\(project.title)》的叙事账本。")
+                throw ArchiveError.corruptedDetail(isFull: true, detail: "设备密钥暂不可用，无法读取《\(project.title)》的叙事账本。")
             }
             return Archive.ProjectBackup(
                 project: project,

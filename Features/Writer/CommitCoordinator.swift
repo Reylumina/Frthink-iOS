@@ -78,6 +78,7 @@ enum CommitCoordinator {
 
         let pageSize = max(1, FileStore.bodyPageSize)
         let safeOffset = max(0, insertionUTF16Offset)
+        let insertedUTF16Length = (text as NSString).length
         let totalUTF16Length = session.manuscriptUTF16Length
         let startPage = min(
             max(0, safeOffset / pageSize),
