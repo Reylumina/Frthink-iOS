@@ -49,15 +49,15 @@
 
 ## 4. 模型服务商
 
-支持配置多个服务商实例，并可为「翻译」与「世界更新」分别指定独立模型：
+支持配置多个服务商实例，并可为「翻译」与「世界更新」分别指定独立模型；思考档位按服务商协议与 `/models` 下发的模型能力自动匹配，后台结构化任务自动禁用思考：
 
 | 服务商 | 接口协议 | 说明 |
 |---|---|---|
-| DeepSeek | Chat Completions / Anthropic Messages | 思维链分流与缓存命中统计 |
+| DeepSeek | Chat Completions | 思维链分流（`low` / `high` / `max`）与缓存命中统计 |
 | Claude | Anthropic Messages (`/v1/messages`) | Adaptive Thinking（`output_config.effort`）与双缓存断点 |
-| Gemini | Gemini REST (`/v1beta`) | 思考档位与显式/隐式缓存 |
-| OpenRouter | Chat Completions | 统一推理参数与多模型路由 |
-| 自定义服务商 | Chat Completions / Responses / Anthropic Messages | 内置 OpenCode Go、Command Code、OpenDesign 等兼容端点预设，支持本地回环免 Key 服务 |
+| Gemini | Gemini REST (`/v1beta`) | `thinkingConfig.thinkingLevel` 与显式/隐式缓存 |
+| OpenRouter | Chat Completions | 统一 `reasoning` 参数路由与 `/models` 推理能力自动识别 |
+| 自定义服务商 | Chat Completions / Responses / Anthropic Messages | 内置 OpenAI、Kimi、智谱 Z.ai、通义千问、MiniMax、腾讯混元、Grok、Ollama Cloud、OpenCode Go、Command Code、OpenDesign 等端点预设，支持本地回环免 Key 服务 |
 
 ---
 
