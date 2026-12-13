@@ -6,7 +6,7 @@ extension SelfCheck {
     static func runContextEngineChecks() {
         // 统一叙事编排、语域门控、因果截断与架构回归断言
         check("writer.orchestratorAndRegressions") {
-            var ws = NarrativeState(projectID: "book-state")
+            var ws = NarrativeState()
             ws.applyLedgerDelta(
                 PlotNodeDelta(
                     entityPageUpserts: [
@@ -14,22 +14,22 @@ extension SelfCheck {
                         EntityPage(id: "c_off", kind: .character, name: "远方配角", identity: "闲人"),
                     ],
                     factEvents: [
-                        FactEvent(
+                        WorldFactEvent(
                             id: "f_loc",
                             entityID: "c_lin",
                             attribute: "location",
                             value: "客栈二楼",
-                            authority: .canonProseQuote,
-                            sourceNodeID: ws.storyGraph.headNodeID
+                            nodeID: ws.storyGraph.headNodeID,
+                            authority: .canonProseQuote
                         ),
                     ],
                     threadEvents: [
-                        ThreadEvent(
-                            id: "th_seal",
+                        ProspectiveThreadEvent(
+                            threadID: "th_seal",
+                            kind: .plant,
                             goal: "半枚印章",
                             activationCue: "揭开印章所属势力",
-                            targetState: .ready,
-                            sourceNodeID: ws.storyGraph.headNodeID
+                            nodeID: ws.storyGraph.headNodeID
                         ),
                     ]
                 ),

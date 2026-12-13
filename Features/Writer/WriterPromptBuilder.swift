@@ -82,7 +82,7 @@ enum WriterPromptBuilder {
         checkpoint: () throws -> Void
     ) rethrows -> WriterPreparedPrompt {
         try checkpoint()
-        let workspace = snapshot.narrativeState ?? NarrativeState(projectID: snapshot.projectID)
+        let workspace = snapshot.narrativeState ?? NarrativeState()
         return try buildWithNarrativeOrchestrator(
             snapshot,
             workspace: workspace,

@@ -640,11 +640,7 @@ extension SelfCheck {
 
             let androidData = try ArchiveFixture.androidFullBackup()
             let openedAndroid = try Archive.openAny(androidData)
-            let androidBackups: [Archive.ProjectBackup]
-            switch openedAndroid {
-            case .full(let full): androidBackups = full.projects
-            case .project(let list): androidBackups = list
-            }
+            let androidBackups = openedAndroid.projects
             let androidImported = try Archive.restore(
                 androidBackups,
                 into: files,

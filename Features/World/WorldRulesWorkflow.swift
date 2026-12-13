@@ -62,9 +62,9 @@ enum WorldRulesWorkflow {
         let workspace = session.ensureNarrativeState(
             settingsCorpusLibraries: store.settings.corpusLibraries
         )
-        let activeDirectives = workspace.currentState().directiveLedger.activeDirectives
+        let activeDirectives = workspace.currentState().directiveLedger.activeDirectives()
         let existingRulesLog = activeDirectives
-            .map { $0.verbatimText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0.verbatimRule.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         let messages = PromptComposer.longTermRulesMessages(
@@ -148,8 +148,8 @@ enum WorldRulesWorkflow {
                 session.ensureNarrativeState(settingsCorpusLibraries: store.settings.corpusLibraries)
                     .currentState()
                     .directiveLedger
-                    .activeDirectives
-                    .map { $0.verbatimText.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .activeDirectives()
+                    .map { $0.verbatimRule.trimmingCharacters(in: .whitespacesAndNewlines) }
             )
             let newLines = text
                 .components(separatedBy: .newlines)
@@ -160,19 +160,14 @@ enum WorldRulesWorkflow {
                 }
                 .filter { $0.count >= 4 && !existingSet.contains($0) }
             if !newLines.isEmpty {
-                let directiveDeltas = newLines.map { line in
-                    AuthorDirectiveDelta(
-                        action: .add,
-                        directive: AuthorDirective(
-                            scope: .global,
-                            verbatimText: line,
-                            priority: .hard,
-                            sourceTurnID: "long_term_rules_sync"
-                        )
+                let directiveAdds = newLines.map { line in
+                    AuthorDirective(
+                        verbatimRule: line,
+                        scope: .global
                     )
                 }
                 _ = try? session.commitNarrativeDelta(
-                    PlotNodeDelta(directiveDeltas: directiveDeltas),
+                    PlotNodeDelta(directiveAdds: directiveAdds),
                     summary: "整理长期规则",
                     settingsCorpusLibraries: store.settings.corpusLibraries
                 )
