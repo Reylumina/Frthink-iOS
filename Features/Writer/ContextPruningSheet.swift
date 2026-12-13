@@ -114,7 +114,7 @@ struct MessagePruneSummarySheet: View {
                     stream: false,
                     temperature: 0.2,
                     maxTokens: 256,
-                    thinking: false,
+                    thinkingIntent: .disabled,
                     failOnLength: false
                 )
                 let raw = try await client.complete(request)

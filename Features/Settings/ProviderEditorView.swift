@@ -72,6 +72,7 @@ struct ProviderEditorView: View {
                     currentModel: draft.resolvedModel
                 ) { picked in
                     draft.model = picked
+                    draft.thinkingLevel = draft.effectiveThinkingLevel
                 }
             }
             .alert(
@@ -132,6 +133,7 @@ struct ProviderEditorView: View {
                 }
                 models = []
                 keyInput = ""
+                draft.thinkingLevel = draft.effectiveThinkingLevel
             }
         )
     }
@@ -139,7 +141,10 @@ struct ProviderEditorView: View {
     private var wireProtocolBinding: Binding<OpenAIWireProtocol> {
         Binding(
             get: { draft.effectiveWireProtocol },
-            set: { draft.applyWireProtocol($0) }
+            set: {
+                draft.applyWireProtocol($0)
+                draft.thinkingLevel = draft.effectiveThinkingLevel
+            }
         )
     }
 
@@ -223,16 +228,27 @@ struct ProviderEditorView: View {
     // MARK: - 生成
 
     private var generationSection: some View {
-        Section {
+        let capability = draft.thinkingCapability
+        return Section {
             Toggle("启用此服务商", isOn: $draft.enabled)
             Toggle("流式输出", isOn: $draft.stream)
 
-            Picker("思考档位", selection: thinkingBinding) {
-                ForEach(ThinkingLevel.allCases) { level in
-                    Text(level.displayName).tag(level)
+            if capability.isSupported {
+                Picker("思考档位", selection: thinkingBinding) {
+                    ForEach(capability.selectableLevels) { level in
+                        Text(capability.label(for: level)).tag(level)
+                    }
                 }
+                .pickerStyle(.menu)
+            } else {
+                AppValueRow(title: "思考档位", value: "不支持")
             }
-            .pickerStyle(.menu)
+
+            if let footnote = capability.footnote {
+                Text(footnote)
+                    .font(Theme.metadata)
+                    .foregroundStyle(.secondary)
+            }
 
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack {
@@ -260,8 +276,7 @@ struct ProviderEditorView: View {
         Binding(
             get: { draft.effectiveThinkingLevel },
             set: { level in
-                draft.thinkingLevel = level
-                draft.thinking = level != .off
+                draft.thinkingLevel = draft.thinkingCapability.normalize(level)
             }
         )
     }
@@ -429,6 +444,7 @@ struct ProviderEditorView: View {
                        let first = list.first {
                         draft.model = first
                     }
+                    draft.thinkingLevel = draft.effectiveThinkingLevel
                     statusText = "读取到 \(list.count) 个模型"
                     statusKind = .success
                     showingModelPicker = true

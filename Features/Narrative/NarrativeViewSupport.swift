@@ -122,7 +122,7 @@ enum NarrativeViewSupport {
                 stream: false,
                 temperature: 0.2,
                 maxTokens: max(provider.maxTokens, 2_048),
-                thinking: false,
+                thinkingIntent: .disabled,
                 failOnLength: true
             )
             let raw = try await client.complete(request)

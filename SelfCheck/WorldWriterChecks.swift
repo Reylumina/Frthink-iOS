@@ -572,8 +572,7 @@ extension SelfCheck {
                 omitThinking: true
             )
             let firstData = req.jsonBody(
-                style: ProviderSetting(kind: .deepseek, model: "deepseek-chat").requestStyle,
-                providerLevel: .high
+                provider: ProviderSetting(kind: .deepseek, model: "deepseek-chat", thinkingLevel: .high)
             )
             let firstObj = (try? JSONSerialization.jsonObject(with: firstData)) as? [String: Any] ?? [:]
             try expect(firstObj["thinking"] == nil, "首次工具调用不应发送 thinking")
@@ -584,8 +583,7 @@ extension SelfCheck {
             req.omitThinking = false
             req.forceThinkingDisabledLiteral = true
             let retryData = req.jsonBody(
-                style: ProviderSetting(kind: .openAICompatible, model: "m").requestStyle,
-                providerLevel: .high
+                provider: ProviderSetting(kind: .openAICompatible, model: "m", thinkingLevel: .high)
             )
             let retryObj = (try? JSONSerialization.jsonObject(with: retryData)) as? [String: Any] ?? [:]
             let thinking = retryObj["thinking"] as? [String: String]

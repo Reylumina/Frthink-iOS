@@ -285,7 +285,7 @@ enum ManuscriptSyncEngine {
                 stream: false,
                 temperature: CommitCoordinator.deltaExtractionTemperature,
                 maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
-                thinking: false,
+                thinkingIntent: .disabled,
                 failOnLength: true
             )
             let rawStage1 = try await completeWithBackoff(client: client, request: stage1Request)
@@ -358,7 +358,7 @@ enum ManuscriptSyncEngine {
                 stream: false,
                 temperature: CommitCoordinator.deltaExtractionTemperature,
                 maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
-                thinking: false,
+                thinkingIntent: .disabled,
                 failOnLength: true
             )
             let rawStage2 = try await completeWithBackoff(client: client, request: stage2Request)
@@ -588,7 +588,7 @@ enum ManuscriptSyncEngine {
                 stream: false,
                 temperature: NarrativeConfig.Sync.dedupeTemperature,
                 maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.dedupeMaxTokens),
-                thinking: false,
+                thinkingIntent: .disabled,
                 failOnLength: true
             )
             let raw: String
@@ -701,7 +701,7 @@ enum ManuscriptSyncEngine {
             stream: false,
             temperature: NarrativeConfig.Sync.dedupeTemperature,
             maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
-            thinking: false,
+            thinkingIntent: .disabled,
             failOnLength: true
         )
         let nodeID = "consolidate_\(UUID().uuidString)"

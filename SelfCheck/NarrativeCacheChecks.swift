@@ -518,8 +518,7 @@ extension SelfCheck {
                 tools: NarrativeReadTools.definitions
             )
             let bodyData = request.jsonBody(
-                style: ProviderSetting(kind: .deepseek, model: "deepseek-reasoner").requestStyle,
-                providerLevel: .high
+                provider: ProviderSetting(kind: .deepseek, model: "deepseek-reasoner", thinkingLevel: .high)
             )
             let json = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
             let msgs = (json?["messages"] as? [[String: Any]]) ?? []

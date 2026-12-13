@@ -361,7 +361,10 @@ extension SelfCheck {
                 tools: NarrativeReadTools.definitions
             )
 
-            let anthropicData = AnthropicClient.requestBody(for: toolReq, providerLevel: .high)
+            let anthropicData = AnthropicClient.requestBody(
+                for: toolReq,
+                provider: ProviderSetting(kind: .anthropic, model: "claude-opus-5-5", thinkingLevel: .high)
+            )
             let anthropicJSON = (try? JSONSerialization.jsonObject(with: anthropicData)) as? [String: Any]
             let anthropicMessages = (anthropicJSON?["messages"] as? [[String: Any]]) ?? []
             let anthropicTools = (anthropicJSON?["tools"] as? [[String: Any]]) ?? []
@@ -380,7 +383,10 @@ extension SelfCheck {
                 "Anthropic 请求体必须准确序列化 tool_use 与 tool_result 轮次"
             )
 
-            let geminiData = GeminiClient.requestBody(for: toolReq, providerLevel: .high)
+            let geminiData = GeminiClient.requestBody(
+                for: toolReq,
+                provider: ProviderSetting(kind: .gemini, model: "gemini-4-carbon", thinkingLevel: .high)
+            )
             let geminiJSON = (try? JSONSerialization.jsonObject(with: geminiData)) as? [String: Any]
             let geminiContents = (geminiJSON?["contents"] as? [[String: Any]]) ?? []
             let geminiTools = (geminiJSON?["tools"] as? [[String: Any]]) ?? []

@@ -29,51 +29,35 @@ final class AnthropicClient: LLMClient {
 
     // MARK: - URL 与请求头
 
-    private func endpoint(_ v1Subpath: String, base: String? = nil) throws -> URL {
-        var b = (base ?? baseURL).trimmingCharacters(in: .whitespacesAndNewlines)
-        while b.hasSuffix("/") { b.removeLast() }
-        guard !b.isEmpty else { throw LLMError.badURL(baseURL) }
-        let path = b.hasSuffix("/v1") ? v1Subpath : "/v1" + v1Subpath
-        guard let url = URL(string: b + path) else {
-            throw LLMError.badURL(b + path)
-        }
-        return url
-    }
-
     private func makeRequest(
         v1Subpath: String,
         base: String? = nil,
         body: Data?,
-        accept: String = "application/json"
+        accept: String = "application/json",
+        attemptId: String? = nil
     ) throws -> URLRequest {
-        var request = URLRequest(url: try endpoint(v1Subpath, base: base))
-        request.httpMethod = body == nil ? "GET" : "POST"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let style = provider.requestStyle
-        if !apiKey.isEmpty {
-            switch style.messagesAuth {
-            case .xApiKey:
-                request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-            case .bearer:
-                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            }
+        let url = try LLMHTTPTransport.endpointURL(
+            base: base ?? baseURL,
+            path: v1Subpath,
+            versionPrefix: "/v1"
+        )
+        let authHeader: (String, String)?
+        if apiKey.isEmpty {
+            authHeader = nil
+        } else if provider.requestStyle.messagesAuth == .bearer {
+            authHeader = ("Authorization", "Bearer \(apiKey)")
+        } else {
+            authHeader = ("x-api-key", apiKey)
         }
-        request.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(accept, forHTTPHeaderField: "Accept")
-        if let header = style.sessionHeader {
-            request.setValue(
-                ProviderSession.identifier(for: provider.id),
-                forHTTPHeaderField: header
-            )
-        } else if style.sendsSessionAffinity {
-            request.setValue(
-                ProviderSession.identifier(for: provider.id),
-                forHTTPHeaderField: "X-Session-Affinity"
-            )
-        }
-        request.httpBody = body
-        return request
+        return LLMHTTPTransport.makeRequest(
+            url: url,
+            body: body,
+            accept: accept,
+            attemptId: attemptId,
+            authHeader: authHeader,
+            extraHeaders: ["anthropic-version": Self.apiVersion],
+            provider: provider
+        )
     }
 
     // MARK: - 请求体组装
@@ -81,7 +65,7 @@ final class AnthropicClient: LLMClient {
     /// 将通用 `LLMRequest` 转换为 Anthropic `/v1/messages` 请求体。
     static func requestBody(
         for request: LLMRequest,
-        providerLevel: ThinkingLevel
+        provider: ProviderSetting
     ) -> Data {
         let systemText = request.messages
             .filter { $0.role == "system" }
@@ -246,15 +230,20 @@ final class AnthropicClient: LLMClient {
                 }
             }
         }
-        let forcesTool = !mappedTools.isEmpty
-            && !(request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-
         // Anthropic 不允许在强制 tool_choice 时开启 thinking。
-        // 新版 Messages API 统一采用 Adaptive Thinking + 顶层 output_config.effort。
-        let level = forcesTool ? .off : effectiveThinkingLevel(request: request, providerLevel: providerLevel)
-        if level != .off {
-            body["thinking"] = ["type": "adaptive"]
-            body["output_config"] = ["effort": level.rawValue]
+        let resolved = request.resolveThinking(for: provider)
+        if resolved.isEnabled {
+            switch resolved.wireFormat {
+            case .anthropicAdaptive:
+                body["thinking"] = ["type": "adaptive"]
+                body["output_config"] = ["effort": resolved.wireEffort]
+            case .anthropicEffortOnly:
+                body["output_config"] = ["effort": resolved.wireEffort]
+            case .anthropicEnabledToggle:
+                body["thinking"] = ["type": "enabled"]
+            default:
+                break
+            }
         }
         // anthropic-version 2026-10-21 起移除 temperature / top_p / top_k，不再发送。
 
@@ -311,33 +300,11 @@ final class AnthropicClient: LLMClient {
         return 0
     }
 
-    private static func effectiveThinkingLevel(
-        request: LLMRequest,
-        providerLevel: ThinkingLevel
-    ) -> ThinkingLevel {
-        if request.omitThinking || request.forceThinkingDisabledLiteral {
-            return .off
-        }
-        switch request.thinking {
-        case .some(false):
-            return .off
-        case .some(true):
-            return providerLevel.rank >= ThinkingLevel.high.rank ? providerLevel : .high
-        case .none:
-            return providerLevel
-        }
-    }
-
     // MARK: - 流式
 
     func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                await runStream(request, continuation: continuation)
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+        LLMHTTPTransport.makeStream { continuation in
+            await self.runStream(request, continuation: continuation)
         }
     }
 
@@ -350,7 +317,7 @@ final class AnthropicClient: LLMClient {
             req.stream = true
             let urlRequest = try makeRequest(
                 v1Subpath: "/messages",
-                body: Self.requestBody(for: req, providerLevel: provider.effectiveThinkingLevel),
+                body: Self.requestBody(for: req, provider: provider),
                 accept: "text/event-stream"
             )
             let bytes = try await LLMHTTPTransport.openBytes(urlRequest, session: session)
@@ -600,7 +567,7 @@ final class AnthropicClient: LLMClient {
         req.stream = false
         let urlRequest = try makeRequest(
             v1Subpath: "/messages",
-            body: Self.requestBody(for: req, providerLevel: provider.effectiveThinkingLevel)
+            body: Self.requestBody(for: req, provider: provider)
         )
         let data = try await performData(urlRequest)
         let decoded: MessageResponse
@@ -670,33 +637,15 @@ final class AnthropicClient: LLMClient {
             body: nil
         )
         let data = try await performData(urlRequest)
-        let decoded: ModelListResponse
-        do {
-            decoded = try JSONDecoder().decode(ModelListResponse.self, from: data)
-        } catch {
-            throw LLMError.decoding(error.localizedDescription)
-        }
-        return Array(Set((decoded.data ?? []).map(\.id))).sorted()
+        return try RemoteModelMetadataExtractor.parseOpenAIStyleModels(from: data, providerID: provider.id)
     }
 
     func testConnection() async throws {
-        let resolved = provider.resolvedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if resolved.isEmpty, provider.kind != .anthropic {
-            _ = try await listModels()
-            return
-        }
-        let model = resolved.isEmpty
-            ? (ModelCatalog.latest(for: .anthropic) ?? "claude-opus-5-5")
-            : resolved
-        let probe = LLMRequest(
-            model: model,
-            messages: [.user("hi")],
-            stream: false,
-            temperature: 0,
-            maxTokens: 16,
-            thinking: false
+        try await probeConnection(
+            provider: provider,
+            fallbackModel: provider.kind == .anthropic ? (ModelCatalog.latest(for: .anthropic) ?? "claude-opus-5-5") : nil,
+            maxTokens: 16
         )
-        _ = try await complete(probe)
     }
 
     private func performData(_ urlRequest: URLRequest) async throws -> Data {
@@ -766,11 +715,6 @@ final class AnthropicClient: LLMClient {
         let stop_reason: String?
         let usage: UsagePayload?
         let error: APIError?
-    }
-
-    private struct ModelListResponse: Decodable {
-        struct Model: Decodable { let id: String }
-        let data: [Model]?
     }
 }
 

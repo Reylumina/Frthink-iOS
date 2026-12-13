@@ -42,7 +42,7 @@ struct WorldRequestContext {
         provider: ProviderSetting,
         messages: [LLMMessage],
         failOnLength: Bool,
-        thinking: Bool? = nil
+        thinkingIntent: ThinkingIntent = .inherit
     ) -> LLMRequest {
         LLMRequest(
             model: provider.resolvedModel,
@@ -50,7 +50,7 @@ struct WorldRequestContext {
             stream: false,
             temperature: Self.structuredTaskTemperature,
             maxTokens: max(provider.maxTokens, 4_096),
-            thinking: thinking,
+            thinkingIntent: thinkingIntent,
             failOnLength: failOnLength
         )
     }
@@ -60,7 +60,7 @@ struct WorldRequestContext {
         _ messages: [LLMMessage],
         provider providerOverride: ProviderSetting? = nil,
         failOnLength: Bool = false,
-        thinking: Bool? = nil
+        thinkingIntent: ThinkingIntent = .inherit
     ) async throws -> String {
         let target = providerOverride ?? provider
         return try await client.complete(
@@ -68,7 +68,7 @@ struct WorldRequestContext {
                 provider: target,
                 messages: messages,
                 failOnLength: failOnLength,
-                thinking: thinking
+                thinkingIntent: thinkingIntent
             )
         )
     }

@@ -235,18 +235,6 @@ enum OpenAICompatiblePreset: String, Codable, CaseIterable, Identifiable, Hashab
         return .custom
     }
 
-    var defaultReasoningOffStyle: ReasoningOffStyle {
-        switch self {
-        case .qwen:
-            return .enableThinkingFalse
-        case .openAI, .grok, .openCodeGo:
-            return .reasoningEffortNone
-        // 智谱 GLM-5.3+ 与 Kimi K3+ 为内置思考架构，传 thinking.disabled 会报错，关闭时降档至 low。
-        case .zai, .kimi, .custom, .miniMax, .hunyuan, .ollamaCloud, .commandCode, .openDesign:
-            return .none
-        }
-    }
-
     /// 预设支持的底层协议矩阵，由端点表推导。
     var supportedWireProtocols: [OpenAIWireProtocol] {
         if self == .custom { return OpenAIWireProtocol.allCases }
@@ -334,35 +322,7 @@ enum ReasoningContextPolicy: String, Codable, CaseIterable, Identifiable, Hashab
     }
 }
 
-/// 「关闭思考」时向服务端声明禁用推理的字段策略。
-///
-/// 不提供给用户选择，按服务商与预设自动匹配（见 `effectiveReasoningOffStyle`）。
-enum ReasoningOffStyle: String, Codable, CaseIterable, Identifiable, Hashable {
-    /// 不发送推理字段；未知自定义端点的默认值。
-    case none
-    /// OpenAI / DeepSeek / OpenCode 网关：`reasoning_effort: "none"`。
-    case reasoningEffortNone
-    /// DeepSeek / 兼容网关：`thinking: {"type": "disabled"}`。
-    case thinkingDisabled
-    /// OpenAI 兼容 / OpenRouter 一族：`reasoning: {"enabled": false}`。
-    case reasoningDisabled
-    /// vLLM、Qwen 这类本地/自建服务：`enable_thinking: false`。
-    case enableThinkingFalse
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .none: return "不发送"
-        case .reasoningEffortNone: return "reasoning_effort = none"
-        case .thinkingDisabled: return "thinking.type = disabled"
-        case .reasoningDisabled: return "reasoning.enabled = false"
-        case .enableThinkingFalse: return "enable_thinking = false"
-        }
-    }
-}
-
-/// 单个供应方的配置。API Key 不进这个结构，单独存 Keychain。
+/// 供应方配置。API Key 单独存 Keychain。
 struct ProviderSetting: Identifiable, Codable, Hashable {
     var id: String
     var kind: ProviderKind
@@ -372,14 +332,17 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
     var maxTokens: Int
     var stream: Bool
     var enabled: Bool
-    /// 兼容用布尔开关（仅迁移回退用）。
-    var thinking: Bool?
-    /// 思考档位；nil 时回落到 `thinking`。
-    var thinkingLevel: ThinkingLevel?
+    /// 思考档位（按当前服务商与协议能力自动归一化）。
+    var thinkingLevel: ThinkingLevel
     /// 绑定的自定义服务商端点，nil 时按地址反推。
     var preset: OpenAICompatiblePreset?
     /// 自定义服务商使用的接口协议；nil 等同 `.chatCompletions`。
     var wireProtocol: OpenAIWireProtocol?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, baseURL, model, temperature, maxTokens, stream, enabled
+        case thinking, thinkingLevel, preset, wireProtocol
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -390,8 +353,7 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         maxTokens: Int = 30000,
         stream: Bool = true,
         enabled: Bool = true,
-        thinking: Bool? = nil,
-        thinkingLevel: ThinkingLevel? = nil,
+        thinkingLevel: ThinkingLevel = .off,
         preset: OpenAICompatiblePreset? = nil,
         wireProtocol: OpenAIWireProtocol? = nil
     ) {
@@ -406,7 +368,6 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.maxTokens = maxTokens
         self.stream = stream
         self.enabled = enabled
-        self.thinking = thinking
         self.thinkingLevel = thinkingLevel
         self.wireProtocol = wireProtocol
     }
@@ -438,8 +399,28 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         self.maxTokens = (try? c.decode(Int.self, forKey: .maxTokens)) ?? 30000
         self.stream = (try? c.decode(Bool.self, forKey: .stream)) ?? true
         self.enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
-        self.thinking = try? c.decodeIfPresent(Bool.self, forKey: .thinking)
-        self.thinkingLevel = try? c.decodeIfPresent(ThinkingLevel.self, forKey: .thinkingLevel)
+
+        if let level = try? c.decodeIfPresent(ThinkingLevel.self, forKey: .thinkingLevel) {
+            self.thinkingLevel = level
+        } else {
+            let legacyThinking = (try? c.decodeIfPresent(Bool.self, forKey: .thinking)) ?? false
+            self.thinkingLevel = legacyThinking ? .high : .off
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(baseURL, forKey: .baseURL)
+        try c.encode(model, forKey: .model)
+        try c.encode(temperature, forKey: .temperature)
+        try c.encode(maxTokens, forKey: .maxTokens)
+        try c.encode(stream, forKey: .stream)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(thinkingLevel, forKey: .thinkingLevel)
+        try c.encodeIfPresent(preset, forKey: .preset)
+        try c.encodeIfPresent(wireProtocol, forKey: .wireProtocol)
     }
 
     /// 解析当前生效的自定义服务商端点；非该类型返回 nil。
@@ -464,33 +445,9 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         return kind.displayName
     }
 
+    /// 规范化后的生效思考档位。
     var effectiveThinkingLevel: ThinkingLevel {
-        if let thinkingLevel { return thinkingLevel }
-        return thinking == true ? .high : .off
-    }
-
-    private static let inferredOffStyleRules: [(keywords: [String], style: ReasoningOffStyle)] = [
-        (["deepseek", "glm", "kimi", "moonshot"], .thinkingDisabled),
-        (["qwen"], .enableThinkingFalse),
-        (["gpt-", "grok"], .reasoningEffortNone),
-    ]
-
-    /// 关闭思考时发什么字段。
-    ///
-    /// 按服务商类型 → 具名预设 → 未知端点的模型名推断自动匹配。
-    var effectiveReasoningOffStyle: ReasoningOffStyle {
-        if kind == .deepseek { return .thinkingDisabled }
-        if kind == .openRouter { return .reasoningDisabled }
-        if let preset = resolvedPreset, preset != .custom {
-            return preset.defaultReasoningOffStyle
-        }
-        let lowerModel = resolvedModel.lowercased()
-        if let matched = Self.inferredOffStyleRules.first(where: { rule in
-            rule.keywords.contains(where: { lowerModel.contains($0) })
-        }) {
-            return matched.style
-        }
-        return .none
+        thinkingCapability.normalize(thinkingLevel)
     }
 
     var baseURLForDisplay: String {

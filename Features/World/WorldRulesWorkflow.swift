@@ -98,7 +98,7 @@ enum WorldRulesWorkflow {
                 messages,
                 provider: provider,
                 failOnLength: true,
-                thinking: false
+                thinkingIntent: .disabled
             )
         } catch let error as LLMError {
             if error.isLLMCancellation { throw CancellationError() }

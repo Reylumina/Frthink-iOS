@@ -113,33 +113,24 @@ final class GeminiClient: LLMClient {
         return b
     }
 
-    private func endpoint(_ v1betaSubpath: String) throws -> URL {
-        let base = Self.normalizedBaseURL(baseURL)
-        guard let url = URL(string: base + "/v1beta" + v1betaSubpath) else {
-            throw LLMError.badURL(base + "/v1beta" + v1betaSubpath)
-        }
-        return url
-    }
-
     private func makeRequest(
         v1betaSubpath: String,
         body: Data?,
         accept: String = "application/json",
         attemptId: String? = nil
     ) throws -> URLRequest {
-        var request = URLRequest(url: try endpoint(v1betaSubpath))
-        request.httpMethod = body == nil ? "GET" : "POST"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if !apiKey.isEmpty {
-            request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        }
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(accept, forHTTPHeaderField: "Accept")
-        if let attemptId, !attemptId.trimmingCharacters(in: .whitespaces).isEmpty {
-            request.setValue(attemptId, forHTTPHeaderField: "Idempotency-Key")
-        }
-        request.httpBody = body
-        return request
+        let url = try LLMHTTPTransport.endpointURL(
+            base: Self.normalizedBaseURL(baseURL),
+            path: v1betaSubpath,
+            versionPrefix: "/v1beta"
+        )
+        return LLMHTTPTransport.makeRequest(
+            url: url,
+            body: body,
+            accept: accept,
+            attemptId: attemptId,
+            authHeader: apiKey.isEmpty ? nil : ("x-goog-api-key", apiKey)
+        )
     }
 
     // MARK: - 请求体组装与显式缓存
@@ -168,7 +159,7 @@ final class GeminiClient: LLMClient {
 
     static func requestBody(
         for request: LLMRequest,
-        providerLevel: ThinkingLevel,
+        provider: ProviderSetting,
         cachedContentName: String? = nil
     ) -> Data {
         let systemText = systemPromptText(for: request)
@@ -246,22 +237,13 @@ final class GeminiClient: LLMClient {
             "maxOutputTokens": max(1, request.maxTokens),
         ]
 
-        let forcesTool = !(request.tools?.isEmpty ?? true)
-            && !(request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let level = forcesTool ? .off : effectiveThinkingLevel(request: request, providerLevel: providerLevel)
-        if level != .off {
-            let geminiLevel: String
-            switch level {
-            case .low: geminiLevel = "LOW"
-            case .medium: geminiLevel = "MEDIUM"
-            case .high, .xhigh, .max: geminiLevel = "HIGH"
-            case .off: geminiLevel = "MINIMAL"
-            }
+        let resolved = request.resolveThinking(for: provider)
+        if resolved.isEnabled {
             generationConfig["thinkingConfig"] = [
                 "includeThoughts": true,
-                "thinkingLevel": geminiLevel,
+                "thinkingLevel": resolved.geminiWireLevel,
             ]
-        } else if !request.omitThinking {
+        } else if !resolved.omitThinking {
             // Gemini 3/4 思考模型默认开启深度思考；显式关闭时发送 MINIMAL 避免后台任务白耗 token。
             generationConfig["thinkingConfig"] = [
                 "thinkingLevel": "MINIMAL",
@@ -369,31 +351,11 @@ final class GeminiClient: LLMClient {
         }
     }
 
-    private static func effectiveThinkingLevel(
-        request: LLMRequest,
-        providerLevel: ThinkingLevel
-    ) -> ThinkingLevel {
-        if request.omitThinking || request.forceThinkingDisabledLiteral {
-            return .off
-        }
-        switch request.thinking {
-        case false:
-            return .off
-        case true:
-            return providerLevel.rank >= ThinkingLevel.high.rank ? providerLevel : .high
-        case nil:
-            return providerLevel
-        }
-    }
-
     // MARK: - 流式
 
     func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                await runStream(request, continuation: continuation)
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        LLMHTTPTransport.makeStream { continuation in
+            await self.runStream(request, continuation: continuation)
         }
     }
 
@@ -411,7 +373,7 @@ final class GeminiClient: LLMClient {
                     v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
                     body: Self.requestBody(
                         for: req,
-                        providerLevel: provider.effectiveThinkingLevel,
+                        provider: provider,
                         cachedContentName: explicitCache?.name
                     ),
                     accept: "text/event-stream",
@@ -428,7 +390,7 @@ final class GeminiClient: LLMClient {
                         v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
                         body: Self.requestBody(
                             for: req,
-                            providerLevel: provider.effectiveThinkingLevel
+                            provider: provider
                         ),
                         accept: "text/event-stream",
                         attemptId: req.attemptId
@@ -646,7 +608,7 @@ final class GeminiClient: LLMClient {
                 v1betaSubpath: "/models/\(encodedModel):generateContent",
                 body: Self.requestBody(
                     for: req,
-                    providerLevel: provider.effectiveThinkingLevel,
+                    provider: provider,
                     cachedContentName: explicitCache?.name
                 )
             )
@@ -658,7 +620,7 @@ final class GeminiClient: LLMClient {
                 Self.cacheRegistry.remove(key: explicitCache.key)
                 let fallbackRequest = try makeRequest(
                     v1betaSubpath: "/models/\(encodedModel):generateContent",
-                    body: Self.requestBody(for: req, providerLevel: provider.effectiveThinkingLevel)
+                    body: Self.requestBody(for: req, provider: provider)
                 )
                 data = try await performData(fallbackRequest)
             } else {
@@ -723,34 +685,15 @@ final class GeminiClient: LLMClient {
     func listModels() async throws -> [String] {
         let urlRequest = try makeRequest(v1betaSubpath: "/models", body: nil)
         let data = try await performData(urlRequest)
-        let decoded: ModelListResponse
-        do {
-            decoded = try JSONDecoder().decode(ModelListResponse.self, from: data)
-        } catch {
-            throw LLMError.decoding(error.localizedDescription)
-        }
-        let ids = (decoded.models ?? []).compactMap { model -> String? in
-            let raw = model.name.hasPrefix("models/")
-                ? String(model.name.dropFirst("models/".count))
-                : model.name
-            return raw.isEmpty ? nil : raw
-        }
-        return Array(Set(ids)).sorted()
+        return try RemoteModelMetadataExtractor.parseGeminiModels(from: data, providerID: provider.id)
     }
 
     func testConnection() async throws {
-        let model = provider.model.trimmingCharacters(in: .whitespaces).isEmpty
-            ? (ModelCatalog.latest(for: .gemini) ?? "gemini-4-carbon")
-            : provider.model.trimmingCharacters(in: .whitespaces)
-        let probe = LLMRequest(
-            model: model,
-            messages: [.user("ping")],
-            stream: false,
-            temperature: 0,
-            maxTokens: 256,
-            thinking: false
+        try await probeConnection(
+            provider: provider,
+            fallbackModel: ModelCatalog.latest(for: .gemini) ?? "gemini-4-carbon",
+            maxTokens: 256
         )
-        _ = try await sendGenerateContent(probe)
     }
 
     private func performData(_ urlRequest: URLRequest) async throws -> Data {
@@ -808,14 +751,6 @@ final class GeminiClient: LLMClient {
             let message: String?
             let status: String?
             var detail: String { message ?? status ?? "未知 Gemini 错误" }
-        }
-    }
-
-    private struct ModelListResponse: Decodable {
-        let models: [ModelItem]?
-
-        struct ModelItem: Decodable {
-            let name: String
         }
     }
 }

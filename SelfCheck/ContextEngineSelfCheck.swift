@@ -204,7 +204,7 @@ extension SelfCheck {
                     temperature: 0.7,
                     maxTokens: 2048
                 ),
-                providerLevel: .high
+                provider: ProviderSetting(kind: .gemini, model: "gemini-4-carbon", thinkingLevel: .high)
             )
             let geminiJSON = String(data: geminiBody, encoding: .utf8) ?? ""
             try expect(

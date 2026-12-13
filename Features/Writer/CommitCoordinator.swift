@@ -524,7 +524,7 @@ enum CommitCoordinator {
             stream: false,
             temperature: deltaExtractionTemperature,
             maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
-            thinking: false,
+            thinkingIntent: .disabled,
             failOnLength: true
         )
 
@@ -662,7 +662,7 @@ enum CommitCoordinator {
             stream: false,
             temperature: deltaExtractionTemperature,
             maxTokens: min(max(provider.maxTokens, 512), 1_024),
-            thinking: false,
+            thinkingIntent: .disabled,
             failOnLength: false
         )
         if let raw = try? await client.complete(request) {

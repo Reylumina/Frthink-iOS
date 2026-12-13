@@ -64,8 +64,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
 
     static func requestBody(
         for request: LLMRequest,
-        providerLevel: ThinkingLevel,
-        style: ProviderRequestStyle
+        provider: ProviderSetting
     ) -> Data {
         let systemParts = request.messages
             .filter { $0.role == "system" }
@@ -113,10 +112,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             ])
         }
 
-        let effectiveLevel = resolvedThinkingLevel(
-            request: request,
-            providerLevel: providerLevel
-        )
+        let resolved = request.resolveThinking(for: provider)
 
         var body: [String: Any] = [
             "model": request.model,
@@ -130,16 +126,15 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             body["instructions"] = systemParts.joined(separator: "\n\n")
         }
 
-        if effectiveLevel != .off {
-            let effort = style.wireEffort(for: effectiveLevel)
+        if resolved.isEnabled {
             body["reasoning"] = [
-                "effort": effort,
+                "effort": resolved.wireEffort,
                 "summary": "auto",
             ]
         } else {
-            // Responses API 推理模型在开启 reasoning 时拒绝 temperature；关闭推理时正常透传。
             body["temperature"] = request.temperature
-            if !request.omitThinking, style.offStyle == .reasoningEffortNone {
+            if !resolved.omitThinking,
+               case .openAIResponses = resolved.wireFormat {
                 body["reasoning"] = ["effort": "none"]
             }
         }
@@ -175,23 +170,6 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
-    private static func resolvedThinkingLevel(
-        request: LLMRequest,
-        providerLevel: ThinkingLevel
-    ) -> ThinkingLevel {
-        if request.omitThinking || request.forceThinkingDisabledLiteral {
-            return .off
-        }
-        switch request.thinking {
-        case false:
-            return .off
-        case true:
-            return providerLevel.rank >= ThinkingLevel.high.rank ? providerLevel : .high
-        case nil:
-            return providerLevel
-        }
-    }
-
     private func makeRequest(
         path: String,
         base: String? = nil,
@@ -201,44 +179,23 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         attemptId: String? = nil
     ) throws -> URLRequest {
         let url = try Self.endpointURL(baseURL: base ?? baseURL, path: path)
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.timeoutInterval = 180
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        let style = provider.requestStyle
-        if !apiKey.isEmpty {
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        req.setValue(accept, forHTTPHeaderField: "Accept")
-        if let header = style.sessionHeader {
-            req.setValue(
-                ProviderSession.identifier(for: provider.id),
-                forHTTPHeaderField: header
-            )
-        } else if style.sendsSessionAffinity {
-            req.setValue(
-                ProviderSession.identifier(for: provider.id),
-                forHTTPHeaderField: "X-Session-Affinity"
-            )
-        }
-        if let body {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-        }
-        if let attemptId, !attemptId.isEmpty {
-            req.setValue(attemptId, forHTTPHeaderField: "Idempotency-Key")
-        }
-        return req
+        return LLMHTTPTransport.makeRequest(
+            url: url,
+            method: method,
+            body: body,
+            accept: accept,
+            attemptId: attemptId,
+            authHeader: apiKey.isEmpty ? nil : ("Authorization", "Bearer \(apiKey)"),
+            provider: provider,
+            timeoutInterval: 180
+        )
     }
 
     // MARK: - 流式
 
     func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                await runStream(request, continuation: continuation)
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        LLMHTTPTransport.makeStream { continuation in
+            await self.runStream(request, continuation: continuation)
         }
     }
 
@@ -249,11 +206,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         await LLMHTTPTransport.runStream(continuation: continuation) {
             var req = request
             req.stream = true
-            let body = Self.requestBody(
-                for: req,
-                providerLevel: provider.effectiveThinkingLevel,
-                style: provider.requestStyle
-            )
+            let body = Self.requestBody(for: req, provider: provider)
             let urlRequest = try makeRequest(
                 path: "/responses",
                 body: body,
@@ -487,11 +440,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
     private func performComplete(_ request: LLMRequest) async throws -> CompletedResponse {
         var req = request
         req.stream = false
-        let body = Self.requestBody(
-            for: req,
-            providerLevel: provider.effectiveThinkingLevel,
-            style: provider.requestStyle
-        )
+        let body = Self.requestBody(for: req, provider: provider)
         let urlRequest = try makeRequest(
             path: "/responses",
             body: body,
@@ -596,28 +545,11 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             method: "GET"
         )
         let (data, _) = try await LLMHTTPTransport.performData(urlRequest, session: session)
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = root["data"] as? [[String: Any]] else {
-            throw LLMError.decoding("无法解析模型列表")
-        }
-        return list.compactMap { $0["id"] as? String }.sorted()
+        return try RemoteModelMetadataExtractor.parseOpenAIStyleModels(from: data, providerID: provider.id)
     }
 
     func testConnection() async throws {
-        let model = provider.resolvedModel
-        if model.isEmpty {
-            _ = try await listModels()
-            return
-        }
-        let probe = LLMRequest(
-            model: model,
-            messages: [.user("ping")],
-            stream: false,
-            temperature: 0,
-            maxTokens: 16,
-            thinking: false
-        )
-        _ = try await performComplete(probe)
+        try await probeConnection(provider: provider, maxTokens: 16)
     }
 
     private static func extractErrorDetail(from object: [String: Any]) -> String {

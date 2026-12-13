@@ -216,7 +216,7 @@ struct ManuscriptRewriteSheet: View {
                     stream: true,
                     temperature: provider.temperature,
                     maxTokens: max(1_024, min(provider.maxTokens, 8_192)),
-                    thinking: false
+                    thinkingIntent: .disabled
                 )
 
                 if store.settings.streamByDefault && provider.stream {

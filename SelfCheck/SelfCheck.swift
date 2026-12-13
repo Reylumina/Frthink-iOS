@@ -113,7 +113,7 @@ enum SelfCheck {
                 stream: true,
                 temperature: 0.7,
                 maxTokens: 1024,
-                thinking: true
+                thinkingIntent: .atLeast(.high)
             )
             let reported = LLMTokenUsage.resolveTotal(
                 reportedPrompt: 320,

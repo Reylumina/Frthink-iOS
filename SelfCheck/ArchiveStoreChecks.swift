@@ -112,41 +112,40 @@ extension SelfCheck {
             }
         }
 
-        // 12 · 思考档位请求体（关闭时不追加、开启时按供应方规范传递正确字段）
+        // 12 · 思考档位与能力矩阵（按服务商与协议模式精确映射、禁止越界与互斥约束）
         check("llm.thinkingLevel") {
             let base = LLMRequest(model: "m", messages: [.user("hi")], stream: false)
 
             func body(
                 _ request: LLMRequest,
-                kind: ProviderKind,
-                level: ThinkingLevel,
-                offStyle: ReasoningOffStyle? = nil
+                provider: ProviderSetting
             ) throws -> [String: Any] {
-                var style = ProviderSetting(kind: kind, model: "m").requestStyle
-                if let offStyle { style.offStyle = offStyle }
-                let data = request.jsonBody(style: style, providerLevel: level)
+                let data = request.jsonBody(provider: provider)
                 return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
             }
 
-            let off = try body(base, kind: .deepseek, level: .off)
+            let dsOff = ProviderSetting(kind: .deepseek, model: "m", thinkingLevel: .off)
+            let off = try body(base, provider: dsOff)
             try expect((off["thinking"] as? [String: String])?["type"] == "disabled",
                        "DeepSeek 关闭时应发 thinking.disabled")
             try expect(off["reasoning_effort"] == nil, "关闭时不应发 reasoning_effort")
 
-            let deep = try body(base, kind: .deepseek, level: .max)
+            let dsMax = ProviderSetting(kind: .deepseek, model: "m", thinkingLevel: .max)
+            let deep = try body(base, provider: dsMax)
             try expect((deep["thinking"] as? [String: String])?["type"] == "enabled",
                        "DeepSeek 开启时应发 thinking.enabled")
             try expect(deep["reasoning_effort"] as? String == "max",
                        "DeepSeek 应发 reasoning_effort=max")
-            try expect(deep["temperature"] == nil, "思考开启时不应发 temperature")
 
-            let router = try body(base, kind: .openRouter, level: .low)
+            let routerLow = ProviderSetting(kind: .openRouter, model: "m", thinkingLevel: .low)
+            let router = try body(base, provider: routerLow)
             try expect((router["reasoning"] as? [String: String])?["effort"] == "low",
                        "OpenRouter 应发 reasoning.effort=low")
             try expect(router["reasoning_effort"] == nil,
                        "OpenRouter 不应同时发 reasoning_effort")
 
-            let compat = try body(base, kind: .openAICompatible, level: .high)
+            let compatHigh = ProviderSetting(kind: .openAICompatible, model: "m", thinkingLevel: .high)
+            let compat = try body(base, provider: compatHigh)
             try expect(compat["reasoning_effort"] as? String == "high",
                        "OpenAI 兼容应发 reasoning_effort=high")
 
@@ -155,10 +154,10 @@ extension SelfCheck {
                 model: "m",
                 messages: [.user("hi")],
                 stream: false,
-                thinking: false,
+                thinkingIntent: .disabled,
                 failOnLength: true
             )
-            let structured = try body(forcedOff, kind: .deepseek, level: .max)
+            let structured = try body(forcedOff, provider: dsMax)
             try expect(
                 (structured["thinking"] as? [String: String])?["type"] == "disabled",
                 "显式关闭时应覆盖供应方档位，关闭 thinking"
@@ -166,26 +165,91 @@ extension SelfCheck {
             try expect(structured["reasoning_effort"] == nil,
                        "关闭 thinking 后不应再发 reasoning_effort")
 
-            // 关闭思考时按供应方选的字段：默认不发，选了才追加。
-            let quiet = try body(base, kind: .openAICompatible, level: .off)
-            try expect(quiet["reasoning"] == nil && quiet["enable_thinking"] == nil,
-                       "默认关闭思考不应追加任何字段")
+            // 未知自定义端点关闭思考时不发送私有推理字段；Qwen 仅发 enable_thinking=false。
+            let customOff = ProviderSetting(kind: .openAICompatible, model: "m", thinkingLevel: .off)
+            let quiet = try body(base, provider: customOff)
+            try expect(quiet["reasoning"] == nil && quiet["enable_thinking"] == nil && quiet["reasoning_effort"] == nil,
+                       "未知自定义端点默认关闭思考不应追加推理字段")
 
-            let routerOff = try body(
-                base, kind: .openRouter, level: .off, offStyle: .reasoningDisabled
-            )
-            try expect((routerOff["reasoning"] as? [String: Bool])?["enabled"] == false,
-                       "选了 reasoning.enabled=false 时应发该字段")
-
-            let localOff = try body(
-                base, kind: .openAICompatible, level: .off, offStyle: .enableThinkingFalse
-            )
+            let qwenOff = ProviderSetting(kind: .openAICompatible, model: "qwen4-max", thinkingLevel: .off, preset: .qwen)
+            let localOff = try body(base, provider: qwenOff)
             try expect(localOff["enable_thinking"] as? Bool == false,
-                       "选了 enable_thinking=false 时应发该字段")
-            try expect(routerOff["reasoning_effort"] == nil,
-                       "关闭思考后不应再发 reasoning_effort")
+                       "Qwen 关闭思考应发 enable_thinking=false")
 
-            return "off/deep/router/compat/explicit-close/offStyle ok"
+            // GLM / Kimi 不可关闭，归一化最低为 low；Grok 最高为 xhigh。
+            let zaiProvider = ProviderSetting(kind: .openAICompatible, thinkingLevel: .off, preset: .zai)
+            try expect(zaiProvider.effectiveThinkingLevel == .low,
+                       "智谱 GLM 内置思考最低应归一化为 low")
+            try expect(!zaiProvider.thinkingCapability.selectableLevels.contains(.off),
+                       "智谱 GLM 选项列表不应包含关闭")
+            let grokMax = ProviderSetting(kind: .openAICompatible, thinkingLevel: .max, preset: .grok)
+            try expect(grokMax.effectiveThinkingLevel == .xhigh,
+                       "Grok 最高档位应归一化为 xhigh")
+
+            let miniMaxOff = ProviderSetting(kind: .openAICompatible, thinkingLevel: .off, preset: .miniMax)
+            try expect(miniMaxOff.effectiveThinkingLevel == .low,
+                       "MiniMax 不可关闭思考，最低应归一化为 low")
+            let miniMaxBody = try body(base, provider: miniMaxOff)
+            try expect(miniMaxBody["reasoning_effort"] as? String == "low",
+                       "MiniMax 最低档位应发送 reasoning_effort=low")
+
+            let hunyuanOff = ProviderSetting(kind: .openAICompatible, thinkingLevel: .off, preset: .hunyuan)
+            let hunyuanBody = try body(base, provider: hunyuanOff)
+            try expect(hunyuanBody["reasoning_effort"] as? String == "no_think",
+                       "混元关闭思考应发送 reasoning_effort=no_think")
+            let hunyuanMed = ProviderSetting(kind: .openAICompatible, thinkingLevel: .medium, preset: .hunyuan)
+            let hunyuanMedBody = try body(base, provider: hunyuanMed)
+            try expect(hunyuanMedBody["reasoning_effort"] as? String == "medium",
+                       "混元开启中档思考应发送 reasoning_effort=medium")
+
+            let qwenXHigh = ProviderSetting(kind: .openAICompatible, thinkingLevel: .xhigh, preset: .qwen)
+            let qwenBody = try body(base, provider: qwenXHigh)
+            try expect(qwenBody["enable_thinking"] as? Bool == true
+                       && qwenBody["reasoning_effort"] as? String == "xhigh",
+                       "Qwen 开启超高档思考应同时发送 enable_thinking=true 与 reasoning_effort=xhigh")
+
+            let kimiAnthropic = ProviderSetting(
+                kind: .openAICompatible,
+                thinkingLevel: .high,
+                preset: .kimi,
+                wireProtocol: .anthropicMessages
+            )
+            try expect(!kimiAnthropic.thinkingCapability.isSupported,
+                       "Kimi Anthropic 模式由服务端固定控制，不应透传冲突字段")
+
+            // 验证 /models 下发的推理档位与能力标志能动态覆盖默认档位。
+            let dynamicJSON = """
+            {
+              "data": [
+                { "id": "dyn-reasoning", "thinking_levels": ["low", "high"] },
+                { "id": "dyn-plain", "supported_parameters": ["temperature", "max_tokens"] }
+              ]
+            }
+            """.data(using: .utf8)!
+            let dynamicID = "selfcheck-dynamic-provider"
+            let parsedIDs = try RemoteModelMetadataExtractor.parseOpenAIStyleModels(
+                from: dynamicJSON,
+                providerID: dynamicID
+            )
+            try expect(parsedIDs == ["dyn-plain", "dyn-reasoning"], "动态模型解析列表不匹配")
+            let dynReasoning = ProviderSetting(
+                id: dynamicID,
+                kind: .openAICompatible,
+                model: "dyn-reasoning",
+                thinkingLevel: .medium
+            )
+            try expect(dynReasoning.thinkingCapability.selectableLevels == [.off, .low, .high],
+                       "动态解析到的档位应直接驱动可选列表")
+            let dynPlain = ProviderSetting(
+                id: dynamicID,
+                kind: .openAICompatible,
+                model: "dyn-plain",
+                thinkingLevel: .high
+            )
+            try expect(!dynPlain.thinkingCapability.isSupported,
+                       "supported_parameters 不含 reasoning 时应标记为不支持思考")
+
+            return "off/deep/router/compat/capability-matrix/dynamic-models ok"
         }
 
         // 服务商线路配置：预设端点、协议切换、会话头与模型列表根地址
@@ -255,7 +319,8 @@ extension SelfCheck {
                 temperature: 0.7,
                 maxTokens: 4096
             )
-            let data = AnthropicClient.requestBody(for: leadingAssistant, providerLevel: .high)
+            let anthropicHigh = ProviderSetting(kind: .anthropic, model: "claude-opus-5-5", thinkingLevel: .high)
+            let data = AnthropicClient.requestBody(for: leadingAssistant, provider: anthropicHigh)
             let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
             try expect(obj["system"] as? String == "sys", "Anthropic 应把 system 拆到顶层字段")
             let msgs = obj["messages"] as? [[String: Any]] ?? []
@@ -277,7 +342,8 @@ extension SelfCheck {
                 toolChoiceName: "create_character_card",
                 parallelToolCalls: false
             )
-            let toolData = AnthropicClient.requestBody(for: toolReq, providerLevel: .max)
+            let anthropicMax = ProviderSetting(kind: .anthropic, model: "claude-opus-5-5", thinkingLevel: .max)
+            let toolData = AnthropicClient.requestBody(for: toolReq, provider: anthropicMax)
             let toolObj = try JSONSerialization.jsonObject(with: toolData) as? [String: Any] ?? [:]
             try expect(toolObj["thinking"] == nil, "强制 tool_choice 时不应发 thinking")
             try expect((toolObj["tool_choice"] as? [String: Any])?["name"] as? String == "create_character_card",

@@ -45,16 +45,6 @@ final class OpenAICompatibleClient: LLMClient {
 
     // MARK: - URL
 
-    private func endpoint(_ path: String, base: String? = nil) throws -> URL {
-        var b = (base ?? baseURL).trimmingCharacters(in: .whitespacesAndNewlines)
-        while b.hasSuffix("/") { b.removeLast() }
-        guard !b.isEmpty else { throw LLMError.badURL(baseURL) }
-        guard let url = URL(string: b + path) else {
-            throw LLMError.badURL(b + path)
-        }
-        return url
-    }
-
     private func makeRequest(
         path: String,
         base: String? = nil,
@@ -62,46 +52,22 @@ final class OpenAICompatibleClient: LLMClient {
         accept: String = "application/json",
         attemptId: String? = nil
     ) throws -> URLRequest {
-        var request = URLRequest(url: try endpoint(path, base: base))
-        request.httpMethod = body == nil ? "GET" : "POST"
-        // 禁用 HTTP 缓存，共享 session 不保留响应体。
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let style = provider.requestStyle
-        if !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(accept, forHTTPHeaderField: "Accept")
-        if let header = style.sessionHeader {
-            request.setValue(
-                ProviderSession.identifier(for: provider.id),
-                forHTTPHeaderField: header
-            )
-        } else if style.sendsSessionAffinity {
-            // 为支持 Session Affinity 的兼容网关提供稳定会话亲和键，提升前缀 KV Cache 路由命中率。
-            request.setValue(
-                ProviderSession.identifier(for: provider.id),
-                forHTTPHeaderField: "X-Session-Affinity"
-            )
-        }
-        // 幂等键：一次「尝试」的稳定标识，重试时原版会加后缀。
-        if let attemptId, !attemptId.trimmingCharacters(in: .whitespaces).isEmpty {
-            request.setValue(attemptId, forHTTPHeaderField: "Idempotency-Key")
-        }
-        request.httpBody = body
-        return request
+        let url = try LLMHTTPTransport.endpointURL(base: base ?? baseURL, path: path)
+        return LLMHTTPTransport.makeRequest(
+            url: url,
+            body: body,
+            accept: accept,
+            attemptId: attemptId,
+            authHeader: apiKey.isEmpty ? nil : ("Authorization", "Bearer \(apiKey)"),
+            provider: provider
+        )
     }
 
     // MARK: - 流式
 
     func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                await runStream(request, continuation: continuation)
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+        LLMHTTPTransport.makeStream { continuation in
+            await self.runStream(request, continuation: continuation)
         }
     }
 
@@ -160,10 +126,7 @@ final class OpenAICompatibleClient: LLMClient {
     private func openStream(for req: LLMRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let urlRequest = try makeRequest(
             path: "/chat/completions",
-            body: req.jsonBody(
-                style: provider.requestStyle,
-                providerLevel: provider.effectiveThinkingLevel
-            ),
+            body: req.jsonBody(provider: provider),
             accept: "text/event-stream",
             attemptId: req.attemptId
         )
@@ -478,10 +441,7 @@ final class OpenAICompatibleClient: LLMClient {
         req.stream = false
         let urlRequest = try makeRequest(
             path: "/chat/completions",
-            body: req.jsonBody(
-                style: provider.requestStyle,
-                providerLevel: provider.effectiveThinkingLevel
-            ),
+            body: req.jsonBody(provider: provider),
             attemptId: req.attemptId
         )
         let data: Data
@@ -494,10 +454,7 @@ final class OpenAICompatibleClient: LLMClient {
             req.parallelToolCalls = nil
             let retryRequest = try makeRequest(
                 path: "/chat/completions",
-                body: req.jsonBody(
-                    style: provider.requestStyle,
-                    providerLevel: provider.effectiveThinkingLevel
-                ),
+                body: req.jsonBody(provider: provider),
                 attemptId: req.attemptId.map { "\($0)-retry1" }
             )
             (data, _) = try await send(retryRequest)
@@ -645,14 +602,7 @@ final class OpenAICompatibleClient: LLMClient {
         let (data, _) = try await send(
             try makeRequest(path: "/models", base: provider.modelsBaseURL, body: nil)
         )
-        guard let decoded = try? JSONDecoder().decode(ModelListResponse.self, from: data) else {
-            throw LLMError.decoding("模型列表结构不符合预期")
-        }
-        var seen = Set<String>()
-        return (decoded.data ?? [])
-            .map(\.id)
-            .filter { seen.insert($0).inserted }
-            .sorted()
+        return try RemoteModelMetadataExtractor.parseOpenAIStyleModels(from: data, providerID: provider.id)
     }
 
     // MARK: - 连通性
@@ -849,10 +799,5 @@ final class OpenAICompatibleClient: LLMClient {
         let usage: UsagePayload?
         let response: WrappedResponseUsage?
         let error: StreamError?
-    }
-
-    private struct ModelListResponse: Decodable {
-        struct Model: Decodable { let id: String }
-        let data: [Model]?
     }
 }

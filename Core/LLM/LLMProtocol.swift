@@ -87,8 +87,8 @@ struct LLMRequest {
     var stream: Bool
     var temperature: Double
     var maxTokens: Int
-    /// 布尔思考开关覆盖（false 强制关闭，true 至少 high；nil 跟随服务商档位）。
-    var thinking: Bool?
+    /// 思考意图（默认跟随服务商配置）。
+    var thinkingIntent: ThinkingIntent
     /// 是否发送 `stream_options: {include_usage: true}`。
     var sendStreamOptions: Bool
     /// 幂等键，进 `Idempotency-Key` 头。非空才发。
@@ -115,7 +115,7 @@ struct LLMRequest {
         stream: Bool = true,
         temperature: Double = 0.2,
         maxTokens: Int = 4096,
-        thinking: Bool? = nil,
+        thinkingIntent: ThinkingIntent = .inherit,
         sendStreamOptions: Bool = true,
         attemptId: String? = nil,
         failOnLength: Bool = false,
@@ -131,7 +131,7 @@ struct LLMRequest {
         self.stream = stream
         self.temperature = temperature
         self.maxTokens = maxTokens
-        self.thinking = thinking
+        self.thinkingIntent = thinkingIntent
         self.sendStreamOptions = sendStreamOptions
         self.attemptId = attemptId
         self.failOnLength = failOnLength
@@ -143,11 +143,25 @@ struct LLMRequest {
         self.minP = minP
     }
 
-    /// 按原版顺序组装；思考档位与推理字段按供应方的线路档案决定。
-    func jsonBody(
-        style: ProviderRequestStyle,
-        providerLevel: ThinkingLevel
-    ) -> Data {
+    var hasForcedToolChoice: Bool {
+        !(tools?.isEmpty ?? true)
+            && !(toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    func resolveThinking(for provider: ProviderSetting) -> ResolvedThinking {
+        ThinkingResolver.resolve(
+            intent: thinkingIntent,
+            provider: provider,
+            forcesTool: hasForcedToolChoice,
+            omitThinking: omitThinking,
+            forceThinkingDisabledLiteral: forceThinkingDisabledLiteral
+        )
+    }
+
+    /// 按原版顺序组装；思考档位与推理字段按供应方的能力档案决定。
+    func jsonBody(provider: ProviderSetting) -> Data {
+        let style = provider.requestStyle
+        let resolved = resolveThinking(for: provider)
         let dialect = ReasoningDialect(isDeepSeek: style.isDeepSeek, model: model)
         let serializedMessages = messages.map { serializeMessage($0, dialect: dialect) }
 
@@ -162,8 +176,8 @@ struct LLMRequest {
 
         applyThinkingConfig(
             to: &body,
-            style: style,
-            providerLevel: providerLevel
+            resolved: resolved,
+            allowsMinP: style.allowsMinP
         )
 
         let mappedTools: [[String: Any]] = (tools ?? []).compactMap { tool in
@@ -199,17 +213,6 @@ struct LLMRequest {
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
-    private func effectiveLevel(providerLevel: ThinkingLevel) -> ThinkingLevel {
-        switch thinking {
-        case .some(false):
-            return .off
-        case .some(true):
-            return providerLevel.rank >= ThinkingLevel.high.rank ? providerLevel : .high
-        case .none:
-            return providerLevel
-        }
-    }
-
     private func serializeMessage(_ msg: LLMMessage, dialect: ReasoningDialect) -> [String: Any] {
         var dict: [String: Any] = ["role": msg.role, "content": msg.content]
         if msg.role == "tool", let callID = msg.toolCallID, !callID.isEmpty {
@@ -239,54 +242,60 @@ struct LLMRequest {
 
     private func applyThinkingConfig(
         to body: inout [String: Any],
-        style: ProviderRequestStyle,
-        providerLevel: ThinkingLevel
+        resolved: ResolvedThinking,
+        allowsMinP: Bool
     ) {
-        if forceThinkingDisabledLiteral {
+        if resolved.forceThinkingDisabledLiteral {
             body["thinking"] = ["type": "disabled"]
             body["temperature"] = temperature
-            applyOptionalMinP(to: &body, allowed: style.allowsMinP)
+            applyOptionalMinP(to: &body, allowed: allowsMinP)
             return
         }
-        if omitThinking {
+        if resolved.omitThinking {
             body["temperature"] = temperature
-            applyOptionalMinP(to: &body, allowed: style.allowsMinP)
+            applyOptionalMinP(to: &body, allowed: allowsMinP)
             return
         }
-        let level = effectiveLevel(providerLevel: providerLevel)
-        guard level != .off else {
-            switch style.onStyle {
-            case .glm:
-                // 智谱 GLM-5.3+ 禁止传 thinking.disabled，关闭时降档至 low。
-                body["thinking"] = ["type": "enabled"]
-                body["reasoning_effort"] = "low"
-            case .kimi:
-                // Kimi K3+ 默认始终推理，关闭时降档至 low。
-                body["reasoning_effort"] = "low"
-            default:
-                switch style.offStyle {
-                case .none: break
-                case .reasoningEffortNone: body["reasoning_effort"] = "none"
-                case .thinkingDisabled: body["thinking"] = ["type": "disabled"]
-                case .reasoningDisabled: body["reasoning"] = ["effort": "none"]
-                case .enableThinkingFalse: body["enable_thinking"] = false
-                }
+
+        if resolved.shouldSendTemperature {
+            body["temperature"] = temperature
+        }
+        applyOptionalMinP(to: &body, allowed: allowsMinP)
+
+        let effort = resolved.wireEffort
+        switch resolved.wireFormat {
+        case .none:
+            break
+        case .openAIChatEffort(let emitNoneWhenOff):
+            if resolved.isEnabled || emitNoneWhenOff {
+                body["reasoning_effort"] = effort
             }
-            body["temperature"] = temperature
-            applyOptionalMinP(to: &body, allowed: style.allowsMinP)
-            return
-        }
-        let effort = style.wireEffort(for: level)
-        switch style.onStyle {
-        case .deepSeek, .glm:
+        case .openRouterReasoning:
+            body["reasoning"] = ["effort": effort]
+        case .deepSeekChat:
+            if resolved.isEnabled {
+                body["thinking"] = ["type": "enabled"]
+                body["reasoning_effort"] = effort
+            } else {
+                body["thinking"] = ["type": "disabled"]
+            }
+        case .glmChat:
             body["thinking"] = ["type": "enabled"]
             body["reasoning_effort"] = effort
-        case .reasoningObject:
-            body["reasoning"] = ["effort": effort]
-        case .enableThinkingTrue:
-            body["enable_thinking"] = true
-        case .kimi, .grok, .reasoningEffort:
+        case .kimiChat:
             body["reasoning_effort"] = effort
+        case .qwenChat:
+            if resolved.isEnabled {
+                body["enable_thinking"] = true
+                body["reasoning_effort"] = effort
+            } else {
+                body["enable_thinking"] = false
+            }
+        case .hunyuanChat:
+            body["reasoning_effort"] = resolved.isEnabled ? effort : "no_think"
+        case .openAIResponses, .anthropicAdaptive, .anthropicEffortOnly,
+             .anthropicEnabledToggle, .geminiThinkingConfig:
+            break
         }
     }
 
@@ -548,4 +557,33 @@ protocol LLMClient: Sendable {
     func listModels() async throws -> [String]
     /// 连通性测试：发一条最短请求，失败即抛。
     func testConnection() async throws
+}
+
+extension LLMClient {
+    /// 通用连通性探测：模型留空时读取列表验证鉴权，否则发送一条禁思考短请求。
+    func probeConnection(
+        provider: ProviderSetting,
+        fallbackModel: String? = nil,
+        maxTokens: Int = 64
+    ) async throws {
+        let resolved = provider.resolvedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model: String
+        if !resolved.isEmpty {
+            model = resolved
+        } else if let fallbackModel, !fallbackModel.isEmpty {
+            model = fallbackModel
+        } else {
+            _ = try await listModels()
+            return
+        }
+        let probe = LLMRequest(
+            model: model,
+            messages: [.user("ping")],
+            stream: false,
+            temperature: 0,
+            maxTokens: maxTokens,
+            thinkingIntent: .disabled
+        )
+        _ = try await complete(probe)
+    }
 }
