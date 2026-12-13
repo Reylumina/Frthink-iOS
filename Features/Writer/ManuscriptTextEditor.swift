@@ -1,4 +1,4 @@
-// 本文件负责：正文编辑区 —— 一个拿到真实光标位置、能按字符偏移滚动的 UITextView 包装。
+// 正文编辑区：包装 UITextView 以获取光标位置并按字符偏移滚动。
 
 import SwiftUI
 import UIKit
@@ -236,7 +236,7 @@ struct ManuscriptTextEditor: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            // 收起键盘/离开页面时立刻提交，绝不把最后 400ms 的输入丢掉。
+            // 收起键盘或离开页面时立即提交，刷新防抖窗口内未落盘的输入。
             pendingCommit?.cancel()
             pendingCommit = nil
             commitText(from: textView)

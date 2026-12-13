@@ -384,9 +384,8 @@ enum PromptLibrary {
 
     /// 将字段值内部的换行符替换为「；」。
     ///
-    /// P11/P53 的块形状是「一行一个字段：值」；世界合并（`WorldMerge.appended`）
-    /// 按换行追加新事实，值里带换行时第二行没有全角冒号，会作为无标签续行留在块里。
-    /// 渲染时统一压平：历史卡与新合并的卡按同一形状进提示词。
+    /// P11/P53 的块形状是「一行一个字段：值」；若字段值自带换行，续行没有全角冒号，
+    /// 会作为无标签续行留在块里。渲染时统一压平以保证结构一致。
     static func singleLine(_ text: String) -> String {
         guard text.contains(where: { $0.isNewline }) else { return text }
         return text

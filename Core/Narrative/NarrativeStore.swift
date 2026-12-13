@@ -6,14 +6,14 @@ import Foundation
 /// 磁盘布局：
 /// ```
 /// projects/<projectID>/narrative/
-///   manifest.json                  — 清单提交点、折叠边界、蒸馏资产、实体及检查点索引
-///   story_graph.json               — 剥离检查点后的纯情节因果图谱基线
-///   story_graph.wal                — 加密追加帧日志（FRWL + AES-256-GCM），达阈值自动合并回基线
-///   directives.json                — 作者逐字规则账本
-///   ledgers.json                   — 现状客观事实、私有认知、五态伏笔与冲突告警
-///   pyramid.json                   — 分层时间摘要与机械索引
-///   entities/<slug>_<sha>.json     — 单实体档案独立密文文件
-///   checkpoints/<slug>_<sha>.json  — 按节点独立加密落盘的重放检查点缓存
+///   manifest.json                  : 清单提交点、折叠边界、蒸馏资产、实体及检查点索引
+///   story_graph.json               : 剥离检查点后的纯情节因果图谱基线
+///   story_graph.wal                : 加密追加帧日志（FRWL + AES-256-GCM），达阈值自动合并回基线
+///   directives.json                : 作者逐字规则账本
+///   ledgers.json                   : 现状客观事实、私有认知、五态伏笔与冲突告警
+///   pyramid.json                   : 分层时间摘要与机械索引
+///   entities/<slug>_<sha>.json     : 单实体档案独立密文文件
+///   checkpoints/<slug>_<sha>.json  : 按节点独立加密落盘的重放检查点缓存
 /// ```
 private enum NarrativeProjectLock {
     private static let registryLock = NSLock()
@@ -89,8 +89,28 @@ struct NarrativeStore {
 
     enum LoadState {
         case missing
+        case keyUnavailable
         case corrupted
         case loaded(NarrativeState)
+    }
+
+    private enum EncryptedFileState {
+        case missing
+        case loaded(Data)
+        case keyUnavailable
+        case corrupted
+    }
+
+    private enum DecodedFileState<T> {
+        case loaded(T)
+        case keyUnavailable
+        case corrupted
+    }
+
+    private enum LedgerHydrationResult {
+        case ok
+        case keyUnavailable
+        case corrupted
     }
 
     private struct Manifest: Codable {
@@ -152,6 +172,7 @@ struct NarrativeStore {
     }
 
     private struct LedgerBundle: Codable {
+        var headNodeID: String?
         var activeFacts: [String: WorldFactEvent]
         var epistemicBeliefs: [String: EpistemicBelief]
         var threads: [String: ProspectiveThread]
@@ -159,12 +180,14 @@ struct NarrativeStore {
         var conflictWarnings: [StateConflictWarning]
 
         init(
+            headNodeID: String? = nil,
             activeFacts: [String: WorldFactEvent] = [:],
             epistemicBeliefs: [String: EpistemicBelief] = [:],
             threads: [String: ProspectiveThread] = [:],
             episodicEvents: [String: EpisodicEvent] = [:],
             conflictWarnings: [StateConflictWarning] = []
         ) {
+            self.headNodeID = headNodeID
             self.activeFacts = activeFacts
             self.epistemicBeliefs = epistemicBeliefs
             self.threads = threads
@@ -174,6 +197,7 @@ struct NarrativeStore {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            headNodeID = try? c.decodeIfPresent(String.self, forKey: .headNodeID)
             activeFacts = (try? c.decode([String: WorldFactEvent].self, forKey: .activeFacts)) ?? [:]
             epistemicBeliefs = (try? c.decode([String: EpistemicBelief].self, forKey: .epistemicBeliefs)) ?? [:]
             threads = (try? c.decode([String: ProspectiveThread].self, forKey: .threads)) ?? [:]
@@ -289,98 +313,166 @@ struct NarrativeStore {
     /// 加载叙事状态：读取基线图谱并重放增量 WAL、加载独立检查点缓存；核心结构损坏返回 `.corrupted`。
     func loadWorkspaceState(projectID: String) -> LoadState {
         NarrativeProjectLock.withLock(for: projectID) {
-            let mURL = manifestURL(projectID)
-            let decoder = Self.makeDecoder()
-            switch fileStore.readEncryptedResult(mURL) {
-            case .missing:
-                return .missing
-            case .unreadable:
-                return .corrupted
-            case .loaded(let manifestData):
-                guard let manifest = try? decoder.decode(Manifest.self, from: manifestData) else {
-                    return .corrupted
-                }
-                guard var storyGraph: StoryGraph = readDecoded(storyGraphURL(projectID), decoder: decoder),
-                      let directives: AuthorDirectiveLedger = readDecoded(directivesURL(projectID), decoder: decoder),
-                      let bundle: PyramidBundle = readDecoded(pyramidURL(projectID), decoder: decoder)
-                else {
-                    return .corrupted
-                }
+            loadWorkspaceStateUnlocked(projectID: projectID)
+        }
+    }
 
-                do {
-                    _ = try StoryGraphWAL.replay(from: storyGraphWALURL(projectID), into: &storyGraph)
-                } catch {
-                    return .corrupted
-                }
-                NarrativeProjectLock.setGraphEpoch(storyGraph.walEpoch, for: projectID)
+    private func graphEpochKey(for projectID: String) -> String {
+        "\(fileStore.root.path)::\(projectID)"
+    }
 
-                for nodeID in manifest.checkpointNodeIDs {
-                    if let cp: ReplayCheckpoint = readDecoded(
-                        checkpointFileURL(nodeID: nodeID, projectID: projectID),
-                        decoder: decoder
-                    ) {
-                        storyGraph.checkpoints[nodeID] = cp
-                    }
-                }
+    private func loadWorkspaceStateUnlocked(projectID: String) -> LoadState {
+        let decoder = Self.makeDecoder()
+        let manifestData: Data
+        switch readEncryptedFile(manifestURL(projectID)) {
+        case .missing:
+            return .missing
+        case .keyUnavailable:
+            return .keyUnavailable
+        case .corrupted:
+            return .corrupted
+        case .loaded(let data):
+            manifestData = data
+        }
 
-                var pages: [String: EntityPage] = [:]
-                for entityID in manifest.entityIDs {
-                    guard let page: EntityPage = readDecoded(
-                        entityFileURL(entityID: entityID, projectID: projectID),
-                        decoder: decoder
-                    ),
-                          page.id == entityID
-                    else {
-                        return .corrupted
-                    }
-                    pages[entityID] = page
-                }
+        guard let manifest = try? decoder.decode(Manifest.self, from: manifestData) else {
+            return .corrupted
+        }
 
-                var workspace = NarrativeState(
-                    schemaVersion: manifest.schemaVersion,
-                    storyGraph: storyGraph,
-                    directives: directives,
-                    entityPages: pages,
-                    pyramid: bundle.pyramid,
-                    anchorIndex: bundle.anchorIndex,
-                    reFoldBoundary: manifest.reFoldBoundary,
-                    preservedStyle: manifest.preservedStyle,
-                    latestStyleLint: manifest.latestStyleLint,
-                    migratedFromLegacyAt: manifest.migratedFromLegacyAt,
-                    pendingSyncNodeIDs: manifest.pendingSyncNodeIDs,
-                    syncedManuscriptUTF16Offset: manifest.syncedManuscriptUTF16Offset,
-                    activePOVCharacterID: manifest.activePOVCharacterID
-                )
+        var storyGraph: StoryGraph
+        switch readDecodedState(storyGraphURL(projectID), as: StoryGraph.self, decoder: decoder) {
+        case .loaded(let g): storyGraph = g
+        case .keyUnavailable: return .keyUnavailable
+        case .corrupted: return .corrupted
+        }
 
-                switch fileStore.readEncryptedResult(ledgersURL(projectID)) {
-                case .missing:
-                    if let replayed = try? workspace.storyGraph.replay(to: workspace.storyGraph.headNodeID) {
-                        workspace.activeFacts = replayed.activeFacts.filter { _, fact in
-                            workspace.entityPages[fact.entityID] != nil || replayed.entityPages[fact.entityID] == nil
-                        }
-                        workspace.epistemicBeliefs = replayed.epistemicBeliefs.filter { _, belief in
-                            workspace.entityPages[belief.characterID] != nil || replayed.entityPages[belief.characterID] == nil
-                        }
-                        workspace.threads = replayed.threads
-                        workspace.episodicEvents = replayed.episodicEvents
-                        workspace.conflictWarnings = replayed.conflictWarnings
-                        workspace.hasLiveLedgers = true
-                    }
-                case .unreadable:
-                    return .corrupted
-                case .loaded(let ledgerData):
-                    guard let ledgers = try? decoder.decode(LedgerBundle.self, from: ledgerData) else {
-                        return .corrupted
-                    }
-                    workspace.activeFacts = ledgers.activeFacts
-                    workspace.epistemicBeliefs = ledgers.epistemicBeliefs
-                    workspace.threads = ledgers.threads
-                    workspace.episodicEvents = ledgers.episodicEvents
-                    workspace.conflictWarnings = ledgers.conflictWarnings
-                    workspace.hasLiveLedgers = true
-                }
-                return .loaded(workspace)
+        let directives: AuthorDirectiveLedger
+        switch readDecodedState(directivesURL(projectID), as: AuthorDirectiveLedger.self, decoder: decoder) {
+        case .loaded(let d): directives = d
+        case .keyUnavailable: return .keyUnavailable
+        case .corrupted: return .corrupted
+        }
+
+        let bundle: PyramidBundle
+        switch readDecodedState(pyramidURL(projectID), as: PyramidBundle.self, decoder: decoder) {
+        case .loaded(let b): bundle = b
+        case .keyUnavailable: return .keyUnavailable
+        case .corrupted: return .corrupted
+        }
+
+        do {
+            _ = try StoryGraphWAL.replay(from: storyGraphWALURL(projectID), into: &storyGraph)
+        } catch PayloadCipherError.keyUnavailable {
+            return .keyUnavailable
+        } catch {
+            return .corrupted
+        }
+        NarrativeProjectLock.setGraphEpoch(storyGraph.walEpoch, for: graphEpochKey(for: projectID))
+
+        loadCheckpoints(manifest.checkpointNodeIDs, projectID: projectID, decoder: decoder, into: &storyGraph)
+
+        let pages: [String: EntityPage]
+        switch loadEntityPages(manifest.entityIDs, projectID: projectID, decoder: decoder) {
+        case .loaded(let p): pages = p
+        case .keyUnavailable: return .keyUnavailable
+        case .corrupted: return .corrupted
+        }
+
+        var workspace = NarrativeState(
+            schemaVersion: manifest.schemaVersion,
+            storyGraph: storyGraph,
+            directives: directives,
+            entityPages: pages,
+            pyramid: bundle.pyramid,
+            anchorIndex: bundle.anchorIndex,
+            reFoldBoundary: manifest.reFoldBoundary,
+            preservedStyle: manifest.preservedStyle,
+            latestStyleLint: manifest.latestStyleLint,
+            migratedFromLegacyAt: manifest.migratedFromLegacyAt,
+            pendingSyncNodeIDs: manifest.pendingSyncNodeIDs,
+            syncedManuscriptUTF16Offset: manifest.syncedManuscriptUTF16Offset,
+            activePOVCharacterID: manifest.activePOVCharacterID
+        )
+
+        switch hydrateLedgers(into: &workspace, projectID: projectID, decoder: decoder) {
+        case .ok:
+            return .loaded(workspace)
+        case .keyUnavailable:
+            return .keyUnavailable
+        case .corrupted:
+            return .corrupted
+        }
+    }
+
+    private func loadCheckpoints(
+        _ nodeIDs: [String],
+        projectID: String,
+        decoder: JSONDecoder,
+        into storyGraph: inout StoryGraph
+    ) {
+        for nodeID in nodeIDs {
+            if let cp: ReplayCheckpoint = readDecoded(
+                checkpointFileURL(nodeID: nodeID, projectID: projectID),
+                decoder: decoder
+            ) {
+                storyGraph.checkpoints[nodeID] = cp
             }
+        }
+    }
+
+    private func loadEntityPages(
+        _ entityIDs: [String],
+        projectID: String,
+        decoder: JSONDecoder
+    ) -> DecodedFileState<[String: EntityPage]> {
+        var pages: [String: EntityPage] = [:]
+        for entityID in entityIDs {
+            switch readDecodedState(
+                entityFileURL(entityID: entityID, projectID: projectID),
+                as: EntityPage.self,
+                decoder: decoder
+            ) {
+            case .loaded(let page):
+                guard page.id == entityID else { return .corrupted }
+                pages[entityID] = page
+            case .keyUnavailable:
+                return .keyUnavailable
+            case .corrupted:
+                return .corrupted
+            }
+        }
+        return .loaded(pages)
+    }
+
+    private func hydrateLedgers(
+        into workspace: inout NarrativeState,
+        projectID: String,
+        decoder: JSONDecoder
+    ) -> LedgerHydrationResult {
+        switch readEncryptedFile(ledgersURL(projectID)) {
+        case .missing:
+            workspace.hasLiveLedgers = true
+            workspace.realignBranchLedgersToHead()
+            return .ok
+        case .keyUnavailable:
+            return .keyUnavailable
+        case .corrupted:
+            return .corrupted
+        case .loaded(let ledgerData):
+            guard let ledgers = try? decoder.decode(LedgerBundle.self, from: ledgerData) else {
+                return .corrupted
+            }
+            workspace.activeFacts = ledgers.activeFacts
+            workspace.epistemicBeliefs = ledgers.epistemicBeliefs
+            workspace.threads = ledgers.threads
+            workspace.episodicEvents = ledgers.episodicEvents
+            workspace.conflictWarnings = ledgers.conflictWarnings
+            workspace.hasLiveLedgers = true
+            // 崩溃恢复自愈：若 WAL 已推进 headNodeID 而 ledgers.json 未同步落盘，自动从剧情图重放对齐。
+            if ledgers.headNodeID != workspace.storyGraph.headNodeID {
+                workspace.realignBranchLedgersToHead()
+            }
+            return .ok
         }
     }
 
@@ -449,18 +541,19 @@ struct NarrativeStore {
                     }
 
                     let walInfo = StoryGraphWAL.inspect(at: walURL)
+                    let epochKey = graphEpochKey(for: projectID)
                     if !walInfo.hasTrailingGarbage,
                        !walRecords.isEmpty,
                        walInfo.count + walRecords.count < StoryGraphWAL.compactionThreshold {
                         var recordsToAppend = walRecords
                         if walInfo.count == 0 {
-                            let epoch = NarrativeProjectLock.currentGraphEpoch(for: projectID)
+                            let epoch = NarrativeProjectLock.currentGraphEpoch(for: epochKey)
                             recordsToAppend.insert(.epoch(epoch), at: 0)
                         }
                         try StoryGraphWAL.append(records: recordsToAppend, to: walURL)
                     } else if !walRecords.isEmpty || fm.fileExists(atPath: walURL.path) || !sameGraphLineage {
                         let nextEpoch = NarrativeProjectLock.nextGraphEpoch(
-                            for: projectID,
+                            for: epochKey,
                             baseline: workspace.storyGraph.walEpoch
                         )
                         try fileStore.writeEncrypted(
@@ -471,7 +564,7 @@ struct NarrativeStore {
                     }
                 } else {
                     let nextEpoch = NarrativeProjectLock.nextGraphEpoch(
-                        for: projectID,
+                        for: graphEpochKey(for: projectID),
                         baseline: workspace.storyGraph.walEpoch
                     )
                     try fileStore.writeEncrypted(
@@ -536,8 +629,10 @@ struct NarrativeStore {
             }
 
             let ledgersPathExists = fm.fileExists(atPath: ledgersURL(projectID).path)
+            let headChanged = previous?.storyGraph.headNodeID != workspace.storyGraph.headNodeID
             let ledgersChanged = !canDiff
                 || !ledgersPathExists
+                || headChanged
                 || (!workspace.hasLiveLedgers && topologyChanged)
                 || (sameLineage
                     ? previous?.sectionRevisions.ledgers != workspace.sectionRevisions.ledgers
@@ -579,6 +674,7 @@ struct NarrativeStore {
                     || !effectiveState.warnings.isEmpty
                 if !canDiff || workspace.hasLiveLedgers || hasAnyLedgerContent || ledgersPathExists {
                     let ledgers = LedgerBundle(
+                        headNodeID: workspace.storyGraph.headNodeID,
                         activeFacts: effectiveState.facts,
                         epistemicBeliefs: effectiveState.beliefs,
                         threads: effectiveState.threads,
@@ -743,8 +839,48 @@ struct NarrativeStore {
         }
     }
 
+    private func readEncryptedFile(_ url: URL) -> EncryptedFileState {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .missing
+        }
+        guard let fileData = try? Data(contentsOf: url) else {
+            return .corrupted
+        }
+        if PayloadCipher.isEncrypted(fileData) {
+            do {
+                return .loaded(try PayloadCipher.open(fileData))
+            } catch PayloadCipherError.keyUnavailable {
+                return .keyUnavailable
+            } catch {
+                return .corrupted
+            }
+        }
+        if let sealed = try? PayloadCipher.seal(fileData) {
+            try? fileStore.write(sealed, to: url)
+        }
+        return .loaded(fileData)
+    }
+
+    private func readDecodedState<T: Decodable>(
+        _ url: URL,
+        as type: T.Type,
+        decoder: JSONDecoder
+    ) -> DecodedFileState<T> {
+        switch readEncryptedFile(url) {
+        case .loaded(let data):
+            guard let decoded = try? decoder.decode(T.self, from: data) else {
+                return .corrupted
+            }
+            return .loaded(decoded)
+        case .keyUnavailable:
+            return .keyUnavailable
+        case .missing, .corrupted:
+            return .corrupted
+        }
+    }
+
     private func readDecoded<T: Decodable>(_ url: URL, decoder: JSONDecoder) -> T? {
-        guard case .loaded(let data) = fileStore.readEncryptedResult(url) else {
+        guard case .loaded(let data) = readEncryptedFile(url) else {
             return nil
         }
         return try? decoder.decode(T.self, from: data)

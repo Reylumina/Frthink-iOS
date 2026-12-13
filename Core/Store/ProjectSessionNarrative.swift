@@ -22,6 +22,10 @@ extension ProjectSession {
         if let narrativeState {
             return narrativeState
         }
+        // 磁盘叙事状态损坏时严禁静默覆盖初始化可写工作区，仅返回只读空快照。
+        if isNarrativeCorrupted {
+            return NarrativeState()
+        }
         let (workspace, _) = LegacyArchiveImporter.importFromPayload(
             payload,
             projectID: project.id,
@@ -33,11 +37,55 @@ extension ProjectSession {
         return workspace
     }
 
+    /// 用户显式确认重置已损坏的叙事状态磁盘目录并重新初始化可写工作区。
+    func resetCorruptedNarrativeState(
+        settingsCorpusLibraries: [CorpusLibrary] = [],
+        now: Date = Date()
+    ) {
+        guard !isReadOnly else { return }
+        CommitCoordinator.cancelPendingSync(projectID: project.id)
+        narrativeSaveTask?.cancel()
+        narrativeSaveTask = nil
+        narrativeSaveGeneration &+= 1
+        narrativeSaveInFlight = false
+        narrativeSaveQueued = false
+        resumeNarrativeSaveWaiters()
+
+        try? store.narrative.resetWorkspace(projectID: project.id)
+        isNarrativeCorrupted = false
+        lastSavedNarrativeState = nil
+        incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
+
+        let (workspace, _) = LegacyArchiveImporter.importFromPayload(
+            payload,
+            projectID: project.id,
+            projectTitle: project.title,
+            settingsCorpusLibraries: settingsCorpusLibraries,
+            now: now
+        )
+        self.narrativeState = workspace
+        self.narrativeRevision &+= 1
+        try? saveNarrativeStateNow()
+    }
+
+    /// 整段替换正文后重置同步偏移、机械锚点、行文观感报告、待同步队列与增量 BM25 索引。
+    func resetNarrativeSyncAfterBodyReplace() {
+        CommitCoordinator.cancelPendingSync(projectID: project.id)
+        incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
+        guard var workspace = narrativeState else { return }
+        workspace.anchorIndex = AnchorIndex()
+        workspace.latestStyleLint = nil
+        workspace.syncedManuscriptUTF16Offset = 0
+        workspace.pendingSyncNodeIDs = []
+        noteNarrativeStateUpdated(workspace)
+    }
+
     /// 标记叙事状态已变更，按需立即落盘或走防抖后台增量写盘。
     func noteNarrativeStateUpdated(
         _ workspace: NarrativeState,
         persistSynchronously: Bool = false
     ) {
+        guard !isNarrativeCorrupted else { return }
         self.narrativeState = workspace
         narrativeRevision &+= 1
         if persistSynchronously {
@@ -47,15 +95,37 @@ extension ProjectSession {
         }
     }
 
+    /// 将所有手动事实、事件、伏笔、指令、审计清理与增量变更统一作为事件溯源节点写入 `StoryGraph`，
+    /// 确保分支切换与重放永不抹除作者编辑。
     @discardableResult
     func commitNarrativeDelta(
         _ delta: PlotNodeDelta,
-        summary _: String,
+        summary: String,
+        nodeIDPrefix: String = "manual",
         settingsCorpusLibraries: [CorpusLibrary] = []
     ) throws -> NarrativeSnapshot {
+        guard !isNarrativeCorrupted else {
+            return NarrativeState().currentState()
+        }
         var workspace = ensureNarrativeState(settingsCorpusLibraries: settingsCorpusLibraries)
-        let sourceNodeID = workspace.storyGraph.headNodeID
-        let state = workspace.applyLedgerDelta(delta, sourceNodeID: sourceNodeID)
+        guard !delta.isEmpty else {
+            return workspace.currentState()
+        }
+        let now = Date()
+        let headID = workspace.storyGraph.headNodeID
+        let branchLabel = workspace.storyGraph.nodes[headID]?.branchLabel ?? "主线"
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nodeID = "\(nodeIDPrefix)_\(UUID().uuidString)"
+        let node = PlotNode(
+            id: nodeID,
+            parentID: headID,
+            branchLabel: branchLabel,
+            summary: cleanSummary.isEmpty ? "手动更新设定" : cleanSummary,
+            delta: delta,
+            createdAt: now
+        )
+        try workspace.storyGraph.appendNode(node)
+        let state = workspace.applyLedgerDelta(delta, sourceNodeID: nodeID, timestamp: now)
         noteNarrativeStateUpdated(workspace)
         return state
     }
@@ -110,7 +180,7 @@ extension ProjectSession {
     ) {
         var workspace = ensureNarrativeState(settingsCorpusLibraries: settingsCorpusLibraries)
         let delta = isReplacement
-            ? PlotNodeDelta(entityPageReplacements: [page])
+            ? PlotNodeDelta(entityPageReplacements: [page], allowLockedEntityOverwrite: true)
             : PlotNodeDelta(entityPageUpserts: [page])
         workspace.applyLedgerDelta(delta, sourceNodeID: workspace.storyGraph.headNodeID)
         noteNarrativeStateUpdated(workspace)
@@ -294,23 +364,30 @@ extension ProjectSession {
         return incrementalBM25
     }
 
-    /// 将世界书流程更新后的文风、人物与长期规则委托给导出导入层增量并入已挂载的 `NarrativeState`。
-    func syncWorldChangesIntoNarrativeState(
-        settingsCorpusLibraries: [CorpusLibrary] = [],
-        syncLegacyCharacters: Bool = false,
-        syncLongTermRules: Bool = false
+    /// 将语料库与仿写模板变更同步至已挂载的 `NarrativeState.preservedStyle`。
+    func syncCorpusLibrariesIntoNarrativeState(
+        _ settingsCorpusLibraries: [CorpusLibrary]
     ) {
-        guard var workspace = narrativeState else { return }
-        let changed = LegacyArchiveImporter.syncWorldChanges(
-            from: payload,
+        guard !isNarrativeCorrupted, var workspace = narrativeState else { return }
+        let exemplars = LegacyArchiveImporter.collectExemplars(
+            from: payload.world,
             projectID: project.id,
             projectTitle: project.title,
-            settingsCorpusLibraries: settingsCorpusLibraries,
-            syncLegacyCharacters: syncLegacyCharacters,
-            syncLongTermRules: syncLongTermRules,
-            into: &workspace
+            settingsCorpusLibraries: settingsCorpusLibraries
         )
-        if changed {
+        var nextStyle = workspace.preservedStyle
+        if nextStyle.styleTemplate != payload.world.styleTemplate {
+            nextStyle.styleTemplate = payload.world.styleTemplate
+        }
+        if nextStyle.styleNotes != payload.world.styleNotes {
+            nextStyle.styleNotes = payload.world.styleNotes
+        }
+        if nextStyle.exemplars != exemplars {
+            nextStyle.exemplars = exemplars
+            nextStyle.centroidExemplar = exemplars.first
+        }
+        if nextStyle != workspace.preservedStyle {
+            workspace.preservedStyle = nextStyle
             noteNarrativeStateUpdated(workspace)
         }
     }

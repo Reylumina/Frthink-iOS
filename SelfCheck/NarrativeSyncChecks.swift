@@ -844,6 +844,141 @@ extension SelfCheck {
             return "两阶段全书同步 + 人物摘要注入 + 顺时序事件视野 ok"
         }
 
+        // 验证抽取防混淆核心不变量：错标 E1 拒合并与零别名污染、EV1 不覆写原标题、subjective_insert 阻断事件、
+        // EntityMergeDirective 随 StoryGraph 重放一致、replaceEntityPages 严格保护 isLocked。
+        check("narrative.extractionAntiConfusionAndMergeReplay") {
+            let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+            let linYu = EntityPage(
+                id: "char_lin_yu",
+                kind: .character,
+                name: "林清羽",
+                aliases: ["清羽"],
+                identity: "青云门大弟子",
+                isLocked: true,
+                updatedAt: t0
+            )
+            let linHan = EntityPage(
+                id: "char_lin_han",
+                kind: .character,
+                name: "林清寒",
+                aliases: [],
+                identity: "青云门二弟子",
+                updatedAt: t0
+            )
+            let mapping = EntityResolver.ExtractionIDMapping.build(entities: [linYu, linHan])
+            let linYuShort = mapping.entityRealToShort[linYu.id] ?? "E1"
+
+            // 1. 模型把 E1（林清羽）误标成林清寒时，必须拒绝合并进林清羽且不得污染林清羽别名。
+            let mislabeledRaw = """
+            {"entities":[{"id":"\(linYuShort)","changed":true,"kind":"character","name":"林清寒","aliases":["师兄"],"identity":"独自守在山门外"}]}
+            """
+            let parsedEntities = try EntityExtractor.parseEntities(
+                from: mislabeledRaw,
+                existingPages: [linYu, linHan],
+                idMapping: mapping,
+                groundingText: "林清寒独自守在山门外。",
+                now: t0.addingTimeInterval(10)
+            )
+            try expect(
+                !parsedEntities.upserts.contains(where: { $0.id == linYu.id })
+                    && parsedEntities.upserts.first?.id == linHan.id
+                    && !(parsedEntities.upserts.first?.aliases.contains("师兄") ?? true),
+                "错标短编号不得污染原角色，应按姓名回退至林清寒并过滤泛称别名"
+            )
+
+            // 2. 延续 EV1 时禁止覆写旧事件标题，且 subjective_insert 同时阻断 facts 与 events。
+            let oldEvent = EpisodicEvent(
+                id: "evt_inn_ambush",
+                title: "客栈遇刺",
+                participantEntityIDs: [linYu.id],
+                status: .ongoing,
+                firstSeenUTF16Offset: 100,
+                nodeID: "root",
+                updatedAt: t0
+            )
+            let evMapping = EntityResolver.ExtractionIDMapping.build(
+                entities: [linYu, linHan],
+                events: [oldEvent]
+            )
+            let evShort = evMapping.eventRealToShort[oldEvent.id] ?? "EV1"
+            let eventRaw = """
+            {"events":[{"id":"\(evShort)","title":"夜探藏书阁","participants":["\(linYuShort)"],"development":"林清羽追查刺客线索","status":"ongoing","quote":"林清羽追查刺客线索"}]}
+            """
+            let eventParsed = try DeltaExtractor.parsePlotDelta(
+                from: eventRaw,
+                excerpt: "林清羽追查刺客线索。",
+                nodeID: "n_evt",
+                knownEntities: [linYu, linHan],
+                activeEvents: [oldEvent],
+                idMapping: evMapping,
+                now: t0.addingTimeInterval(20)
+            )
+            try expect(
+                eventParsed.delta.episodicEvents.first?.id == oldEvent.id
+                    && eventParsed.delta.episodicEvents.first?.title == "客栈遇刺",
+                "延续已有事件不得覆写原事件标题"
+            )
+
+            let dreamRaw = """
+            {"facts":[{"entity_id":"\(linYuShort)","attribute":"location","value":"梦中荒原","quote":"他梦见自己站在荒原上"}],"events":[{"title":"梦境遇袭","participants":["\(linYuShort)"],"development":"梦中被黑影追杀","status":"ongoing","quote":"他梦见自己站在荒原上"}],"scene_transition":{"shifted":true,"previous_layer":"subjective_insert","time_anchor":"子时","neutral_bridge":"回忆旧事"}}
+            """
+            let dreamParsed = try DeltaExtractor.parseDelta(
+                from: dreamRaw,
+                excerpt: "他梦见自己站在荒原上。",
+                nodeID: "n_dream",
+                knownEntities: [linYu, linHan],
+                idMapping: evMapping,
+                now: t0.addingTimeInterval(30)
+            )
+            try expect(
+                dreamParsed.delta.factEvents.isEmpty && dreamParsed.delta.episodicEvents.isEmpty,
+                "subjective_insert 必须同时阻断客观事实与当前主线事件写入"
+            )
+
+            // 3. EntityMergeDirective 随 StoryGraph 重放一致，且 replaceEntityPages 保护 isLocked。
+            var ws = NarrativeState()
+            let dup = EntityPage(id: "char_dup", kind: .character, name: "清寒师兄", identity: "守门弟子", updatedAt: t0)
+            let setupDelta = PlotNodeDelta(
+                entityPageUpserts: [linYu, linHan, dup],
+                factEvents: [
+                    WorldFactEvent(
+                        id: "f_dup_loc",
+                        entityID: dup.id,
+                        attribute: "location",
+                        value: "山门",
+                        nodeID: "n_setup",
+                        createdAt: t0
+                    )
+                ]
+            )
+            try ws.storyGraph.appendNode(PlotNode(id: "n_setup", parentID: ws.storyGraph.headNodeID, summary: "建档", delta: setupDelta))
+            ws.applyLedgerDelta(setupDelta, sourceNodeID: "n_setup")
+
+            let lockedAttempt = PlotNodeDelta(
+                entityPageReplacements: [EntityPage(id: linYu.id, kind: .character, name: "林清羽", identity: "被篡改", isLocked: true, updatedAt: t0.addingTimeInterval(40))]
+            )
+            ws.applyLedgerDelta(lockedAttempt, sourceNodeID: "n_lock_test")
+            try expect(
+                ws.entityPages[linYu.id]?.identity == "青云门大弟子",
+                "未授权的 replaceEntityPages 不得覆写 isLocked 档案"
+            )
+
+            let mergeDelta = PlotNodeDelta(
+                entityMerges: [EntityMergeDirective(sourceID: dup.id, targetID: linHan.id, extraAliases: ["清寒"])]
+            )
+            try ws.storyGraph.appendNode(PlotNode(id: "n_merge", parentID: "n_setup", summary: "合并重复实体", delta: mergeDelta))
+            ws.applyLedgerDelta(mergeDelta, sourceNodeID: "n_merge")
+            let replayed = try ws.storyGraph.replay(to: "n_merge")
+            try expect(
+                replayed.entityPages[dup.id] == nil
+                    && replayed.entityPages[linHan.id]?.aliases.contains("清寒") == true
+                    && replayed.facts(for: linHan.id).contains(where: { $0.attribute == "location" && $0.value == "山门" }),
+                "EntityMergeDirective 重放后应删除重复实体并迁移事实至目标实体"
+            )
+
+            return "实体防混淆 + 事件防覆写 + 主观插曲隔离 + 合并事件溯源 ok"
+        }
+
     }
 }
 #endif

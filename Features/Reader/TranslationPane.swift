@@ -192,7 +192,7 @@ struct TranslationPane: View {
                 Spacer(minLength: 0)
                 // 单段操作收拢至次级菜单，突出主操作入口。
                 Menu {
-                    Button("重译这一段") {
+                    Button("重译此段") {
                         start(indices: [item.index], force: true)
                     }
                     .disabled(isRunning)

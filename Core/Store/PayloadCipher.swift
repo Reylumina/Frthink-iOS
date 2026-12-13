@@ -80,7 +80,7 @@ enum PayloadCipher {
             cachedKey = key
             return key
         case .failed:
-            // 锁屏或受限状态下读不到 Keychain 时绝不覆盖现有主密钥。
+            // 锁屏或受限状态下读不到 Keychain 时返回错误，保留现有主密钥。
             throw PayloadCipherError.keyUnavailable
         }
     }

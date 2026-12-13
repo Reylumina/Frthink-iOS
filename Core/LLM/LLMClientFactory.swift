@@ -7,7 +7,7 @@ enum LLMClientFactory {
     static func makeClient(
         for rawProvider: ProviderSetting?,
         apiKey: String,
-        onUsage: (@Sendable (Int) -> Void)? = nil
+        onUsage: (@Sendable (LLMUsageRecord) -> Void)? = nil
     ) throws -> any LLMClient {
         guard let provider = rawProvider else {
             throw LLMError.notConfigured

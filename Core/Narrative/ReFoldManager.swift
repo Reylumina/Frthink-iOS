@@ -73,14 +73,15 @@ enum ReFoldManager {
         var boundaryIdx = min(max(0, (boundary.boundaryTurnIndex / stride) * stride), maxFoldableEnd)
         boundaryIdx = (boundaryIdx / stride) * stride
 
-        let currentTokens = TokenEstimator.estimate(messages: working)
-        if currentTokens > horizon {
-            var estimatedAfterFold = currentTokens
+        // 仅统计当前活跃未折叠窗口 working[boundaryIdx...] 的 token，避免把已滑出窗口的历史重复计入导致每轮推进边界。
+        let activeTokens = boundaryIdx < working.count
+            ? TokenEstimator.estimate(messages: Array(working[boundaryIdx...]))
+            : 0
+        if activeTokens > horizon {
+            var estimatedAfterFold = activeTokens
             while boundaryIdx + stride <= maxFoldableEnd, estimatedAfterFold > horizon {
                 let nextIdx = boundaryIdx + stride
-                let savedTokens = (boundaryIdx..<nextIdx).reduce(0) { sum, idx in
-                    sum + TokenEstimator.estimate(working[idx].content)
-                }
+                let savedTokens = TokenEstimator.estimate(messages: Array(working[boundaryIdx..<nextIdx]))
                 boundaryIdx = nextIdx
                 estimatedAfterFold = max(0, estimatedAfterFold - savedTokens)
             }

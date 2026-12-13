@@ -98,49 +98,58 @@ enum NarrativeViewSupport {
             throw LLMError.notConfigured
         }
         let client = try store.clientForNarrativeSync()
-        let workspace = session.ensureNarrativeState(
-            settingsCorpusLibraries: store.settings.corpusLibraries
-        )
-        let currentState = workspace.currentState()
-        let existingPages = Array(currentState.entityPages.values)
-        let existingFactsByEntity = Dictionary(
-            grouping: currentState.activeFacts.values.filter { !$0.isRetracted },
-            by: \.entityID
-        )
-        let excerpt = PromptComposer.codePointTail(trimmed, limit: 6_000)
-
-        let extractionPayload = EntityExtractor.buildExtractionPayload(
-            manuscriptTail: excerpt,
-            existingPages: existingPages,
-            existingFactsByEntity: existingFactsByEntity,
-            targetKind: targetKind
-        )
-        let request = LLMRequest(
-            model: provider.resolvedModel,
-            messages: extractionPayload.messages,
-            stream: false,
-            temperature: 0.2,
-            maxTokens: max(provider.maxTokens, 2_048),
-            thinking: false,
-            failOnLength: true
-        )
-        let raw = try await client.complete(request)
-        try Task.checkCancellation()
-
-        let parsed = try EntityExtractor.parseEntities(
-            from: raw,
-            existingPages: existingPages,
-            targetKind: targetKind,
-            idMapping: extractionPayload.mapping
-        )
-        if !parsed.upserts.isEmpty {
-            _ = try session.commitNarrativeDelta(
-                PlotNodeDelta(entityPageReplacements: parsed.upserts),
-                summary: "更新档案",
+        return try await CommitCoordinator.withProjectSyncLock(projectID: session.project.id) {
+            let workspace = session.ensureNarrativeState(
                 settingsCorpusLibraries: store.settings.corpusLibraries
             )
+            let currentState = workspace.currentState()
+            let existingPages = Array(currentState.entityPages.values)
+            let existingFactsByEntity = Dictionary(
+                grouping: currentState.activeFacts.values.filter { !$0.isRetracted },
+                by: \.entityID
+            )
+            let excerpt = PromptComposer.codePointTail(trimmed, limit: 6_000)
+
+            let extractionPayload = EntityExtractor.buildExtractionPayload(
+                manuscriptTail: excerpt,
+                existingPages: existingPages,
+                existingFactsByEntity: existingFactsByEntity,
+                targetKind: targetKind
+            )
+            let request = LLMRequest(
+                model: provider.resolvedModel,
+                messages: extractionPayload.messages,
+                stream: false,
+                temperature: 0.2,
+                maxTokens: max(provider.maxTokens, 2_048),
+                thinking: false,
+                failOnLength: true
+            )
+            let raw = try await client.complete(request)
+            try Task.checkCancellation()
+
+            let latestPages = Array(
+                session.ensureNarrativeState(settingsCorpusLibraries: store.settings.corpusLibraries)
+                    .currentState()
+                    .entityPages
+                    .values
+            )
+            let parsed = try EntityExtractor.parseEntities(
+                from: raw,
+                existingPages: latestPages,
+                targetKind: targetKind,
+                idMapping: extractionPayload.mapping,
+                groundingText: excerpt
+            )
+            if !parsed.upserts.isEmpty {
+                _ = try session.commitNarrativeDelta(
+                    PlotNodeDelta(entityPageUpserts: parsed.upserts),
+                    summary: "更新档案",
+                    settingsCorpusLibraries: store.settings.corpusLibraries
+                )
+            }
+            return (parsed.added, parsed.updated)
         }
-        return (parsed.added, parsed.updated)
     }
 
     // MARK: - 核查与规则同步辅助

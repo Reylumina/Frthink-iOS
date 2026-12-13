@@ -39,7 +39,7 @@ enum Theme {
     /// 分隔线用系统值，自动适配深浅色。
     static let separator = Color(uiColor: .separator)
 
-    /// 有色淡底的统一透明度：强调色淡底、状态胶囊、图标方块共用这一个值。
+    /// 有色淡底统一透明度：强调色淡底、状态胶囊与图标方块共用此值。
     static let tintedFillOpacity: Double = 0.16
 
     /// 用户气泡：系统灰实底与正文色文字。
@@ -50,7 +50,7 @@ enum Theme {
 
     /// 内容身份色：书封和一级分类图标共用的一套纸色。
     ///
-    /// 它不是品牌色，也不用于按钮、开关、状态或页面底——只给「这是哪一本书 /
+    /// 仅用作书封内容标识色，不用于按钮、开关、状态或页面底色。
     /// 哪一类东西」上色。色相拉开、明度有深有浅，深色模式各降一档亮度。
     enum Identity {
         /// 12 个色相，彩度拉到能一眼分开（浅色 C*≈60–70），深色各降一档。
@@ -72,7 +72,7 @@ enum Theme {
             dynamic(light: 0x3C3A37, dark: 0x2B2926),  // 石墨
         ]
 
-        /// 按 id 稳定取色：同一本书、同一个分类永远同一个颜色。
+        /// 按 id 稳定映射书封色。
         static func color(for seed: String) -> Color {
             colors[Int(stableHash(seed) % UInt64(colors.count))]
         }
@@ -173,7 +173,7 @@ enum Theme {
             return max(fontSize * 0.6, lineSpacing * 1.6)
         }
 
-        /// 图标方块的基准边长（§2.4）：28pt，全应用只有一个值——分类图标、
+        /// 图标方块基准边长（§2.4）：28pt，分类图标、服务商图标与卡片操作图标统一使用。
         /// 行首图标、AI 服务商品牌标都用它。
         static let iconTileSize: CGFloat = 28
 
@@ -198,7 +198,7 @@ enum Theme {
     static let motionSelection = Animation.snappy(duration: 0.2)
     /// 展开收起、搜索栏、toast、列表增删。
     static let motionLayout = Animation.smooth
-    /// 直接操作的结果，一屏最多一个。
+    /// 直接操作反馈动效，每屏至多一项。
     static let motionEmphasis = Animation.bouncy
 
     /// 「减弱动态效果」下把动效降级为空，调用方照常写 `withAnimation(Theme.motion(...))`。

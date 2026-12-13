@@ -146,7 +146,7 @@ struct EntityPageEditorSheet: View {
         switch kind {
         case .character: return "身份（如：主角、北境校尉）"
         case .location: return "位置与类型（如：城南酒馆、地宫二层）"
-        case .artifact: return "归属与类型（如：林昭佩剑、南诏秘匣）"
+        case .artifact: return "归属与类型（如：佩剑、印章）"
         case .lore: return "所属类别（如：修炼体系、宗门制度、货币）"
         }
     }

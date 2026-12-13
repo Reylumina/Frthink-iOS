@@ -33,15 +33,20 @@ final class ProjectSession {
     /// 正文字数缓存。
     ///
     /// `String.count` 时间复杂度为 O(n)，大文本高频求值会阻塞主线程。
-    /// 字数统计结合章节扫描在后台异步计算，界面读取缓存值（允许至多一个防抖周期的微小滞后）。
+    /// 字数统计随章节扫描在后台异步更新，界面读取缓存值（至多滞后单次防抖周期）。
     var manuscriptCharacterCount: Int
 
     let store: FileStore
     @ObservationIgnored var saveTask: Task<Void, Never>?
     @ObservationIgnored var sourceSaveTask: Task<Void, Never>?
+    @ObservationIgnored var isSourceDirty = false
     @ObservationIgnored var sourceSaveInFlight = false
     @ObservationIgnored var sourceSaveQueued = false
     @ObservationIgnored var sourceSaveWaiters: [CheckedContinuation<Void, Never>] = []
+
+    var hasPendingSourceSave: Bool {
+        isSourceDirty || sourceSaveTask != nil || sourceSaveInFlight
+    }
     @ObservationIgnored var narrativeSaveTask: Task<Void, Never>?
     @ObservationIgnored var narrativeSaveInFlight = false
     @ObservationIgnored var narrativeSaveQueued = false
@@ -331,6 +336,10 @@ final class ProjectSession {
             self.narrativeState = nil
             self.lastSavedNarrativeState = nil
             self.isNarrativeCorrupted = true
+        case .keyUnavailable:
+            self.narrativeState = nil
+            self.lastSavedNarrativeState = nil
+            self.isNarrativeCorrupted = false
         case .missing:
             self.narrativeState = nil
             self.lastSavedNarrativeState = nil
@@ -364,6 +373,10 @@ final class ProjectSession {
             isReadOnly = true
             onSaveError?("「\(project.title)」的正文无法解密或页文件缺失，已按只读打开，当前修改不会写回磁盘。")
             return
+        case .keyUnavailable:
+            isReadOnly = true
+            onSaveError?("系统钥匙串暂时不可用，「\(project.title)」的正文已按只读打开，请解锁设备后重试。")
+            return
         }
         payload.manuscript = text
         bodyLoaded = true
@@ -384,6 +397,142 @@ final class ProjectSession {
         if let editorWindow { return editorWindow.totalLength }
         if bodyLoaded { return (payload.manuscript as NSString).length }
         return bodyUTF16Length
+    }
+
+    /// 正文 UTF-16 长度（不触发全本解密，也不折叠编辑窗口）。
+    var manuscriptUTF16Length: Int {
+        manuscriptLength
+    }
+
+    /// 读取正文末尾最多 `maxUTF16` 个 UTF-16 码元，不触发全本解密也不折叠编辑窗口。
+    func readManuscriptTail(maxUTF16: Int) -> String {
+        guard maxUTF16 > 0 else { return "" }
+        if let editorWindow {
+            let ns = editorWindow.text as NSString
+            if ns.length >= maxUTF16 || editorWindow.startPage == 0 {
+                return Self.utf16Suffix(editorWindow.text, maxUTF16: maxUTF16)
+            }
+            var collected = editorWindow.text
+            var collectedLen = ns.length
+            var pageIdx = editorWindow.startPage - 1
+            while pageIdx >= 0, collectedLen < maxUTF16 {
+                guard let page = store.loadBodyPage(project.id, index: pageIdx) else { break }
+                collected = page + collected
+                collectedLen += (page as NSString).length
+                pageIdx -= 1
+            }
+            return Self.utf16Suffix(collected, maxUTF16: maxUTF16)
+        }
+        if bodyLoaded {
+            return Self.utf16Suffix(payload.manuscript, maxUTF16: maxUTF16)
+        }
+        guard bodyPageCount > 0 else {
+            return Self.utf16Suffix(payload.manuscript, maxUTF16: maxUTF16)
+        }
+        var collected = ""
+        var collectedLen = 0
+        var pageIdx = bodyPageCount - 1
+        while pageIdx >= 0, collectedLen < maxUTF16 {
+            guard let page = store.loadBodyPage(project.id, index: pageIdx) else { break }
+            collected = page + collected
+            collectedLen += (page as NSString).length
+            pageIdx -= 1
+        }
+        return Self.utf16Suffix(collected, maxUTF16: maxUTF16)
+    }
+
+    /// 按分页切片读取 `>= startOffset` 的正文片段，不拼回整本字符串，也不折叠编辑窗口。
+    func readManuscriptPageSlices(
+        fromUTF16 startOffset: Int
+    ) -> [(pageIndex: Int, utf16Start: Int, text: String)] {
+        let clampedStart = max(0, startOffset)
+        var slices: [(pageIndex: Int, utf16Start: Int, text: String)] = []
+
+        if bodyLoaded {
+            let ns = payload.manuscript as NSString
+            guard ns.length > 0 else { return [] }
+            let ranges = FileStore.pageRanges(payload.manuscript)
+            for (idx, range) in ranges.enumerated() {
+                if range.location + range.length > clampedStart {
+                    slices.append((
+                        pageIndex: idx,
+                        utf16Start: range.location,
+                        text: ns.substring(with: range)
+                    ))
+                }
+            }
+            return slices
+        }
+
+        if let editorWindow {
+            for pageIdx in 0..<editorWindow.startPage {
+                let pageStart = pageStartOffset(for: pageIdx)
+                let pageEnd = (pageIdx + 1 < editorWindow.startPage)
+                    ? pageStartOffset(for: pageIdx + 1)
+                    : editorWindow.start
+                guard pageEnd > clampedStart else { continue }
+                guard let page = store.loadBodyPage(project.id, index: pageIdx) else { continue }
+                if pageStart + (page as NSString).length > clampedStart {
+                    slices.append((pageIndex: pageIdx, utf16Start: pageStart, text: page))
+                }
+            }
+            let ns = editorWindow.text as NSString
+            if ns.length > 0 {
+                let ranges = FileStore.pageRanges(editorWindow.text)
+                for (offset, range) in ranges.enumerated() {
+                    let globalStart = editorWindow.start + range.location
+                    if globalStart + range.length > clampedStart {
+                        slices.append((
+                            pageIndex: editorWindow.startPage + offset,
+                            utf16Start: globalStart,
+                            text: ns.substring(with: range)
+                        ))
+                    }
+                }
+            }
+            return slices
+        }
+
+        if bodyPageCount > 0 {
+            for pageIdx in 0..<bodyPageCount {
+                let pageStart = pageStartOffset(for: pageIdx)
+                let pageEnd = (pageIdx + 1 < bodyPageCount)
+                    ? pageStartOffset(for: pageIdx + 1)
+                    : bodyUTF16Length
+                if pageEnd > 0, pageEnd <= clampedStart { continue }
+                guard let page = store.loadBodyPage(project.id, index: pageIdx) else { continue }
+                if pageStart + (page as NSString).length > clampedStart {
+                    slices.append((pageIndex: pageIdx, utf16Start: pageStart, text: page))
+                }
+            }
+            return slices
+        }
+
+        if !payload.manuscript.isEmpty {
+            let ns = payload.manuscript as NSString
+            let ranges = FileStore.pageRanges(payload.manuscript)
+            for (idx, range) in ranges.enumerated() {
+                if range.location + range.length > clampedStart {
+                    slices.append((
+                        pageIndex: idx,
+                        utf16Start: range.location,
+                        text: ns.substring(with: range)
+                    ))
+                }
+            }
+        }
+        return slices
+    }
+
+    private static func utf16Suffix(_ text: String, maxUTF16: Int) -> String {
+        let ns = text as NSString
+        guard ns.length > maxUTF16 else { return text }
+        var start = ns.length - maxUTF16
+        let unit = ns.character(at: start)
+        if unit >= 0xDC00, unit <= 0xDFFF, start + 1 < ns.length {
+            start += 1
+        }
+        return ns.substring(from: start)
     }
 
     func scheduleSave() {
@@ -444,7 +593,13 @@ final class ProjectSession {
             await waitForSaveCompletion()
             if !saveInFlight { break }
         }
-        await waitForSourceSaveCompletion()
+        if isSourceDirty || sourceSaveTask != nil {
+            saveSourceAsync()
+        }
+        for _ in 0..<3 {
+            await waitForSourceSaveCompletion()
+            if !sourceSaveInFlight { break }
+        }
         await saveNarrativeStateAndWait()
     }
 
@@ -472,6 +627,9 @@ final class ProjectSession {
             nextSaveKind = .all
             flushSave(bypassQuiesce: true)
         }
+        if !isReadOnly, isSourceDirty {
+            saveSourceAsync(bypassQuiesce: true)
+        }
         if !isReadOnly, !isNarrativeCorrupted, hasUnsavedNarrativeState {
             flushNarrativeStateSave(bypassQuiesce: true)
         }
@@ -484,6 +642,7 @@ final class ProjectSession {
         narrativeSaveQueued = false
         nextSaveKind = .bodyOnly
         isDirty = false
+        isSourceDirty = false
     }
 
     private func waitForSourceSaveCompletion() async {
@@ -576,10 +735,9 @@ final class ProjectSession {
         // payload 是值类型，拷一份丢后台去编码写盘。整份 JSON 编码 56 万字的正文
         // 在主线程做会掉帧，这活儿不该占 UI 线程。
         let payloadSnapshot = payload
-        // 仅写检查点时若正文页已独立落盘，则裁掉 payload 中的 manuscript 避免重复序列化。
-        let stripsBody = kind == .payloadOnly
-            && !payloadSnapshot.manuscript.isEmpty
-            && (bodyPageCount > 0 || lastSavedManuscript != nil)
+        // 只要正文页已落盘（或在本次写入中即将落盘），写 payload.json 时一律裁掉 manuscript，
+        // 避免 `.all` 保存把 500K+ 字正文重复序列化进 payload.json。
+        let hasPersistedBodyPages = bodyPageCount > 0 || lastSavedManuscript != nil
         let store = self.store
         let previousManuscript = lastSavedManuscript
         // 先保留 dirty，等编码真正结束再清；期间界面显示“保存中”是对的。
@@ -592,7 +750,7 @@ final class ProjectSession {
                 windowSnapshot: windowSnapshot,
                 bodySnapshot: bodySnapshot,
                 previousManuscript: previousManuscript,
-                stripsBody: stripsBody
+                hasPersistedBodyPages: hasPersistedBodyPages
             )
             await MainActor.run {
                 self?.finishFlushSave(
@@ -621,7 +779,7 @@ final class ProjectSession {
         windowSnapshot: EditorWindowState?,
         bodySnapshot: String?,
         previousManuscript: String?,
-        stripsBody: Bool
+        hasPersistedBodyPages: Bool
     ) -> FlushWriteResult {
         var projectSnapshot = baseProject
         var result = FlushWriteResult(savedBody: false)
@@ -669,6 +827,7 @@ final class ProjectSession {
                     changedFromPage: fromPage
                 )
                 result.savedBody = true
+                result.savedMeta = store.loadBodyMeta(projectSnapshot.id)
             } catch {
                 result.firstError = result.firstError ?? error
             }
@@ -676,7 +835,9 @@ final class ProjectSession {
         if kind == .all || kind == .payloadOnly {
             do {
                 var payloadForDisk = payloadSnapshot
-                if stripsBody { payloadForDisk.manuscript = "" }
+                if (result.savedBody || hasPersistedBodyPages), !payloadForDisk.manuscript.isEmpty {
+                    payloadForDisk.manuscript = ""
+                }
                 try store.savePayload(payloadForDisk, projectID: projectSnapshot.id)
             } catch {
                 result.firstError = result.firstError ?? error
@@ -731,6 +892,7 @@ final class ProjectSession {
 
     func scheduleSourceSave() {
         guard !isReadOnly, !savesQuiesced else { return }
+        isSourceDirty = true
         sourceSaveTask?.cancel()
         sourceSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
@@ -739,28 +901,34 @@ final class ProjectSession {
         }
     }
 
-    func saveSourceAsync() {
-        guard !isReadOnly, !savesQuiesced else { return }
+    func saveSourceAsync(bypassQuiesce: Bool = false) {
+        guard !isReadOnly, (!savesQuiesced || bypassQuiesce) else { return }
         sourceSaveTask?.cancel()
         sourceSaveTask = nil
         guard !sourceSaveInFlight else {
             sourceSaveQueued = true
             return
         }
+        isSourceDirty = false
         let snapshot = sourceText
         let projectID = project.id
         let store = self.store
         sourceSaveInFlight = true
         Task { [weak self] in
+            var failed = false
             do {
                 try await Task.detached(priority: .utility) {
                     try store.saveSource(snapshot, projectID: projectID)
                 }.value
             } catch {
+                failed = true
                 self?.onSaveError?("原文保存失败：\(error.localizedDescription)")
             }
             guard let self else { return }
             self.sourceSaveInFlight = false
+            if failed {
+                self.isSourceDirty = true
+            }
             if !self.savesQuiesced, self.sourceSaveQueued {
                 self.sourceSaveQueued = false
                 self.saveSourceAsync()
@@ -776,6 +944,7 @@ final class ProjectSession {
         sourceSaveTask = nil
         do {
             try store.saveSource(sourceText, projectID: project.id)
+            isSourceDirty = false
         } catch {
             onSaveError?("原文保存失败：\(error.localizedDescription)")
         }

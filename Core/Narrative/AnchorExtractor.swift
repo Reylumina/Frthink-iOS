@@ -143,13 +143,21 @@ enum AnchorExtractor {
         knownEntities: [EntityPage],
         to index: inout AnchorIndex
     ) {
+        let sliceLength = (pageText as NSString).length
+        let rangeStart = baseUTF16Offset
+        let rangeEnd = baseUTF16Offset + sliceLength
         let updatedPageAnchors = extract(
             from: pageText,
             knownEntities: knownEntities,
             pageIndex: pageIndex,
             baseUTF16Offset: baseUTF16Offset
         )
-        var merged = index.anchors.filter { $0.span.pageIndex != pageIndex }
+        var merged = index.anchors.filter { anchor in
+            let aStart = anchor.span.utf16Start
+            let aEnd = max(aStart + 1, anchor.span.utf16End)
+            // 仅替换与本次文本区间 [rangeStart, rangeEnd) 重叠的锚点，避免分块同步时整页清空。
+            return aEnd <= rangeStart || aStart >= rangeEnd
+        }
         merged.append(contentsOf: updatedPageAnchors)
         merged.sort { lhs, rhs in
             if lhs.span.utf16Start != rhs.span.utf16Start {
@@ -158,10 +166,7 @@ enum AnchorExtractor {
             return lhs.id < rhs.id
         }
         index.anchors = merged
-        index.indexedUTF16Length = max(
-            index.indexedUTF16Length,
-            baseUTF16Offset + (pageText as NSString).length
-        )
+        index.indexedUTF16Length = max(index.indexedUTF16Length, rangeEnd)
         index.version += 1
     }
 

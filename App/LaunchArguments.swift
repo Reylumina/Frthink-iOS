@@ -2,8 +2,7 @@ import Foundation
 
 /// 启动参数集中解析。
 ///
-/// 截图流水线通过 `-initialTab` / `-worldTab` / `-readerPanel` 等参数使界面
-/// 直接导航至指定状态；演示数据通过 `-seedDemo` 注入。
+/// 调试与截图流水线通过 `-initialTab` / `-worldTab` / `-readerPanel` 等参数导航至指定状态。
 enum LaunchArguments {
     static var initialTab: String? { value(after: "-initialTab") }
     static var worldTab: String? { value(after: "-worldTab") }
@@ -21,7 +20,6 @@ enum LaunchArguments {
     static var mockStream: Bool { contains("-mockStream") }
     /// DEBUG：进入创作页后自动发一条指令。
     static var mockAutoSend: Bool { contains("-mockAutoSend") }
-    static var seedsDemo: Bool { contains("-seedDemo") }
     static var runsSelfCheck: Bool { contains("-runSelfCheck") }
 
     private static func value(after flag: String) -> String? {

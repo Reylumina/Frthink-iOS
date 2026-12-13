@@ -261,10 +261,12 @@ extension SelfCheck {
             let msgs = obj["messages"] as? [[String: Any]] ?? []
             try expect(msgs.first?["role"] as? String == "user", "Anthropic 首条非 system 消息必须为 user")
             try expect(msgs.count == 3, "连续两条 user 应合并为一条")
-            try expect((obj["thinking"] as? [String: Any])?["type"] as? String == "enabled",
-                       "Anthropic 开启思考应发 thinking.enabled")
-            try expect(obj["temperature"] as? Double == 1.0,
-                       "Anthropic 开启思考时 temperature 应为 1.0")
+            try expect((obj["thinking"] as? [String: Any])?["type"] as? String == "adaptive",
+                       "Anthropic 开启思考应发 thinking.adaptive")
+            try expect((obj["output_config"] as? [String: Any])?["effort"] as? String == "high",
+                       "Anthropic 开启思考应发顶层 output_config.effort")
+            try expect(obj["temperature"] == nil,
+                       "Anthropic 2026-10-21 协议不再发送 temperature")
 
             let toolReq = LLMRequest(
                 model: "claude-opus-5-5",
@@ -714,48 +716,6 @@ extension SelfCheck {
             return "空正文世界书块 ok"
         }
 
-        // 世界字段追加：换行分隔，禁止将新增事实拼接为连续分号
-        check("world.mergePunctuation") {
-            let merged = WorldMerge.appended("旧事实。", "新事实一。新事实二。")
-            try expect(
-                merged == "旧事实。\n新事实一。\n新事实二。",
-                "追加结果不应使用分号连接：\(merged)"
-            )
-            try expect(!merged.contains("；"), "追加结果里不应出现分号")
-            return "换行追加 ok"
-        }
-
-        // 事件卡合并：同名仅补充字段、空标题忽略、其他事件新增，禁止全表覆盖重写。
-        check("world.mergeEvents") {
-            let existing = [
-                EventCard(title: "雨夜来客", characters: ["林昭"], cause: "林昭找书")
-            ]
-            let result = WorldMerge.mergeEvents(
-                existing: existing,
-                incoming: [
-                    EventCard(
-                        title: "雨夜来客",
-                        scene: "旧书店",
-                        characters: ["林昭", "沈默"],
-                        cause: "林昭找书。答应帮忙。"
-                    ),
-                    EventCard(title: "   "),
-                    EventCard(title: "次日清晨", scene: "码头"),
-                ]
-            )
-            try expect(result.cards.count == 2, "事件数不对：\(result.cards.count)")
-            try expect(result.added == 1, "新增数不对：\(result.added)")
-            try expect(result.updated == 1, "更新数不对：\(result.updated)")
-            try expect(result.skipped == 1, "空标题应跳过：\(result.skipped)")
-            let merged = result.cards[0]
-            try expect(merged.scene == "旧书店", "空场景没有补入")
-            try expect(merged.characters == ["林昭", "沈默"], "人物没有去重并入")
-            try expect(merged.cause.contains("答应帮忙"), "旧原因后没有追加新原因")
-            try expect(merged.cause.hasPrefix("林昭找书"), "旧原因被覆盖")
-            try expect(merged.id == existing[0].id, "同名事件换了 ID，列表会跳")
-            return "同名合并 / 空标题跳过 / 新事件保留 ok"
-        }
-
         // 宇宙条目：全局启用与本书勾选，缺一不可
         check("universe.enabledGate") {
             var settings = AppSettings()
@@ -782,43 +742,6 @@ extension SelfCheck {
             )
             try expect(decoded.enabled, "旧存档缺少 enabled 时应默认启用")
             return "宇宙全局启用 / 本书勾选 ok"
-        }
-
-        // 世界 JSON 校验：两个事件数组同时出现、别称类型不对都要报错
-        check("world.jsonValidation") {
-            let duplicated = """
-            {"events":[{"title":"甲","cause":"因"}],\
-            "plot_events":[{"title":"乙","cause":"因"}]}
-            """
-            do {
-                _ = try WorldJSON.parseEvents(duplicated)
-                throw WorldRunError(message: "同时给两个事件数组时应当报错")
-            } catch let error as WorldJSONError {
-                try expect(
-                    error.localizedDescription.contains("唯一事件数组"),
-                    "事件数组报错文案不对：\(error.localizedDescription)"
-                )
-            }
-
-            let badAlias = #"{"characters":[{"name":"甲","aliases":42}]}"#
-            do {
-                _ = try WorldJSON.parseWorldRefresh(badAlias)
-                throw WorldRunError(message: "别称类型错误时应当报错")
-            } catch let error as WorldJSONError {
-                try expect(
-                    error.localizedDescription.contains("人物别称格式无效"),
-                    "别称报错文案不对：\(error.localizedDescription)"
-                )
-            }
-
-            let single = try WorldJSON.parseEvents(
-                #"{"plot_events":[{"title":"乙","cause":"因"}]}"#
-            )
-            try expect(
-                single.count == 1 && single[0].title == "乙",
-                "只给 plot_events 时应能解析"
-            )
-            return "事件数组与别称校验 ok"
         }
 
     }

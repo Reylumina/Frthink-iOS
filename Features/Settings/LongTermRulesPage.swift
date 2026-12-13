@@ -139,9 +139,9 @@ struct LongTermRulesPage: View {
             now: now
         )
         if changed {
-            session.syncWorldChangesIntoNarrativeState(
-                settingsCorpusLibraries: store.settings.corpusLibraries,
-                syncLongTermRules: true
+            _ = NarrativeViewSupport.syncLongTermRulesToDirectives(
+                session: session,
+                store: store
             )
             session.scheduleSave()
             store.toast = "摘要已保存"
@@ -159,12 +159,12 @@ struct LongTermRulesPage: View {
             store.toast = "没有可恢复的历史版本"
             return
         }
-        session.syncWorldChangesIntoNarrativeState(
-            settingsCorpusLibraries: store.settings.corpusLibraries,
-            syncLongTermRules: true
+        _ = NarrativeViewSupport.syncLongTermRulesToDirectives(
+            session: session,
+            store: store
         )
         session.scheduleSave()
-        store.toast = "已恢复上一个摘要版本"
+        store.toast = "已恢复上一摘要版本"
         await reloadRules()
     }
 }

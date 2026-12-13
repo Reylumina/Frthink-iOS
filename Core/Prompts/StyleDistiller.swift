@@ -126,127 +126,163 @@ enum StyleDistiller {
         var technique: String
     }
 
+    private struct ExemplarCandidate {
+        let index: Int
+        let text: String
+        let fp: LinguisticFingerprint
+    }
+
+    private static let exemplarMinChars = 180
+    private static let exemplarMinSentences = 3
+    private static let exemplarChunkTokenBudget = 400
+    private static let exemplarScoreBucketScale = 200.0
+
     /// 综合全书语言指纹质心、四类语域槽位与篇章位置分散度，抽取最多 `maxCount` 段成段原著候选节选。
     /// 第 0 位固定为最接近全书语言指纹的质心段，供下游冷启动基线复用；其余槽位依次覆盖低对白叙述、快节奏短句、平衡穿插与舒缓长句，并保持篇章位置分散。
     static func selectExemplarPassages(from text: String, maxCount: Int = 5) -> [String] {
-        let sentenceEnds = CharacterSet(charactersIn: "。！？!?")
-        func isQualified(_ chunk: String) -> Bool {
-            guard chunk.count >= 180 else { return false }
-            let endCount = chunk.unicodeScalars.filter { sentenceEnds.contains($0) }.count
-            return endCount >= 3
-        }
+        guard maxCount > 0 else { return [] }
+        let candidates = buildExemplarCandidates(from: text)
+        guard !candidates.isEmpty else { return [] }
 
-        let chunks = WorldDigest.chunks(of: text, tokenBudget: 400, overlapTokens: 0)
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter(isQualified)
-        guard !chunks.isEmpty, maxCount > 0 else { return [] }
-
-        struct ChunkCandidate {
-            let index: Int
-            let text: String
-            let fp: LinguisticFingerprint
-        }
-
-        let candidates: [ChunkCandidate] = chunks.enumerated().map { idx, chunk in
-            ChunkCandidate(index: idx, text: chunk, fp: analyzeFingerprint(chunk))
-        }
         let bookFP = analyzeFingerprint(text)
         let dialogueCeiling = max(0.55, bookFP.dialogueRatio + 0.25)
         let safeAvgLen = max(12.0, bookFP.averageSentenceLength)
-
-        func centroidScore(_ c: ChunkCandidate) -> Double {
-            let dialogueDist = abs(c.fp.dialogueRatio - bookFP.dialogueRatio)
-            let shortDist = abs(c.fp.shortSentenceRatio - bookFP.shortSentenceRatio)
-            let lenDist = min(1.5, abs(c.fp.averageSentenceLength - bookFP.averageSentenceLength) / safeAvgLen)
-            let dialogueSpike = c.fp.dialogueRatio > dialogueCeiling
-                ? (c.fp.dialogueRatio - dialogueCeiling) * 2.5
-                : 0.0
-            let openingPenalty = (candidates.count >= 6 && c.index == 0) ? 0.12 : 0.0
-            return dialogueDist * 1.0 + shortDist * 0.7 + lenDist * 0.5 + dialogueSpike + openingPenalty
+        let centroidScorer: (ExemplarCandidate) -> Double = { candidate in
+            centroidDistance(
+                candidate,
+                bookFP: bookFP,
+                dialogueCeiling: dialogueCeiling,
+                safeAvgLen: safeAvgLen,
+                totalCandidates: candidates.count
+            )
         }
 
-        func centroidBucket(_ c: ChunkCandidate) -> Int {
-            Int((centroidScore(c) * 200.0).rounded())
-        }
-
-        guard let centroid = candidates.min(by: { lhs, rhs in
-            let lBucket = centroidBucket(lhs)
-            let rBucket = centroidBucket(rhs)
-            if lBucket != rBucket { return lBucket < rBucket }
-            return lhs.index < rhs.index
-        }) else {
+        guard let centroid = bestCandidate(in: candidates, score: centroidScorer) else {
             return []
         }
-
-        if maxCount == 1 {
-            return [centroid.text]
-        }
+        if maxCount == 1 { return [centroid.text] }
         if candidates.count <= maxCount {
-            var ordered = [centroid.text]
-            for c in candidates where c.index != centroid.index {
-                ordered.append(c.text)
-            }
-            return Array(ordered.prefix(maxCount))
+            let others = candidates.filter { $0.index != centroid.index }.map(\.text)
+            return Array(([centroid.text] + others).prefix(maxCount))
         }
 
-        var selectedIndices: [Int] = [centroid.index]
+        var selectedIndices = [centroid.index]
         var usedIndices: Set<Int> = [centroid.index]
         let minGap = max(1, candidates.count / (maxCount * 2))
 
-        func pickBest(score: (ChunkCandidate) -> Double) {
-            guard selectedIndices.count < maxCount else { return }
-            let remaining = candidates.filter { !usedIndices.contains($0.index) }
-            guard !remaining.isEmpty else { return }
-            let spaced = remaining.filter { candidate in
-                selectedIndices.allSatisfy { abs(candidate.index - $0) >= minGap }
-            }
-            let pool = spaced.isEmpty ? remaining : spaced
-            if let best = pool.min(by: { lhs, rhs in
-                let lBucket = Int((score(lhs) * 200.0).rounded())
-                let rBucket = Int((score(rhs) * 200.0).rounded())
-                if lBucket != rBucket { return lBucket < rBucket }
-                return lhs.index < rhs.index
-            }) {
-                usedIndices.insert(best.index)
-                selectedIndices.append(best.index)
-            }
+        for scorer in registerSlotScorers(bookFP: bookFP, dialogueCeiling: dialogueCeiling, safeAvgLen: safeAvgLen) {
+            guard selectedIndices.count < maxCount else { break }
+            pickNextCandidate(
+                from: candidates,
+                selected: &selectedIndices,
+                used: &usedIndices,
+                minGap: minGap,
+                score: scorer
+            )
         }
-
-        // 槽位 1：低对白叙述/描写段
-        pickBest { c in
-            let overLowDialogue = max(0.0, c.fp.dialogueRatio - 0.15) * 3.0
-            return overLowDialogue + c.fp.dialogueRatio * 0.5 + abs(c.fp.shortSentenceRatio - 0.35) * 0.3
-        }
-
-        // 槽位 2：快节奏短句段（过滤高对白，避免把纯短问答误判为动作快节奏）
-        pickBest { c in
-            let dialogueCap = max(0.35, bookFP.dialogueRatio)
-            let overCap = c.fp.dialogueRatio > dialogueCap ? (c.fp.dialogueRatio - dialogueCap) * 3.0 : 0.0
-            return (1.0 - c.fp.shortSentenceRatio) + overCap
-        }
-
-        // 槽位 3：叙事与对白平衡段
-        pickBest { c in
-            let floorPenalty = (bookFP.dialogueRatio >= 0.08 && c.fp.dialogueRatio < 0.05) ? 0.6 : 0.0
-            let overCeiling = c.fp.dialogueRatio > dialogueCeiling
-                ? (c.fp.dialogueRatio - dialogueCeiling) * 2.5
-                : 0.0
-            return abs(c.fp.dialogueRatio - bookFP.dialogueRatio) * 1.2 + floorPenalty + overCeiling
-        }
-
-        // 槽位 4：舒缓长句/心理段
-        pickBest { c in
-            let overDialogue = c.fp.dialogueRatio > 0.22 ? (c.fp.dialogueRatio - 0.22) * 2.5 : 0.0
-            let lenNorm = min(1.0, c.fp.averageSentenceLength / max(24.0, safeAvgLen * 1.25))
-            return c.fp.shortSentenceRatio * 0.9 + (1.0 - lenNorm) * 0.6 + overDialogue
-        }
-
-        // 超过 5 个槽位时，按质心近似度与位置分散继续补齐
         while selectedIndices.count < maxCount && usedIndices.count < candidates.count {
-            pickBest(score: centroidScore)
+            pickNextCandidate(
+                from: candidates,
+                selected: &selectedIndices,
+                used: &usedIndices,
+                minGap: minGap,
+                score: centroidScorer
+            )
         }
-
         return selectedIndices.map { candidates[$0].text }
+    }
+
+    private static func buildExemplarCandidates(from text: String) -> [ExemplarCandidate] {
+        let sentenceEnds = CharacterSet(charactersIn: "。！？!?")
+        let chunks = WorldDigest.chunks(of: text, tokenBudget: exemplarChunkTokenBudget, overlapTokens: 0)
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { chunk in
+                guard chunk.count >= exemplarMinChars else { return false }
+                return chunk.unicodeScalars.filter { sentenceEnds.contains($0) }.count >= exemplarMinSentences
+            }
+        return chunks.enumerated().map { idx, chunk in
+            ExemplarCandidate(index: idx, text: chunk, fp: analyzeFingerprint(chunk))
+        }
+    }
+
+    private static func centroidDistance(
+        _ c: ExemplarCandidate,
+        bookFP: LinguisticFingerprint,
+        dialogueCeiling: Double,
+        safeAvgLen: Double,
+        totalCandidates: Int
+    ) -> Double {
+        let dialogueDist = abs(c.fp.dialogueRatio - bookFP.dialogueRatio)
+        let shortDist = abs(c.fp.shortSentenceRatio - bookFP.shortSentenceRatio)
+        let lenDist = min(1.5, abs(c.fp.averageSentenceLength - bookFP.averageSentenceLength) / safeAvgLen)
+        let dialogueSpike = c.fp.dialogueRatio > dialogueCeiling
+            ? (c.fp.dialogueRatio - dialogueCeiling) * 2.5
+            : 0.0
+        let openingPenalty = (totalCandidates >= 6 && c.index == 0) ? 0.12 : 0.0
+        return dialogueDist + shortDist * 0.7 + lenDist * 0.5 + dialogueSpike + openingPenalty
+    }
+
+    private static func bestCandidate(
+        in pool: [ExemplarCandidate],
+        score: (ExemplarCandidate) -> Double
+    ) -> ExemplarCandidate? {
+        pool.min { lhs, rhs in
+            let lBucket = Int((score(lhs) * exemplarScoreBucketScale).rounded())
+            let rBucket = Int((score(rhs) * exemplarScoreBucketScale).rounded())
+            if lBucket != rBucket { return lBucket < rBucket }
+            return lhs.index < rhs.index
+        }
+    }
+
+    private static func pickNextCandidate(
+        from candidates: [ExemplarCandidate],
+        selected: inout [Int],
+        used: inout Set<Int>,
+        minGap: Int,
+        score: (ExemplarCandidate) -> Double
+    ) {
+        let remaining = candidates.filter { !used.contains($0.index) }
+        guard !remaining.isEmpty else { return }
+        let spaced = remaining.filter { candidate in
+            selected.allSatisfy { abs(candidate.index - $0) >= minGap }
+        }
+        guard let best = bestCandidate(in: spaced.isEmpty ? remaining : spaced, score: score) else { return }
+        used.insert(best.index)
+        selected.append(best.index)
+    }
+
+    private static func registerSlotScorers(
+        bookFP: LinguisticFingerprint,
+        dialogueCeiling: Double,
+        safeAvgLen: Double
+    ) -> [(ExemplarCandidate) -> Double] {
+        [
+            // 槽位 1：低对白叙述/描写段
+            { c in
+                let overLowDialogue = max(0.0, c.fp.dialogueRatio - 0.15) * 3.0
+                return overLowDialogue + c.fp.dialogueRatio * 0.5 + abs(c.fp.shortSentenceRatio - 0.35) * 0.3
+            },
+            // 槽位 2：快节奏短句段（抑高对白）
+            { c in
+                let dialogueCap = max(0.35, bookFP.dialogueRatio)
+                let overCap = c.fp.dialogueRatio > dialogueCap ? (c.fp.dialogueRatio - dialogueCap) * 3.0 : 0.0
+                return (1.0 - c.fp.shortSentenceRatio) + overCap
+            },
+            // 槽位 3：叙事与对白平衡段
+            { c in
+                let floorPenalty = (bookFP.dialogueRatio >= 0.08 && c.fp.dialogueRatio < 0.05) ? 0.6 : 0.0
+                let overCeiling = c.fp.dialogueRatio > dialogueCeiling
+                    ? (c.fp.dialogueRatio - dialogueCeiling) * 2.5
+                    : 0.0
+                return abs(c.fp.dialogueRatio - bookFP.dialogueRatio) * 1.2 + floorPenalty + overCeiling
+            },
+            // 槽位 4：舒缓长句/心理段
+            { c in
+                let overDialogue = c.fp.dialogueRatio > 0.22 ? (c.fp.dialogueRatio - 0.22) * 2.5 : 0.0
+                let lenNorm = min(1.0, c.fp.averageSentenceLength / max(24.0, safeAvgLen * 1.25))
+                return c.fp.shortSentenceRatio * 0.9 + (1.0 - lenNorm) * 0.6 + overDialogue
+            },
+        ]
     }
 
     /// 构造文风提炼请求，结合样章与语言统计生成简短仿写规范。
@@ -257,7 +293,7 @@ enum StyleDistiller {
         inputBudget: Int
     ) -> [LLMMessage] {
         let system = """
-        根据给定样章与语言统计，提炼一份可直接执行的中文仿写规范（450 字以内）。
+        根据给定样章与语言统计，提炼可直接执行的中文仿写规范（450 字以内）。
         聚焦可迁移的句式、节奏、用词与段落组织，可用简短原词作例证，不复述剧情，不写泛泛评价。
 
         按以下三个小标题分块（小标题单独成行，下方用短句分条，不用 >、+、---、代码块或 **）：
@@ -642,19 +678,13 @@ enum StyleDistiller {
             abs(queryFingerprint.shortSentenceRatio - textFP.shortSentenceRatio) * 2.0
         )
 
-        var registerBonus = 0.0
-        if let requestedScene, let sampleScene = profile.sceneType, requestedScene == sampleScene {
-            registerBonus += 0.8
-        } else {
-            let label = entry.entryName
-            if explicitDialogueRequest && (label.contains("对白") || label.contains("对话")) {
-                registerBonus += 0.4
-            }
-            if queryFingerprint.shortSentenceRatio >= 0.45
-                && (label.contains("短句") || label.contains("节奏") || label.contains("动作")) {
-                registerBonus += 0.4
-            }
-        }
+        let registerBonus = computeRegisterBonus(
+            requestedScene: requestedScene,
+            sampleScene: profile.sceneType,
+            label: entry.entryName,
+            explicitDialogueRequest: explicitDialogueRequest,
+            queryShortSentenceRatio: queryFingerprint.shortSentenceRatio
+        )
         let dialogueExcessPenalty: Double
         if !explicitDialogueRequest && textFP.dialogueRatio > dialogueCap {
             dialogueExcessPenalty = -(textFP.dialogueRatio - dialogueCap) * 2.0
@@ -668,5 +698,27 @@ enum StyleDistiller {
             + shortRatioSim * 0.3
             + registerBonus
             + dialogueExcessPenalty
+    }
+
+    private static func computeRegisterBonus(
+        requestedScene: String?,
+        sampleScene: String?,
+        label: String,
+        explicitDialogueRequest: Bool,
+        queryShortSentenceRatio: Double
+    ) -> Double {
+        if let requestedScene, let sampleScene, requestedScene == sampleScene {
+            return 0.8
+        }
+        var bonus = 0.0
+        let isDialogueLabel = label.contains("对白") || label.contains("对话")
+        if explicitDialogueRequest && isDialogueLabel {
+            bonus += 0.4
+        }
+        let isFastPaceLabel = label.contains("短句") || label.contains("节奏") || label.contains("动作")
+        if queryShortSentenceRatio >= 0.45 && isFastPaceLabel {
+            bonus += 0.4
+        }
+        return bonus
     }
 }

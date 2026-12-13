@@ -32,14 +32,24 @@ enum PyramidConsolidator {
 
     static func buildSceneRollupMessages(cards: [String]) -> [LLMMessage] {
         buildRollupMessages(
-            system: "将连续的场拍记录合并为一条紧凑、客观的阶段摘要（不超过 120 字），保留核心事件因果、关键地点与人物关系变化。只输出纯文本一两句话，不要加项目符号或前缀。",
+            system: """
+            【任务】将连续场拍记录合并为紧凑、客观的阶段摘要。
+            【硬性约束】
+            1. 保留核心事件因果、关键地点与人物关系变化，剥离感官与情绪渲染。
+            2. 控制在 120 字以内，只输出纯文本一至两句话，不加项目符号、编号或前缀。
+            """,
             items: cards
         )
     }
 
     static func buildVolumeRollupMessages(plotlines: [String]) -> [LLMMessage] {
         buildRollupMessages(
-            system: "将按时间推进的阶段情节合并为一条全书卷纲脉络（不超过 150 字），保留核心主线推进与主要矛盾转折。只输出纯文本，不要加项目符号或多余解释。",
+            system: """
+            【任务】将按时间推进的阶段情节合并为全书卷纲脉络。
+            【硬性约束】
+            1. 保留核心主线推进、关键决策与主要矛盾转折，剔除局部细节。
+            2. 控制在 150 字以内，只输出纯文本，不加项目符号、编号或多余解释。
+            """,
             items: plotlines
         )
     }

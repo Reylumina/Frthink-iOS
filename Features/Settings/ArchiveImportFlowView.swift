@@ -1,4 +1,4 @@
-// 本文件负责：存档导入的结果页 —— 阶段进度、覆盖确认、完成摘要。
+// 存档导入结果页：阶段进度、覆盖确认与完成摘要。
 // 状态机在 `ArchiveImportController.swift`，这里只读它的状态。
 
 import Foundation

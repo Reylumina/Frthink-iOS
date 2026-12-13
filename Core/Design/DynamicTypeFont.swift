@@ -8,7 +8,7 @@ import SwiftUI
 import UIKit
 
 enum DynamicTypeFont {
-    /// 将设置中的字号基数按指定 Dynamic Type 档位进行缩放。
+    /// 按指定 Dynamic Type 档位缩放设置字号基数。
     static func bodySize(_ base: Double, dynamicTypeSize: DynamicTypeSize) -> CGFloat {
         let traits = UITraitCollection(
             preferredContentSizeCategory: dynamicTypeSize.contentSizeCategory

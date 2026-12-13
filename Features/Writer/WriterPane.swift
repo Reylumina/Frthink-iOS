@@ -1,4 +1,4 @@
-// 本文件负责：码字机 —— ChatBot 单栏对话与全屏正文。
+// 码字机：单栏对话与全屏正文编辑。
 //
 // 界面采用对话优先布局，底部常驻输入条；正文承载于独立全屏页面，保障移动端横向展示空间。
 
@@ -174,7 +174,7 @@ struct WriterPane: View {
                 return "只保留当前展示的版本，其余版本会被删除且无法恢复。"
             case .delete(let message):
                 if message.variants.count <= 1 {
-                    return "当前气泡仅有一个版本，删除后将彻底移除且无法恢复。"
+                    return "当前气泡仅剩单版，删除后无法恢复。"
                 }
                 return "只删除当前展示的第 \(message.selectedVariant + 1) 版，其余 \(message.variants.count - 1) 个版本保留。"
             case .deleteMessage:
@@ -311,13 +311,9 @@ struct WriterPane: View {
         if LaunchArguments.streamPreview {
             let message = session.beginAssistantMessage(model: "stream-preview")
             let preview = """
-            林昭把梯子挪到最里侧的书架前。灰尘在手电的光柱里浮着，像静止的雪。
+            第一段测试预览文本，用于检验流式排版、行高与段落间距。
 
-            ninety-two 年的那批书堆在最底层，纸页边缘已经发脆。她抽出第三本的时候，有什么东西从书页间滑了出来，轻飘飘地落在她脚边。
-
-            是一封信。信封上写着地址，邮票还在，却从来没有盖过邮戳。
-
-            「这个……」她把信捡起来，指尖有点抖。窗外的雨声突然变得很远，整间书店像是被谁按下了静音键。
+            第二段测试预览文本，用于检验多段落滚动与气泡高度自适应。
             """
             controller.debugStartPreview(text: preview, messageID: message.id)
         }
@@ -326,7 +322,7 @@ struct WriterPane: View {
             Task { @MainActor in
                 await Task.yield()
                 _ = controller.send(
-                    "写一段雨夜旧书店的正文，让林昭发现一封信。",
+                    "继续写下一段测试正文。",
                     session: session,
                     store: store
                 )
@@ -339,12 +335,8 @@ struct WriterPane: View {
         dismissKeyboard()
         controller.checkpoint(session: session)
 
-        // 校验活跃项目标识：仅在切换书稿时释放旧任务与撤销栈，Tab 切换与内存警告均保留活跃状态。
-        let projectID = session.project.id
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
-            let stillActive = UserDefaults.standard.string(forKey: RootView.activeProjectKey) == projectID
-            guard !stillActive else { return }
+        // 仅当活跃书稿已切换（而非同书切 Tab）时立即中止旧控制器并清空撤销栈，消除延迟竞态。
+        if store.activeProjectID != session.project.id {
             discardUndoActions()
             if controller.isBusy {
                 controller.stop()

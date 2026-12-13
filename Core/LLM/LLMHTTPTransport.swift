@@ -46,13 +46,37 @@ enum LLMHTTPTransport {
     }
 
     /// 排空非 2xx 响应的错误字节流，上限 16 KB 防止异常响应占满内存。
+    private static let errorDrainLimitBytes = 16_384
+
     static func drain(_ bytes: URLSession.AsyncBytes) async throws -> String {
         var collected = ""
         for try await line in bytes.lines {
             collected += line + "\n"
-            if collected.count >= 16_384 { break }
+            if collected.count >= errorDrainLimitBytes { break }
         }
         return collected
+    }
+
+    /// 统一消费 `ThinkTagStreamSplitter` 产出的增量事件，消除四端流式解析中的重复嵌套循环。
+    static func emitSplitEvents(
+        _ events: [LLMStreamEvent],
+        output: inout String,
+        reasoning: inout String,
+        emitted: inout Bool,
+        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
+    ) {
+        for event in events {
+            emitted = true
+            switch event {
+            case .delta(let delta):
+                output += delta
+            case .reasoning(let delta):
+                reasoning += delta
+            case .toolCalls, .finished:
+                break
+            }
+            continuation.yield(event)
+        }
     }
 
     /// 包装流式执行体，将结构化并发取消与 URLError 取消统一归类为 `LLMError.cancelled`。

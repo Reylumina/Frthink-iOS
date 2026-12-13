@@ -4,106 +4,9 @@ import Foundation
 extension SelfCheck {
     @MainActor
     static func runWorldAndWriterChecks() {
-        // 事件字段并段：模型按行输出单句时，不可直接展示为短句列表
-        check("world.eventProse") {
-            let raw = #"{"events":[{"title":"雨夜","scene":"旧书店。\n雨声很密。","development":"她推门。\n他抬头。","consequence":"两人相认。"}]}"#
-            let events = try WorldJSON.parseEvents(raw)
-            try expect(events.count == 1, "应解析出一条事件")
-            try expect(
-                events[0].scene == "旧书店。雨声很密。",
-                "场景换行未并段：\(events[0].scene)"
-            )
-            try expect(
-                events[0].development == "她推门。他抬头。",
-                "经过换行未并段：\(events[0].development)"
-            )
-
-            // 空行作为段落分隔：段内合并单句，段间保留换行，避免长段落文本被压缩为单一文本块
-            let paragraphic = #"{"events":[{"title":"雨夜","development":"她推门。\n他抬头。\n\n两人对视。\n谁都没说话。","consequence":"相认。"}]}"#
-            let split = try WorldJSON.parseEvents(paragraphic)
-            try expect(
-                split[0].development == "她推门。他抬头。\n\n两人对视。谁都没说话。",
-                "空行分段未保留：\(split[0].development)"
-            )
-
-            // 缺失标点、半角标点及列表符号均需在解析阶段完成修正
-            let messy = #"{"events":[{"title":"雨夜。","scene":"- 旧书店\n- 雨声很密","development":"她推门.\n他抬头!","consequence":"两人相认"}]}"#
-            let fixed = try WorldJSON.parseEvents(messy)
-            try expect(fixed[0].title == "雨夜", "标题应去掉句读：\(fixed[0].title)")
-            try expect(
-                fixed[0].scene == "旧书店，雨声很密。",
-                "列表符号或分隔标点未修：\(fixed[0].scene)"
-            )
-            try expect(
-                fixed[0].development == "她推门。他抬头！",
-                "半角标点未转全角：\(fixed[0].development)"
-            )
-            try expect(
-                fixed[0].consequence == "两人相认。",
-                "段末缺句号未补：\(fixed[0].consequence)"
-            )
-
-            // 反向宽度变换来自 Foundation；中文行里的半角标点通过其转换为全角标点
-            try expect(
-                ",".applyingTransform(.fullwidthToHalfwidth, reverse: true) == "，",
-                "Foundation 反向宽度变换不可用"
-            )
-
-            let edge = #"{"events":[{"title":" 雨夜！！ ","scene":"她推门，。他抬头","development":"她推门 。他抬头。。","consequence":"他说：“走...”"}]}"#
-            let cleaned = try WorldJSON.parseEvents(edge)
-            try expect(cleaned[0].title == "雨夜", "标题未去句读：\(cleaned[0].title)")
-            try expect(
-                cleaned[0].scene == "她推门。他抬头。",
-                "逗号紧贴句号未清：\(cleaned[0].scene)"
-            )
-            try expect(
-                cleaned[0].development == "她推门。他抬头。",
-                "重复句号或标点前空格未清：\(cleaned[0].development)"
-            )
-            try expect(
-                cleaned[0].consequence == "他说：“走……”",
-                "省略号未统一：\(cleaned[0].consequence)"
-            )
-            return "事件字段并段与标点修复 ok"
-        }
-
-        // 大作品模式：不少于 50 万码点采用单前缀策略，前缀按 1.2 安全系数控制上下文预算
-        check("world.wholeTextPlan") {
-            let threshold = WorldDigest.wholeTextCodePointThreshold
-            try expect(
-                WorldDigest.usesWholeTextPass(String(repeating: "甲", count: threshold)),
-                "达到阈值时应走大书模式"
-            )
-            try expect(
-                !WorldDigest.usesWholeTextPass(String(repeating: "甲", count: threshold - 1)),
-                "低于阈值时不应走大书模式"
-            )
-            let text = String(repeating: "甲", count: 200)
-            let prefix = WorldDigest.prefixChunk(of: text, tokenBudget: 100)
-            try expect(
-                !prefix.isEmpty && prefix.count < text.count,
-                "前缀应非空且短于全文，实际 \(prefix.count)"
-            )
-            try expect(
-                TokenEstimator.estimate(prefix) <= 100,
-                "前缀超出预算：\(TokenEstimator.estimate(prefix))"
-            )
-            try expect(
-                WorldDigest.prefixChunk(of: text, tokenBudget: 10_000) == text,
-                "预算充足时应返回全文"
-            )
-            return "大书阈值 / 前缀切分 ok"
-        }
-
-        // P11/P53 的块形状是「一行一个字段：值」。合并按换行追加新事实，
-        // 字段值中的换行符在渲染时需替换为「；」，避免产生无标签前缀的悬空行。
+        // P11/P53 的块形状是「一行一个字段：值」。字段值中的换行符在渲染时需替换为「；」。
         check("world.fieldOneLine") {
-            // 合并真实产出的形状：`appended` 用换行接新事实。
-            let mergedPersonality = WorldMerge.appended("冷静。", "克制。")
-            try expect(
-                mergedPersonality.contains("\n"),
-                "前置条件不成立：合并结果应是多行"
-            )
+            let mergedPersonality = "冷静。\n克制。"
             let card = CharacterCard(
                 name: "林昭",
                 personality: mergedPersonality,
@@ -143,41 +46,20 @@ extension SelfCheck {
             return "人物卡/事件卡字段单行渲染 ok"
         }
 
-        // 说明文字包含括号时不可误作为 JSON 截断边界；代码块围栏与空数组均需支持正确解析。
+        // 说明文字包含括号时不可误作为 JSON 截断边界；代码块围栏需支持正确提取。
         check("world.jsonExtraction") {
             let withNote = "先说明一下（[别名] 也要写全）：\n{\"characters\":[{\"name\":\"林昭\"}]}"
-            let parsed = try WorldJSON.parseWorldRefresh(withNote)
+            let extracted = WorldJSON.extractJSON(from: withNote) ?? ""
             try expect(
-                parsed.characters.first?.name == "林昭",
+                extracted.contains("\"林昭\""),
                 "前置说明里的方括号截走了 JSON"
             )
             let fenced = "```json\n{\"characters\":[{\"name\":\"沈默\"}]}\n```"
             try expect(
-                try WorldJSON.parseWorldRefresh(fenced).characters.first?.name == "沈默",
-                "围栏 JSON 未解析"
+                (WorldJSON.extractJSON(from: fenced) ?? "").contains("\"沈默\""),
+                "围栏 JSON 未提取"
             )
-            try expect(try WorldJSON.parseEvents("[]").isEmpty, "空数组应解析成没有事件")
-            return "JSON 提取 / 围栏 / 空数组 ok"
-        }
-
-        // 事件卡人物字段仅接受数组或分隔字符串；对象或数值类型需按规范报错，
-        // 禁止静默处理为无人物角色。
-        check("world.eventCharacters") {
-            let bad = #"{"events":[{"title":"甲","characters":[{"name":"林昭"}]}]}"#
-            do {
-                _ = try WorldJSON.parseEvents(bad)
-                throw Failure(message: "对象形态的 characters 应当报错")
-            } catch let error as WorldJSONError {
-                try expect(
-                    error.localizedDescription.contains("事件卡人物格式无效"),
-                    "报错文案不对：\(error.localizedDescription)"
-                )
-            }
-            let ok = try WorldJSON.parseEvents(
-                #"{"events":[{"title":"甲","characters":"林昭、沈默"}]}"#
-            )
-            try expect(ok.first?.characters == ["林昭", "沈默"], "分隔字符串未解析成人物")
-            return "事件卡人物格式校验 ok"
+            return "JSON 提取 / 围栏 ok"
         }
 
         // 规则编辑页：页面处于打开状态且 AI 更新相同字段时，若草稿未被修改则采用新值，
@@ -256,63 +138,6 @@ extension SelfCheck {
             try expect(appliedCommit == .updated, "未取消时应写入，实际 \(appliedCommit)")
             try expect(appliedWorld.longTermRules == "新规则", "未取消时没有写入")
             return "取消不写摘要 / 不新增历史 ok"
-        }
-
-        // 素材断点：仅在正文前缀未变更时继续断点处理，正文变更则重新开始全量归纳。
-        check("world.materialCheckpoint") {
-            let manuscript = String(repeating: "甲", count: 100)
-            let prefix = String(manuscript.prefix(40))
-            var world = WorldBook()
-            world.materialSourceProgress["imitation"] = MaterialSourceProgress(
-                processedUtf16: 40,
-                prefixHash: ContentHash.of(prefix),
-                promptHash: ContentHash.of("P40-P43")
-            )
-            try expect(
-                WorldMaterialWorkflow.materialStart(
-                    manuscript,
-                    key: "imitation",
-                    world: world
-                ) == 40,
-                "前缀没变时应从断点继续"
-            )
-            world.materialSourceProgress["imitation"] = MaterialSourceProgress(
-                processedUtf16: 40,
-                prefixHash: ContentHash.of("别的正文"),
-                promptHash: ContentHash.of("P40-P43")
-            )
-            try expect(
-                WorldMaterialWorkflow.materialStart(
-                    manuscript,
-                    key: "imitation",
-                    world: world
-                ) == 0,
-                "前缀对不上时应从头归纳"
-            )
-            return "素材断点 / 前缀哈希 ok"
-        }
-
-        // P53 的已有事件随段数线性增长；按输入预算只保留最近的卡。
-        check("world.materialBudget") {
-            let events = (0..<500).map { index in
-                EventCard(
-                    title: "事件\(index)",
-                    cause: String(repeating: "因", count: 40)
-                )
-            }
-            let all = WorldMaterialWorkflow.promptEvents(events, budget: 1_000_000)
-            try expect(all.count == events.count, "预算充足时应带全部事件：\(all.count)")
-            let trimmed = WorldMaterialWorkflow.promptEvents(events, budget: 300)
-            try expect(trimmed.count < events.count, "预算不足时没有裁剪")
-            try expect(
-                trimmed.last?.title == events.last?.title,
-                "裁剪应保留最新的事件卡"
-            )
-            try expect(
-                WorldMaterialWorkflow.promptEvents(events, budget: 0).isEmpty,
-                "预算为 0 时不应带已有事件"
-            )
-            return "\(events.count) 张 → \(trimmed.count) 张 ok"
         }
 
         // 已有事件因上下文预算被裁减为空时，接口协议仍保持增量模式（P49/P51），不回退至初次归纳。
@@ -450,7 +275,6 @@ extension SelfCheck {
                     ChatMessage(role: .assistant, content: "上一段回复"),
                 ],
                 world: world,
-                assistantSupplement: "",
                 settings: settings,
                 projectID: "writer-check",
                 enabledUniverseEntryIDs: [],
@@ -469,25 +293,16 @@ extension SelfCheck {
                 "本轮指令没有进请求"
             )
             try expect(
-                prepared.sourceIds.contains("body:authoritative"),
-                "正文块没有进来源列表"
+                prepared.sourceIds.contains("narrative:frozen-prefix"),
+                "叙事编排前缀没有进来源列表"
             )
             let system = prepared.messages.first?.content ?? ""
             let joinedMessages = prepared.messages.map(\.content).joined(separator: "\n")
             try expect(joinedMessages.contains("末尾片段"), "正文末尾片段没有进请求")
             try expect(!joinedMessages.contains("开头标记"), "只发末尾时仍带了正文开头")
-            try expect(system.contains("雨夜来客"), "事件卡没有渲染进剧情梗概块")
             try expect(
                 !system.contains("旧梗概不应进提示词"),
-                "剧情梗概块错误地使用了 plotOutline 死字段"
-            )
-
-            // 没有事件卡时 P08 整块不出现，也不回落到 plotOutline。
-            snapshot.world.events = []
-            let withoutEvents = WriterPromptBuilder.prepare(snapshot)
-            try expect(
-                !withoutEvents.sourceIds.contains("world:plot-outline"),
-                "没有事件卡时仍生成了剧情梗概块"
+                "system 前缀错误地使用了 plotOutline 死字段"
             )
 
             snapshot.action = .continueWriting
@@ -525,47 +340,6 @@ extension SelfCheck {
                     && OpenAICompatiblePreset.match(baseURL: "https://api.moonshot.cn/v1") == .kimi
                     && OpenAICompatiblePreset.match(baseURL: "https://open.bigmodel.cn/api/paas/v4") == .zai,
                 "OpenAI 兼容预设反推不准确"
-            )
-
-            // 动态按需激活：仅在超预算时筛选命中/黏性人物并保持原始顺序，并将远期无关事件压缩为单行脉络。
-            var manyChars: [CharacterCard] = (0..<8).map {
-                CharacterCard(
-                    id: "c\($0)",
-                    name: "路人\($0)",
-                    identity: String(repeating: "背景设定", count: 30)
-                )
-            }
-            manyChars.append(CharacterCard(id: "c_target", name: "沈照", aliases: ["阿照"]))
-            let manyEvents: [EventCard] = (0..<10).map {
-                EventCard(
-                    id: "e\($0)",
-                    title: "事件\($0)",
-                    characters: $0 == 0 ? ["沈照"] : ["路人\($0)"],
-                    consequence: String(repeating: "结果\($0) ", count: 20)
-                )
-            }
-            var dynWorld = WorldBook()
-            dynWorld.characters = manyChars
-            dynWorld.events = manyEvents
-            let dynSel = DynamicContextSelector.select(
-                world: dynWorld,
-                scanText: "阿照推门进屋",
-                inputBudget: 400,
-                stickyCharacterIDs: ["c2"],
-                stickyEventIDs: [],
-                enabled: true
-            )
-            try expect(
-                dynSel.characters.contains { $0.id == "c_target" }
-                    && dynSel.characters.contains { $0.id == "c2" }
-                    && dynSel.characters.count < manyChars.count,
-                "超预算时动态人物筛选应保留别名命中与 Sticky 角色并过滤无关路人"
-            )
-            try expect(
-                dynSel.renderedEvents.contains("【前情脉络】")
-                    && dynSel.renderedEvents.contains("• 【事件1】")
-                    && dynSel.renderedEvents.contains("【事件9】"),
-                "超预算时动态事件分层应保留近期/关联事件全貌并压缩远期无关事件"
             )
 
             // 深度蒸馏器：语言统计、成段节选抽取、语域标签解析与显式隔离参考块构造。
@@ -865,21 +639,6 @@ extension SelfCheck {
             )
             try expect(assembly.corpus.count == 12, "语料注入条数应为 12，实际 \(assembly.corpus.count)")
             return "12 条全量注入 ok"
-        }
-
-        // 0.8.213 对齐：人物卡连通分量合并与句子标点合并
-        check("world.consolidateAndMerge") {
-            let cards = [
-                CharacterCard(name: "林昭", identity: "剑修"),
-                CharacterCard(name: "小昭", personality: "果决"),
-                CharacterCard(name: "林昭", goals: "寻剑", aliases: ["小昭"]),
-            ]
-            let consolidated = WorldMerge.consolidateConnected(cards)
-            try expect(consolidated.count == 1, "连通分量应合并为 1 张，实际 \(consolidated.count)")
-            let merged = WorldMerge.appended("冷静克制，言语不多", "冷静克制，言语不多\n重情重义，不喜张扬")
-            try expect(merged.contains("冷静克制，言语不多"), "原句丢失")
-            try expect(merged.contains("重情重义，不喜张扬"), "新增句丢失")
-            return "连通合并 + 逗号保留 ok"
         }
 
         // 0.8.213 对齐：译文目标默认为 body，旧 zh-CN 解码归一化为 body

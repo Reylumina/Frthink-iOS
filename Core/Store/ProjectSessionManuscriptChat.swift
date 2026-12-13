@@ -496,6 +496,7 @@ extension ProjectSession {
         lastSavedManuscript = nil
         editorWindow = nil
         isDirty = false
+        isSourceDirty = false
 
         self.project = project
         payload = fileStore.loadPayload(project.id)
@@ -511,6 +512,10 @@ extension ProjectSession {
             self.narrativeState = nil
             self.lastSavedNarrativeState = nil
             self.isNarrativeCorrupted = true
+        case .keyUnavailable:
+            self.narrativeState = nil
+            self.lastSavedNarrativeState = nil
+            self.isNarrativeCorrupted = false
         case .missing:
             self.narrativeState = nil
             self.lastSavedNarrativeState = nil
@@ -575,7 +580,7 @@ extension ProjectSession {
         scheduleSave()
     }
 
-    /// 自动换场剪枝：仅收起目标消息之前仍为 `.normal` 状态的旧场气泡，绝不覆盖用户手工设定或伤及新消息。
+    /// 自动换场剪枝：仅收起目标消息之前仍处于 `.normal` 状态的旧场气泡，保留用户手动设置与后续消息。
     @discardableResult
     func autoPruneMessagesBefore(messageID: String?, bridgeSummary: String) -> Int {
         guard let messageID,
@@ -792,40 +797,5 @@ extension ProjectSession {
 
     var lastAssistantMessage: ChatMessage? {
         payload.messages.last { $0.role == .assistant }
-    }
-}
-
-/// 从正文里扫出章节标题。
-///
-/// 正则取自 Android 端的字符串表，原文是：
-/// `^(?:第[零〇一二三四五六七八九十百千万两0-9]+[章节回卷部篇](?:[：:]?[^，,。！？!?；;：:]{0,48})?|…`
-enum ChapterScanner {
-    private static let pattern = #"^(?:第[零〇一二三四五六七八九十百千万两0-9]+[章节回卷部篇](?:[：:]?[^，,。！？!?；;：:]{0,48})?|[一二三四五六七八九十百]+[、．.]\s*[^，,。！？!?；;：:]{1,48}|序章|楔子|尾声|后记|番外(?:篇)?(?:第?[零〇一二三四五六七八九十百千万两0-9]+)?|Chapter\s+\d+(?:\b.*)?)$"#
-
-    private static let regex = try? NSRegularExpression(pattern: pattern)
-
-    static func scan(_ text: String) -> [Chapter] {
-        guard let regex else { return [] }
-        let ns = text as NSString
-        var chapters: [Chapter] = []
-        var lineStart = 0
-        while lineStart < ns.length {
-            let range = ns.lineRange(for: NSRange(location: lineStart, length: 0))
-            let line = ns.substring(with: range)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty, line.count <= 60 {
-                let candidate = line as NSString
-                if regex.firstMatch(
-                    in: line,
-                    options: [],
-                    range: NSRange(location: 0, length: candidate.length)
-                ) != nil {
-                    chapters.append(Chapter(title: line, location: range.location))
-                }
-            }
-            lineStart = range.location + range.length
-            if range.length == 0 { break }
-        }
-        return chapters
     }
 }

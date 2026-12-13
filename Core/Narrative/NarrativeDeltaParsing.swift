@@ -2,10 +2,10 @@ import Foundation
 
 extension DeltaExtractor {
 
-    // MARK: - 内部解析辅助
+    // MARK: - 基于 ExtractionSchema DTO 的强校验解析
 
-    static func parseFactsArray(
-        from object: [String: Any],
+    static func parseFactItems(
+        _ rawFacts: [ExtractionSchema.FactItemDTO],
         excerpt: String,
         nodeID: String,
         pageIndex: Int,
@@ -18,15 +18,10 @@ extension DeltaExtractor {
         ungroundedCount: inout Int
     ) -> [WorldFactEvent] {
         var factEvents: [WorldFactEvent] = []
-        let rawFacts = (object["facts"] as? [[String: Any]])
-            ?? (object["fact_events"] as? [[String: Any]])
-            ?? []
         for (idx, item) in rawFacts.enumerated() {
-            let rawEntityID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["entity_id", "entityID", "entity"])
-            let attribute = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["attribute", "attr"])
-            let value = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["value"])
-            let retracted = parseBool(item["retracted"]) ?? parseBool(item["is_retracted"]) ?? false
-            guard !rawEntityID.isEmpty, !attribute.isEmpty, (!value.isEmpty || retracted) else {
+            guard !item.entityID.isEmpty,
+                  !item.attribute.isEmpty,
+                  (!item.value.isEmpty || item.retracted) else {
                 continue
             }
 
@@ -34,7 +29,7 @@ extension DeltaExtractor {
             let resolvedEntityKind: EntityKind?
             if shouldResolveEntities {
                 switch entityLookup.resolve(
-                    rawID: rawEntityID,
+                    rawID: item.entityID,
                     mapping: idMapping,
                     newEntityRefs: newEntityRefs
                 ) {
@@ -46,36 +41,35 @@ extension DeltaExtractor {
                     continue
                 }
             } else {
-                resolvedEntityID = rawEntityID
+                resolvedEntityID = item.entityID
                 resolvedEntityKind = nil
             }
 
             guard let canonicalAttr = WorldFactEvent.canonicalAttribute(
-                attribute,
+                item.attribute,
                 entityKind: resolvedEntityKind
             ) else {
                 continue
             }
 
-            let quote = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["quote", "evidence"])
             let anchor = verifiedAnchor(
-                quote: quote,
+                quote: item.quote,
                 in: excerpt,
                 pageIndex: pageIndex,
                 baseUTF16Offset: baseUTF16Offset
             )
-            // 写前原文证据门控：未命中原文引用且非撤回事件的推测性事实拒绝写入活跃账本，防止错误锁定。
+            // 写前原文证据门控：未命中原文引用且非撤回事件的推测性事实拒绝写入活跃账本。
             guard let anchor else {
                 ungroundedCount += 1
-                if !retracted {
+                if !item.retracted {
                     continue
                 }
                 factEvents.append(
                     WorldFactEvent(
-                        id: "\(nodeID)_fact_\(idx)_\(SummaryKey.sha256Hex("\(resolvedEntityID):\(canonicalAttr):\(value)").prefix(8))",
+                        id: "\(nodeID)_fact_\(idx)_\(SummaryKey.sha256Hex("\(resolvedEntityID):\(canonicalAttr):\(item.value)").prefix(8))",
                         entityID: resolvedEntityID,
                         attribute: canonicalAttr,
-                        value: value,
+                        value: item.value,
                         nodeID: nodeID,
                         authority: .inferredByAI,
                         quoteAnchor: nil,
@@ -87,14 +81,14 @@ extension DeltaExtractor {
             }
             factEvents.append(
                 WorldFactEvent(
-                    id: "\(nodeID)_fact_\(idx)_\(SummaryKey.sha256Hex("\(resolvedEntityID):\(canonicalAttr):\(value)").prefix(8))",
+                    id: "\(nodeID)_fact_\(idx)_\(SummaryKey.sha256Hex("\(resolvedEntityID):\(canonicalAttr):\(item.value)").prefix(8))",
                     entityID: resolvedEntityID,
                     attribute: canonicalAttr,
-                    value: value,
+                    value: item.value,
                     nodeID: nodeID,
                     authority: .canonProseQuote,
                     quoteAnchor: anchor,
-                    isRetracted: retracted,
+                    isRetracted: item.retracted,
                     createdAt: now
                 )
             )
@@ -147,27 +141,28 @@ extension DeltaExtractor {
         return byID
     }
 
-    static func parseNegatedBeliefs(
-        from object: [String: Any],
+    static func parseNegatedBeliefIDs(
+        _ rawIDs: [String],
         nodeID: String,
         existingBeliefsByCharacter: [String: [EpistemicBelief]],
         idMapping: EntityResolver.ExtractionIDMapping?,
         now: Date
     ) -> [EpistemicBelief] {
-        let rawIDs = (object["negated_belief_ids"] as? [String])
-            ?? (object["negatedBeliefIDs"] as? [String])
-            ?? (object["retracted_belief_ids"] as? [String])
-            ?? []
         guard !rawIDs.isEmpty else { return [] }
-
         let byID = activeBeliefLookup(from: existingBeliefsByCharacter)
 
         var seen = Set<String>()
         var retracted: [EpistemicBelief] = []
         for (idx, raw) in rawIDs.enumerated() {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let realID = idMapping?.beliefShortToReal[trimmed.uppercased()] ?? trimmed
+            let shortToken = EntityResolver.parseShortIDToken(raw, prefix: "B")
+            let realID: String
+            if let shortToken, let mapped = idMapping?.beliefShortToReal[shortToken] {
+                realID = mapped
+            } else if idMapping == nil || (idMapping?.beliefShortToReal.isEmpty ?? true) {
+                realID = raw
+            } else {
+                continue
+            }
             guard let target = byID[realID], seen.insert(target.id).inserted else { continue }
             retracted.append(
                 EpistemicBelief(
@@ -188,8 +183,8 @@ extension DeltaExtractor {
         return retracted
     }
 
-    static func parseBeliefsArray(
-        from object: [String: Any],
+    static func parseBeliefItems(
+        _ rawBeliefs: [ExtractionSchema.BeliefItemDTO],
         excerpt: String,
         nodeID: String,
         pageIndex: Int,
@@ -203,68 +198,48 @@ extension DeltaExtractor {
         droppedSpeculativeCount: inout Int
     ) -> [EpistemicBelief] {
         let existingByID = activeBeliefLookup(from: existingBeliefsByCharacter)
-
         var epistemicBeliefs: [EpistemicBelief] = []
-        let rawBeliefs = (object["beliefs"] as? [[String: Any]])
-            ?? (object["epistemic_beliefs"] as? [[String: Any]])
-            ?? []
+
         for (idx, item) in rawBeliefs.enumerated() {
-            let rawBeliefID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["belief_id", "beliefID", "id"])
             let matchedExisting: EpistemicBelief?
-            if !rawBeliefID.isEmpty {
-                let realID = idMapping?.beliefShortToReal[rawBeliefID.uppercased()] ?? rawBeliefID
+            if !item.beliefID.isEmpty {
+                let shortToken = EntityResolver.parseShortIDToken(item.beliefID, prefix: "B")
+                let realID = shortToken.flatMap { idMapping?.beliefShortToReal[$0] } ?? item.beliefID
                 matchedExisting = existingByID[realID]
             } else {
                 matchedExisting = nil
             }
 
-            let rawCharID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["character_id", "characterID", "character"])
-            let rawTopic = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["topic"])
-            let topic = rawTopic.isEmpty ? (matchedExisting?.topic ?? "") : rawTopic
-            let believedTruth = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["believed_truth", "believedTruth", "truth"])
-            guard !topic.isEmpty, !believedTruth.isEmpty else {
+            let topic = item.topic.isEmpty ? (matchedExisting?.topic ?? "") : item.topic
+            guard !topic.isEmpty, !item.believedTruth.isEmpty else {
                 continue
             }
 
             let resolvedCharID: String
-            if rawCharID.isEmpty, let matchedExisting {
+            if item.characterID.isEmpty, let matchedExisting {
                 resolvedCharID = matchedExisting.characterID
-            } else if rawCharID.isEmpty {
+            } else if item.characterID.isEmpty {
                 continue
             } else if shouldResolveEntities {
-                let charResolution = entityLookup.resolve(
-                    rawID: rawCharID,
+                // 角色认知严格限定 .character，禁止跨类型回退到地点/物件/世界观。
+                switch entityLookup.resolve(
+                    rawID: item.characterID,
                     expectedKind: .character,
                     mapping: idMapping,
                     newEntityRefs: newEntityRefs
-                )
-                switch charResolution {
+                ) {
                 case .matched(let page):
                     resolvedCharID = page.id
-                case .ambiguous:
+                case .ambiguous, .notFound:
                     droppedSpeculativeCount += 1
                     continue
-                case .notFound:
-                    if case .matched(let fallbackPage) = entityLookup.resolve(
-                        rawID: rawCharID,
-                        expectedKind: nil,
-                        mapping: idMapping,
-                        newEntityRefs: newEntityRefs
-                    ) {
-                        resolvedCharID = fallbackPage.id
-                    } else {
-                        droppedSpeculativeCount += 1
-                        continue
-                    }
                 }
             } else {
-                resolvedCharID = rawCharID
+                resolvedCharID = item.characterID
             }
 
-            let knowsSecret = parseBool(item["knows_secret"]) ?? parseBool(item["knowsSecret"]) ?? false
-            let quote = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["quote", "evidence"])
             guard let anchor = verifiedAnchor(
-                quote: quote,
+                quote: item.quote,
                 in: excerpt,
                 pageIndex: pageIndex,
                 baseUTF16Offset: baseUTF16Offset
@@ -273,7 +248,6 @@ extension DeltaExtractor {
                 continue
             }
 
-            // 未填 belief_id 时按归一化主题匹配同角色已有认知，避免换个相近词导致二次重写并存。
             let supersedesID: String?
             if let matchedExisting, matchedExisting.characterID == resolvedCharID {
                 supersedesID = matchedExisting.id
@@ -283,9 +257,13 @@ extension DeltaExtractor {
                     guard !existing.isRetracted else { return false }
                     let existingNorm = EntityResolver.normalizeName(existing.topic)
                     guard !normTopic.isEmpty, !existingNorm.isEmpty else { return false }
-                    return normTopic == existingNorm
-                        || (normTopic.count >= 2 && existingNorm.contains(normTopic))
-                        || (existingNorm.count >= 2 && normTopic.contains(existingNorm))
+                    if normTopic == existingNorm { return true }
+                    let shorter = min(normTopic.count, existingNorm.count)
+                    let longer = max(normTopic.count, existingNorm.count)
+                    // 仅在短主题足够长且占比 >= 60% 时允许子串覆写，避免「身份」误覆盖「幕后黑手身份」。
+                    return shorter >= 4
+                        && Double(shorter) / Double(longer) >= 0.6
+                        && (existingNorm.contains(normTopic) || normTopic.contains(existingNorm))
                 }?.id
             }
 
@@ -294,8 +272,8 @@ extension DeltaExtractor {
                     id: "\(nodeID)_belief_\(idx)_\(SummaryKey.sha256Hex("\(resolvedCharID):\(topic)").prefix(8))",
                     characterID: resolvedCharID,
                     topic: topic,
-                    believedTruth: believedTruth,
-                    knowsSecret: knowsSecret,
+                    believedTruth: item.believedTruth,
+                    knowsSecret: item.knowsSecret,
                     authority: .canonProseQuote,
                     updatedAtNodeID: nodeID,
                     quoteAnchor: anchor,
@@ -308,8 +286,8 @@ extension DeltaExtractor {
         return epistemicBeliefs
     }
 
-    static func parseThreadsArray(
-        from object: [String: Any],
+    static func parseThreadItems(
+        _ rawThreads: [ExtractionSchema.ThreadItemDTO],
         excerpt: String,
         nodeID: String,
         pageIndex: Int,
@@ -322,30 +300,22 @@ extension DeltaExtractor {
         droppedSpeculativeCount: inout Int
     ) -> [ProspectiveThreadEvent] {
         var threadEvents: [ProspectiveThreadEvent] = []
-        let rawThreads = (object["threads"] as? [[String: Any]])
-            ?? (object["thread_events"] as? [[String: Any]])
-            ?? []
         for (idx, item) in rawThreads.enumerated() {
-            let rawThreadID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["thread_id", "threadID", "id"])
-            let action = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["action", "kind"]).lowercased()
-            if speculativeThreadActions.contains(action) {
+            if speculativeThreadActions.contains(item.action) {
                 droppedSpeculativeCount += 1
                 continue
             }
-            guard !rawThreadID.isEmpty, let kind = parseThreadAction(action) else {
+            guard !item.threadID.isEmpty, let kind = parseThreadAction(item.action) else {
                 continue
             }
-            let threadID = idMapping?.threadShortToReal[rawThreadID.uppercased()] ?? rawThreadID
-            let goal = NarrativeJSONScanner.optionalNonEmptyString(item, keys: ["goal", "title"])
-            let cue = NarrativeJSONScanner.optionalNonEmptyString(item, keys: ["activation_cue", "activationCue"])
-            let recurrenceRaw = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["recurrence"]).lowercased()
-            let recurrence: RecurrenceKind? = recurrenceRaw.isEmpty
+            let shortToken = EntityResolver.parseShortIDToken(item.threadID, prefix: "T")
+            let threadID = shortToken.flatMap { idMapping?.threadShortToReal[$0] } ?? item.threadID
+            let recurrence: RecurrenceKind? = item.recurrence.isEmpty
                 ? nil
-                : (recurrenceRaw == "recurring" ? .recurring : .once)
-            let rawRelatedIDs = (item["related_entity_ids"] as? [String])
-                ?? (item["relatedEntityIDs"] as? [String])
+                : (item.recurrence == "recurring" ? .recurring : .once)
+
             let resolvedRelatedIDs: [String]?
-            if let rawRelatedIDs, shouldResolveEntities {
+            if let rawRelatedIDs = item.relatedEntityIDs, shouldResolveEntities {
                 var mappedIDs: [String] = []
                 for token in rawRelatedIDs {
                     if case .matched(let page) = entityLookup.resolve(
@@ -358,11 +328,11 @@ extension DeltaExtractor {
                 }
                 resolvedRelatedIDs = EntityResolver.deduplicatedNonEmptyStrings(mappedIDs)
             } else {
-                resolvedRelatedIDs = rawRelatedIDs
+                resolvedRelatedIDs = item.relatedEntityIDs
             }
-            let quote = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["quote", "evidence"])
+
             let anchor = verifiedAnchor(
-                quote: quote,
+                quote: item.quote,
                 in: excerpt,
                 pageIndex: pageIndex,
                 baseUTF16Offset: baseUTF16Offset
@@ -374,8 +344,8 @@ extension DeltaExtractor {
                     id: "\(nodeID)_thread_\(idx)_\(threadID)",
                     threadID: threadID,
                     kind: kind,
-                    goal: goal,
-                    activationCue: cue,
+                    goal: item.goal,
+                    activationCue: item.activationCue,
                     recurrence: recurrence,
                     relatedEntityIDs: resolvedRelatedIDs,
                     evidenceAnchor: anchor,
@@ -388,81 +358,32 @@ extension DeltaExtractor {
         return threadEvents
     }
 
-    static func parseSceneTransition(from object: [String: Any]) -> SceneTransitionSignal? {
-        guard let raw = (object["scene_transition"] as? [String: Any])
-            ?? (object["sceneTransition"] as? [String: Any])
-        else {
-            return nil
-        }
-        let shifted = parseBool(raw["shifted"]) ?? false
-        let rawLayer = NarrativeJSONScanner.firstNonEmptyString(
-            raw,
-            keys: ["previous_layer", "previousLayer"]
-        ).lowercased()
+    static func parseSceneTransition(from raw: ExtractionSchema.SceneTransitionDTO?) -> SceneTransitionSignal? {
+        guard let raw else { return nil }
         let previousLayer: SceneNarrativeLayer
-        switch rawLayer {
-        case "canon_closed", "closed", "closed_scene":
+        switch raw.previousLayer {
+        case "canon_closed":
             previousLayer = .canonClosed
-        case "subjective_insert", "subjective", "flashback", "dream":
+        case "subjective_insert":
             previousLayer = .subjectiveInsert
         default:
             previousLayer = .canonOngoing
         }
-        let timeAnchor = NarrativeJSONScanner.firstNonEmptyString(
-            raw,
-            keys: ["time_anchor", "timeAnchor"]
-        )
-        let neutralBridge = NarrativeJSONScanner.firstNonEmptyString(
-            raw,
-            keys: ["neutral_bridge", "neutralBridge"]
-        )
-        if !shifted && previousLayer == .canonOngoing && timeAnchor.isEmpty && neutralBridge.isEmpty {
+        if !raw.shifted && previousLayer == .canonOngoing && raw.timeAnchor.isEmpty && raw.neutralBridge.isEmpty {
             return nil
         }
         return SceneTransitionSignal(
-            shifted: shifted,
+            shifted: raw.shifted,
             previousLayer: previousLayer,
-            timeAnchor: timeAnchor,
-            neutralBridge: neutralBridge
+            timeAnchor: raw.timeAnchor,
+            neutralBridge: raw.neutralBridge
         )
-    }
-
-    static func prioritizeKnownEntities(
-        _ entities: [EntityPage],
-        in scanText: String,
-        limit: Int
-    ) -> [EntityPage] {
-        guard !entities.isEmpty, limit > 0 else { return [] }
-        return entities
-            .sorted { lhs, rhs in
-                let lhsMentioned = isEntityMentioned(lhs, in: scanText)
-                let rhsMentioned = isEntityMentioned(rhs, in: scanText)
-                if lhsMentioned != rhsMentioned { return lhsMentioned && !rhsMentioned }
-                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-                return lhs.id < rhs.id
-            }
-            .prefix(limit)
-            .map { $0 }
-    }
-
-    private static func isEntityMentioned(_ page: EntityPage, in scanText: String) -> Bool {
-        guard !scanText.isEmpty else { return false }
-        let name = page.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty, scanText.localizedCaseInsensitiveContains(name) {
-            return true
-        }
-        return page.aliases.contains { alias in
-            let clean = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !clean.isEmpty
-                && !EntityResolver.isGenericRoleTerm(clean)
-                && scanText.localizedCaseInsensitiveContains(clean)
-        }
     }
 
     static func prioritizeActiveEvents(
         _ events: [EpisodicEvent],
         in scanText: String,
-        entityNamesByID: [String: String],
+        entityByID: [String: EntityPage],
         limit: Int = 12
     ) -> [EpisodicEvent] {
         guard !events.isEmpty, limit > 0 else { return [] }
@@ -470,9 +391,8 @@ extension DeltaExtractor {
             var score = 0
             if !scanText.isEmpty {
                 for entityID in event.participantEntityIDs {
-                    if let name = entityNamesByID[entityID]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       name.count >= 2,
-                       scanText.localizedCaseInsensitiveContains(name) {
+                    if let page = entityByID[entityID],
+                       EntityResolver.isEntityMentioned(page, in: scanText) {
                         score += 3
                     }
                 }
@@ -495,8 +415,8 @@ extension DeltaExtractor {
             .map(\.event)
     }
 
-    static func parseNewEntities(
-        from object: [String: Any],
+    static func parseNewEntityItems(
+        _ rawEntities: [ExtractionSchema.EntityItemDTO],
         excerpt: String,
         pageIndex: Int,
         baseUTF16Offset: Int,
@@ -504,9 +424,6 @@ extension DeltaExtractor {
         idMapping: EntityResolver.ExtractionIDMapping?,
         now: Date
     ) -> (upserts: [EntityPage], newEntityRefs: [String: EntityPage], droppedCount: Int) {
-        let rawEntities = (object["new_entities"] as? [[String: Any]])
-            ?? (object["newEntities"] as? [[String: Any]])
-            ?? []
         guard !rawEntities.isEmpty else { return ([], [:], 0) }
 
         var lookupIndex = EntityResolver.EntityLookupIndex(pages: knownEntities)
@@ -517,29 +434,22 @@ extension DeltaExtractor {
         var droppedCount = 0
 
         for item in rawEntities {
-            let name = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["name", "title"])
+            let name = item.name
             guard !name.isEmpty else { continue }
             if EntityResolver.isGenericRoleTerm(name) {
                 droppedCount += 1
                 continue
             }
 
-            let kindRaw = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["kind", "type"])
-            let kind = EntityExtractor.parseKind(kindRaw) ?? .character
-            let rawID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["id", "entity_id"])
-            let incomingIdentity = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["identity", "role", "summary"])
-            let rawAliases = EntityExtractor.parseStringArray(item["aliases"])
-            let sanitizedIncomingAliases = EntityResolver.sanitizedAliases(
-                rawAliases,
-                canonicalName: name
-            )
-            let triggerKeywords = EntityExtractor.parseStringArray(
-                item["trigger_keywords"] ?? item["triggerKeywords"] ?? item["keywords"]
-            )
-            .filter { EntityResolver.normalizeName($0) != EntityResolver.normalizeName(name) }
+            let kind = EntityExtractor.parseKind(item.kind) ?? .character
+            let incomingIdentity = !item.identity.isEmpty ? item.identity : item.summary
+            let sanitizedIncomingAliases = EntityResolver.sanitizedAliases(item.aliases, canonicalName: name)
+            let triggerKeywords = item.triggerKeywords.filter {
+                EntityResolver.normalizeName($0) != EntityResolver.normalizeName(name)
+            }
 
             switch lookupIndex.resolve(
-                rawID: rawID,
+                rawID: item.id,
                 name: name,
                 aliases: sanitizedIncomingAliases,
                 expectedKind: kind,
@@ -547,33 +457,21 @@ extension DeltaExtractor {
                 newEntityRefs: newEntityRefs
             ) {
             case .matched(var existing):
-                let nameKey = EntityResolver.normalizeName(name)
-                let existingNameKey = EntityResolver.normalizeName(existing.name)
-                let existingAliasKeys = Set(existing.aliases.map(EntityResolver.normalizeName))
-                let extraNames = nameKey != existingNameKey ? [name] : []
-                let candidateAliases = sanitizedIncomingAliases + extraNames
-                let hasNewAlias = candidateAliases.contains {
-                    let key = EntityResolver.normalizeName($0)
-                    return !key.isEmpty && key != existingNameKey && !existingAliasKeys.contains(key)
-                }
-
-                // 若名称与已知实体完全相同且无新增别名，直接绑定引用并跳过重复建档。
-                if nameKey == existingNameKey && !hasNewAlias {
+                // 仅补充显式非泛称 aliases 与空缺身份，不将不同真名写入已有实体的 aliases。
+                if existing.isLocked {
                     registerNewEntityRef(name: name, aliases: sanitizedIncomingAliases, page: existing, into: &newEntityRefs)
                     continue
                 }
-
                 let mergedAliases = EntityResolver.sanitizedAliases(
-                    existing.aliases + candidateAliases,
+                    existing.aliases + sanitizedIncomingAliases,
                     canonicalName: existing.name
                 )
                 let mergedKeywords = EntityResolver.deduplicatedNonEmptyStrings(
                     existing.triggerKeywords + triggerKeywords
                 )
-                let mergedIdentity = EntityResolver.appendUniqueSentences(
-                    existing.identity,
-                    incomingIdentity
-                )
+                let mergedIdentity = existing.identity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? EntityResolver.trimToSentenceBoundary(incomingIdentity, maxLength: 160)
+                    : existing.identity
                 let changed = mergedAliases != existing.aliases
                     || mergedKeywords != existing.triggerKeywords
                     || mergedIdentity != existing.identity
@@ -589,38 +487,32 @@ extension DeltaExtractor {
                     upsertsByID[existing.id] = existing
                 }
                 registerNewEntityRef(name: name, aliases: sanitizedIncomingAliases, page: existing, into: &newEntityRefs)
-                continue
 
             case .ambiguous:
                 droppedCount += 1
-                continue
 
             case .notFound:
-                let quote = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["quote", "evidence"])
                 let groundedByName = !excerpt.isEmpty && excerpt.localizedCaseInsensitiveContains(name)
                 let groundedByQuote = verifiedAnchor(
-                    quote: quote,
+                    quote: item.quote,
                     in: excerpt,
                     pageIndex: pageIndex,
                     baseUTF16Offset: baseUTF16Offset
                 ) != nil
                 guard groundedByName || groundedByQuote else { continue }
 
-                var slugIndex = 0
-                var entityID = ""
-                repeat {
-                    let seed = slugIndex == 0 ? name : "\(name):\(slugIndex)"
-                    entityID = "auto_\(kind.rawValue)_\(SummaryKey.sha256Hex(seed).prefix(8))"
-                    slugIndex += 1
-                } while !usedIDs.insert(entityID).inserted
-
+                let entityID = EntityExtractor.makeDeterministicEntityID(
+                    kind: kind,
+                    name: name,
+                    usedIDs: &usedIDs
+                )
                 let created = EntityPage(
                     id: entityID,
                     kind: kind,
                     name: name,
                     aliases: sanitizedIncomingAliases,
                     triggerKeywords: triggerKeywords,
-                    identity: incomingIdentity,
+                    identity: EntityResolver.trimToSentenceBoundary(incomingIdentity, maxLength: 160),
                     enabled: true,
                     updatedAt: now
                 )
@@ -657,8 +549,8 @@ extension DeltaExtractor {
         }
     }
 
-    static func parseEpisodicEvents(
-        from object: [String: Any],
+    static func parseEventItems(
+        _ rawEvents: [ExtractionSchema.EventItemDTO],
         excerpt: String,
         nodeID: String,
         pageIndex: Int,
@@ -670,10 +562,6 @@ extension DeltaExtractor {
         now: Date,
         droppedSpeculativeCount: inout Int
     ) -> [EpisodicEvent] {
-        let rawEvents = (object["events"] as? [[String: Any]])
-            ?? (object["episodic_events"] as? [[String: Any]])
-            ?? (object["episodicEvents"] as? [[String: Any]])
-            ?? []
         guard !rawEvents.isEmpty else { return [] }
 
         var activeEventsByID: [String: EpisodicEvent] = [:]
@@ -688,43 +576,34 @@ extension DeltaExtractor {
 
         var events: [EpisodicEvent] = []
         for (idx, item) in rawEvents.enumerated() {
-            let title = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["title", "name"])
-            guard !title.isEmpty else { continue }
-            let rawID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["id", "event_id", "eventID"])
-            let mappedEventID = idMapping?.eventShortToReal[rawID.uppercased()] ?? rawID
-            let existing = (!mappedEventID.isEmpty ? activeEventsByID[mappedEventID] : nil)
-                ?? activeEventsByLowerTitle[title.lowercased()]
+            guard !item.title.isEmpty else { continue }
+            let shortToken = EntityResolver.parseShortIDToken(item.id, prefix: "EV")
+            let mappedEventID = shortToken.flatMap { idMapping?.eventShortToReal[$0] } ?? ""
+            let existing: EpisodicEvent? = (!mappedEventID.isEmpty ? activeEventsByID[mappedEventID] : nil)
+                ?? (!item.id.isEmpty ? activeEventsByID[item.id] : nil)
+                ?? activeEventsByLowerTitle[item.title.lowercased()]
 
-            let quote = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["quote", "evidence"])
             let anchor = verifiedAnchor(
-                quote: quote,
+                quote: item.quote,
                 in: excerpt,
                 pageIndex: pageIndex,
                 baseUTF16Offset: baseUTF16Offset
             )
-            let matchesTitle = !excerpt.isEmpty && excerpt.localizedCaseInsensitiveContains(title)
-            guard anchor != nil || matchesTitle || existing != nil else {
+            let matchesTitle = !excerpt.isEmpty && excerpt.localizedCaseInsensitiveContains(item.title)
+            // 无论新建还是延续旧事件，均须命中原文 quote 或正文包含标题，防止无凭据污染已有事件。
+            guard anchor != nil || matchesTitle else {
                 droppedSpeculativeCount += 1
                 continue
             }
 
-            let arcTitle = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["arc", "arc_title", "arcTitle", "storyline"])
-            let scene = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["scene", "location"])
-            let cause = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["cause", "reason"])
-            let development = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["development", "progress", "detail"])
-            let outcome = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["outcome", "consequence", "result"])
-            let statusRaw = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["status", "state"]).lowercased()
-            let status: EpisodicEventStatus = (statusRaw == "resolved" || statusRaw == "closed" || statusRaw == "ended" || statusRaw == "done")
-                ? .resolved
-                : .ongoing
+            let status: EpisodicEventStatus = item.status == "resolved" ? .resolved : .ongoing
 
-            let rawParticipants = EntityExtractor.parseStringArray(
-                item["participants"] ?? item["characters"] ?? item["participant_entity_ids"] ?? item["participantEntityIDs"]
-            )
+            // 事件参与者严格限定 .character，防止地点/物件/世界观混入人物参与表。
             var resolvedParticipants: [String] = []
-            for token in rawParticipants {
+            for token in item.participants {
                 if case .matched(let page) = entityLookup.resolve(
                     rawID: token,
+                    expectedKind: .character,
                     mapping: idMapping,
                     newEntityRefs: newEntityRefs
                 ) {
@@ -733,23 +612,26 @@ extension DeltaExtractor {
             }
             let participantIDs = EntityResolver.deduplicatedNonEmptyStrings(resolvedParticipants)
 
+            // 未命中已有事件时一律本地生成确定性 ID，禁止采纳模型自由填写的未知 ID 导致跨段撞车。
             let resolvedID = existing?.id
-                ?? (mappedEventID.isEmpty ? "\(nodeID)_evt_\(idx)_\(SummaryKey.sha256Hex(title).prefix(8))" : mappedEventID)
+                ?? "\(nodeID)_evt_\(idx)_\(SummaryKey.sha256Hex(item.title).prefix(8))"
             let authority: AuthorityRank = anchor != nil ? .canonProseQuote : .inferredByAI
+            let firstSeenOffset = existing?.firstSeenUTF16Offset ?? anchor?.utf16Start ?? baseUTF16Offset
 
             events.append(
                 EpisodicEvent(
                     id: resolvedID,
-                    title: title,
-                    arcTitle: arcTitle,
-                    scene: scene,
+                    title: existing?.title ?? item.title,
+                    arcTitle: item.arc,
+                    scene: item.scene,
                     participantEntityIDs: participantIDs,
-                    cause: cause,
-                    development: development,
-                    outcome: outcome,
+                    cause: item.cause,
+                    development: item.development,
+                    outcome: item.outcome,
                     status: status,
                     authority: authority,
                     quoteAnchor: anchor,
+                    firstSeenUTF16Offset: firstSeenOffset,
                     nodeID: nodeID,
                     updatedAt: now
                 )
@@ -871,33 +753,13 @@ extension DeltaExtractor {
 
     private static func parseThreadAction(_ raw: String) -> ProspectiveThreadEvent.Kind? {
         switch raw {
-        case "plant":
-            return .plant
-        case "ready", "promote_ready", "promoteready":
-            return .promoteReady
-        case "enacted", "mark_enacted", "markenacted":
-            return .markEnacted
-        case "satisfied", "mark_satisfied", "marksatisfied", "resolved":
-            return .markSatisfied
-        case "invalidated", "invalidate":
-            return .invalidate
-        case "update", "update_metadata", "updatemetadata":
-            return .updateMetadata
-        default:
-            return nil
+        case "plant": return .plant
+        case "ready": return .promoteReady
+        case "enacted": return .markEnacted
+        case "satisfied": return .markSatisfied
+        case "invalidated": return .invalidate
+        case "update": return .updateMetadata
+        default: return nil
         }
-    }
-
-    private static func parseBool(_ raw: Any?) -> Bool? {
-        if let b = raw as? Bool { return b }
-        if let n = raw as? NSNumber { return n.boolValue }
-        if let s = raw as? String {
-            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "true", "1", "yes": return true
-            case "false", "0", "no": return false
-            default: return nil
-            }
-        }
-        return nil
     }
 }

@@ -51,7 +51,7 @@ struct ReaderPane: View {
     /// 首帧至排版完成期间展示加载状态，避免误展示为空状态。
     @State private var isLoadingDocument = true
     /// 章节在显示文本里的偏移（译文模式按长度比例折算）。跟 `document` 一起更新，
-    /// 不在 body 里逐帧重算——几千章的长篇也不让每帧都扫一遍章节表。
+    /// 缓存当前章索引，避免在 body 中逐帧扫描章节表。
     @State private var chapterDisplayOffsets: [Int] = []
     /// 当前滚动位置落在第几章。随 `anchorOffset` 更新，body 里只读结果。
     @State private var currentChapterIndex: Int?

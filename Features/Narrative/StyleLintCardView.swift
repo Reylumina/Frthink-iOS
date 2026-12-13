@@ -175,39 +175,41 @@ struct StyleLintCardView: View {
     private func metricsSection(_ report: StyleLintReport) -> some View {
         Section {
             ForEach(metricItems) { item in
-                let value = report.metricsPer1KChars[item.key] ?? 0
-                let limit = item.threshold(activeThresholds)
-                let exceeded = value > limit
-                let progress = limit > 0 ? min(1.0, max(0.0, value / limit)) : 0
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    HStack(spacing: Theme.Spacing.s) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(Theme.label)
-                                .foregroundStyle(.primary)
-                            Text(item.hint)
-                                .font(Theme.labelSmall)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                        StatusPill(
-                            text: exceeded ? "偏高" : "自然",
-                            tone: exceeded ? .warning : .success
-                        )
-                    }
-
-                    ProgressView(value: progress)
-                        .tint(exceeded ? AppTone.warning.color : AppTone.success.color)
-
-                    Text(String(format: "每千字 %.1f 次（建议不超过 %.1f）", value, limit))
-                        .font(Theme.numericSmall)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, Theme.Spacing.xs)
+                metricRow(item, report: report)
             }
         } header: {
             AppSectionHeader(title: "细项节奏")
         }
+    }
+
+    private func metricRow(_ item: MetricItem, report: StyleLintReport) -> some View {
+        let value = report.metricsPer1KChars[item.key] ?? 0
+        let limit = item.threshold(activeThresholds)
+        let exceeded = value > limit
+        let progress = limit > 0 ? min(1.0, max(0.0, value / limit)) : 0
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HStack(spacing: Theme.Spacing.s) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(Theme.label)
+                        .foregroundStyle(.primary)
+                    Text(item.hint)
+                        .font(Theme.labelSmall)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                StatusPill(
+                    text: exceeded ? "偏高" : "自然",
+                    tone: exceeded ? .warning : .success
+                )
+            }
+            ProgressView(value: progress)
+                .tint(exceeded ? AppTone.warning.color : AppTone.success.color)
+            Text(String(format: "每千字 %.1f 次（建议不超过 %.1f）", value, limit))
+                .font(Theme.numericSmall)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, Theme.Spacing.xs)
     }
 
     private func flaggedSpansSection(_ report: StyleLintReport) -> some View {
@@ -224,26 +226,28 @@ struct StyleLintCardView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(items) { item in
-                    VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                        HStack(spacing: Theme.Spacing.s) {
-                            StatusPill(text: item.span.quote, tone: .danger)
-                            Text("第 \(item.span.pageIndex + 1) 页")
-                                .font(Theme.numericSmall)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 0)
-                            Button("润色这段") {
-                                openRewrite(for: item.span)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.vertical, Theme.Spacing.xs)
+                    flaggedSpanRow(item)
                 }
             }
         } header: {
             AppSectionHeader(title: "可润色片段（\(items.count)）")
         }
+    }
+
+    private func flaggedSpanRow(_ item: FlaggedSpanItem) -> some View {
+        HStack(spacing: Theme.Spacing.s) {
+            StatusPill(text: item.span.quote, tone: .danger)
+            Text("第 \(item.span.pageIndex + 1) 页")
+                .font(Theme.numericSmall)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button("润色这段") {
+                openRewrite(for: item.span)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.vertical, Theme.Spacing.xs)
     }
 
     private func openRewrite(for span: TextSpanAnchor) {

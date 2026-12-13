@@ -1,6 +1,6 @@
 import Foundation
 
-/// LLM 供应方。Android 端是一个 Kotlin enum，字符串常量在 DEX 里是
+/// LLM 供应方枚举；兼容端点统一收敛至 `.openAICompatible`。
 /// `DEEPSEEK` / `OPENROUTER` / `OPENAI_COMPATIBLE` / `CUSTOM_OPENAI_COMPATIBLE`。
 ///
 /// 后两者行为一致，都是「OpenAI 兼容的任意端点」，这里合为一个 case。
@@ -237,13 +237,12 @@ enum OpenAICompatiblePreset: String, Codable, CaseIterable, Identifiable, Hashab
 
     var defaultReasoningOffStyle: ReasoningOffStyle {
         switch self {
-        case .zai, .kimi:
-            return .thinkingDisabled
         case .qwen:
             return .enableThinkingFalse
         case .openAI, .grok, .openCodeGo:
             return .reasoningEffortNone
-        case .custom, .miniMax, .hunyuan, .ollamaCloud, .commandCode, .openDesign:
+        // 智谱 GLM-5.3+ 与 Kimi K3+ 为内置思考架构，传 thinking.disabled 会报错，关闭时降档至 low。
+        case .zai, .kimi, .custom, .miniMax, .hunyuan, .ollamaCloud, .commandCode, .openDesign:
             return .none
         }
     }
@@ -281,11 +280,13 @@ enum OpenAIWireProtocol: String, Codable, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// 思考档位。关闭时不发任何推理参数。
+/// 思考档位超集（按各服务商官方协议精确映射到对应线缆值）。
 enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Hashable {
     case off
     case low
+    case medium
     case high
+    case xhigh
     case max
 
     var id: String { rawValue }
@@ -294,7 +295,9 @@ enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Hashable {
         switch self {
         case .off: return "关闭"
         case .low: return "低"
+        case .medium: return "中"
         case .high: return "高"
+        case .xhigh: return "超高"
         case .max: return "最高"
         }
     }
@@ -303,8 +306,10 @@ enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Hashable {
         switch self {
         case .off: return 0
         case .low: return 1
-        case .high: return 2
-        case .max: return 3
+        case .medium: return 2
+        case .high: return 3
+        case .xhigh: return 4
+        case .max: return 5
         }
     }
 }
@@ -475,7 +480,7 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
     /// 按服务商类型 → 具名预设 → 未知端点的模型名推断自动匹配。
     var effectiveReasoningOffStyle: ReasoningOffStyle {
         if kind == .deepseek { return .thinkingDisabled }
-        if kind == .openRouter { return .reasoningEffortNone }
+        if kind == .openRouter { return .reasoningDisabled }
         if let preset = resolvedPreset, preset != .custom {
             return preset.defaultReasoningOffStyle
         }
@@ -579,7 +584,7 @@ struct ProviderSetting: Identifiable, Codable, Hashable {
         }
     }
 
-    /// 切换底层协议时自动迁移已知默认地址，绝不覆写用户手写代理地址。
+    /// 切换底层协议时自动迁移已知默认地址，保留用户自定义的代理地址。
     mutating func applyWireProtocol(_ next: OpenAIWireProtocol) {
         let previous = effectiveWireProtocol
         wireProtocol = next
@@ -692,8 +697,6 @@ struct AppSettings: Codable {
     var autoSceneContextPruning: Bool
     /// 历史思维链回灌策略。
     var reasoningContextPolicy: ReasoningContextPolicy
-    /// 是否按注意力/关键词动态激活人物卡与事件卡（含 3 轮 Sticky 黏性）。
-    var dynamicContextActivation: Bool
     /// 是否在码字机续写中允许模型主动调用原生只读回查工具（实验性；默认关闭，由本地 BM25F 预检单轮直出）。
     var enableWriterReadOnlyTools: Bool
     /// 技能列表（P04）。启用的每条渲染成 `# <技能名>\n<内容>`。
@@ -742,7 +745,7 @@ struct AppSettings: Codable {
 
     /// 累计 token 消耗（估算）。
     var tokenUsageTotal: Int
-    /// 「翻译模型」：翻译任务单独指定一个供应方；空串表示复用当前供应方。
+    /// 翻译任务独立供应方；空串表示复用当前供应方。
     var translationProviderID: String
     /// 「世界更新模型」：为自动世界更新与档案提取单独指定供应方，留空则复用当前供应方。
     var narrativeSyncProviderID: String
@@ -797,7 +800,6 @@ struct AppSettings: Codable {
         sleepTimeStateSync: Bool = true,
         autoSceneContextPruning: Bool = true,
         reasoningContextPolicy: ReasoningContextPolicy = .none,
-        dynamicContextActivation: Bool = true,
         enableWriterReadOnlyTools: Bool = false
     ) {
         let defaults = providers ?? ProviderKind.allCases.map { ProviderSetting(kind: $0) }
@@ -838,7 +840,6 @@ struct AppSettings: Codable {
         self.sleepTimeStateSync = sleepTimeStateSync
         self.autoSceneContextPruning = autoSceneContextPruning
         self.reasoningContextPolicy = reasoningContextPolicy
-        self.dynamicContextActivation = dynamicContextActivation
         self.enableWriterReadOnlyTools = enableWriterReadOnlyTools
     }
 
@@ -928,8 +929,6 @@ struct AppSettings: Codable {
         reasoningContextPolicy =
             (try? c.decode(ReasoningContextPolicy.self, forKey: .reasoningContextPolicy))
             ?? .none
-        dynamicContextActivation =
-            (try? c.decode(Bool.self, forKey: .dynamicContextActivation)) ?? true
         enableWriterReadOnlyTools =
             (try? c.decode(Bool.self, forKey: .enableWriterReadOnlyTools)) ?? false
         if activeProviderID.isEmpty, let first = providers.first {

@@ -4,105 +4,44 @@ import Foundation
 extension SelfCheck {
 
     static func runContextEngineChecks() {
-        // WorldBook v2 Phase 1：场次瞬态覆盖更新与 P11 目标/记忆统一写入与未决伏笔流转
-        check("world.stateSyncUpsert") {
-            let initialSnap = CharacterDynamicSnapshot(
-                location: "青云山门",
-                condition: "左臂轻伤",
-                possessions: ["旧玉佩"]
+        // 统一叙事编排、语域门控、因果截断与架构回归断言
+        check("writer.orchestratorAndRegressions") {
+            var ws = NarrativeState(projectID: "book-state")
+            ws.applyLedgerDelta(
+                PlotNodeDelta(
+                    entityPageUpserts: [
+                        EntityPage(id: "c_lin", kind: .character, name: "林昭", identity: "旧书店店主"),
+                        EntityPage(id: "c_off", kind: .character, name: "远方配角", identity: "闲人"),
+                    ],
+                    factEvents: [
+                        FactEvent(
+                            id: "f_loc",
+                            entityID: "c_lin",
+                            attribute: "location",
+                            value: "客栈二楼",
+                            authority: .canonProseQuote,
+                            sourceNodeID: ws.storyGraph.headNodeID
+                        ),
+                    ],
+                    threadEvents: [
+                        ThreadEvent(
+                            id: "th_seal",
+                            goal: "半枚印章",
+                            activationCue: "揭开印章所属势力",
+                            targetState: .ready,
+                            sourceNodeID: ws.storyGraph.headNodeID
+                        ),
+                    ]
+                ),
+                sourceNodeID: ws.storyGraph.headNodeID
             )
-            let cards = [CharacterCard(
-                name: "林昭",
-                goals: "查明师父失踪原因",
-                personalMemory: "黑衣人用的是南疆毒",
-                dynamicSnapshot: initialSnap
-            )]
-            let rawSync = """
-            {
-              "character_snapshots": [
-                {
-                  "name": "林昭",
-                  "location": "洛阳城西客栈",
-                  "current_goal": "暗中盯住城主府",
-                  "condition": "",
-                  "possessions": ["旧玉佩", "密信"],
-                  "known_facts": ["城主与南疆有勾结"],
-                  "relationship_notes": "对城主起疑戒备",
-                  "conflict_note": ""
-                }
-              ],
-              "new_threads": [
-                {
-                  "title": "密信落款之谜",
-                  "obligation": "查清密信末尾半枚印章的主人",
-                  "related_characters": ["林昭"]
-                }
-              ],
-              "resolved_threads": ["城门接头暗号"]
-            }
-            """
-            let parsed = try WorldJSON.parseStateSync(rawSync)
-            let snapResult = WorldMerge.upsertCharacterSnapshots(
-                existing: cards,
-                updates: parsed.snapshotUpdates
-            )
-            let updatedCard = snapResult.cards.first
-            let updatedSnap = updatedCard?.dynamicSnapshot
-            try expect(updatedSnap?.location == "洛阳城西客栈", "位置应覆盖更新为新地点")
-            try expect(updatedSnap?.condition == "左臂轻伤", "未提及瞬态字段应保留旧值")
-            try expect(updatedCard?.goals == "暗中盯住城主府", "当前目标应直接覆盖更新到 P11 goals 字段")
-            try expect(
-                updatedCard?.personalMemory.contains("南疆毒") == true
-                    && updatedCard?.personalMemory.contains("城主与南疆有勾结") == true,
-                "已知信息应并入 P11 personalMemory 而非丢失"
-            )
-            try expect(updatedCard?.relationshipAttitudes == "对城主起疑戒备", "关系态度应更新至 P11 字段")
-
-            let existingThreads = [
-                PlotThread(title: "城门接头暗号", obligation: "对上暗号进城", status: .open)
-            ]
-            let threadResult = WorldMerge.mergePlotThreads(
-                existing: existingThreads,
-                additions: parsed.newThreads,
-                resolvedKeys: parsed.resolvedThreads
-            )
-            try expect(threadResult.addedCount == 1 && threadResult.resolvedCount == 1, "伏笔增删计数异常")
-            try expect(
-                threadResult.threads.first(where: { $0.title == "城门接头暗号" })?.status == .resolved,
-                "已兑现伏笔应标记为 resolved"
-            )
-            return "瞬态覆盖 / P11 统一写入 / 伏笔流转 ok"
-        }
-
-        // WorldBook v2：渐进式披露、单一场景工作记忆块、因果截断与纯净末尾指令
-        check("writer.sceneMemoryBlock") {
-            let snap = CharacterDynamicSnapshot(location: "客栈二楼", condition: "蓄势待发")
-            let onStage = CharacterCard(id: "c_lin", name: "林昭", goals: "等待接头人", dynamicSnapshot: snap)
-            let offStage = (0..<4).map {
-                CharacterCard(id: "c_off_\($0)", name: "远方配角\($0)", identity: "闲人")
-            }
-            let thread = PlotThread(
-                title: "半枚印章",
-                obligation: "揭开印章所属势力",
-                relatedCharacters: ["林昭"],
-                status: .open
-            )
-            let resolvedThread = PlotThread(
-                title: "旧承诺",
-                obligation: "已完结",
-                status: .resolved
-            )
-            var world = WorldBook(characters: [onStage] + offStage, openThreads: [thread, resolvedThread])
-            world.activeEpistemicGaps = ["林昭已知密信出自城主府，但店小二尚不知情"]
-            world.styleTemplate = "短句冷峻"
             let settings = AppSettings()
             let prepared = WriterPromptBuilder.prepare(
                 WriterPromptSnapshot(
                     action: .send(instruction: "林昭推开窗观察街面"),
                     manuscript: "夜色已深，林昭坐在客栈里。",
                     messages: [],
-                    world: world,
-                    assistantSupplement: "",
+                    world: WorldBook(),
                     settings: settings,
                     projectID: "book-state",
                     enabledUniverseEntryIDs: [],
@@ -110,33 +49,56 @@ extension SelfCheck {
                     bodyPromptTailCodePoints: 1_000,
                     continuationAnchor: nil,
                     explicitBodyRange: .full,
-                    inputBudget: 16_000
+                    inputBudget: 16_000,
+                    narrativeState: ws
                 )
             )
             let systemText = prepared.messages.first(where: { $0.role == "system" })?.content ?? ""
             let lastUser = prepared.messages.last?.content ?? ""
-            let sceneBlock = prepared.messages.dropLast().first(where: {
-                $0.role == "user" && $0.content.contains("【在场角色状态与认知边界】")
-            })?.content ?? ""
             try expect(
                 !systemText.contains("半枚印章") && !systemText.contains("客栈二楼"),
                 "动态场景工作记忆不应写入 system 前缀破坏缓存"
             )
             try expect(
-                !systemText.contains("远方配角0"),
-                "超过 3 张人物卡时即便未爆总预算也应过滤未出场配角（L1/L2 渐进式披露）"
+                lastUser.contains("林昭推开窗观察街面") && lastUser.contains("客栈二楼"),
+                "尾部工作区应包含用户指令与在场状态"
+            )
+
+            // 回归 1：AnchorExtractor.appendPage 同页分块不得抹除前块锚点
+            var anchorIdx = AnchorIndex()
+            let entities = [EntityPage(id: "c_lin", kind: .character, name: "林昭")]
+            AnchorExtractor.appendPage("林昭推开了第一扇木门。", pageIndex: 0, baseUTF16Offset: 0, knownEntities: entities, to: &anchorIdx)
+            AnchorExtractor.appendPage("林昭走上第二层石阶。", pageIndex: 0, baseUTF16Offset: 3_500, knownEntities: entities, to: &anchorIdx)
+            let hasFirstChunk = anchorIdx.anchors.contains { $0.span.utf16Start < 100 }
+            let hasSecondChunk = anchorIdx.anchors.contains { $0.span.utf16Start >= 3_500 }
+            try expect(
+                hasFirstChunk && hasSecondChunk,
+                "同页多块 AnchorExtractor.appendPage 必须同时保留前块与后块锚点"
+            )
+
+            // 回归 2：ReFoldManager 不得重复计算已折叠前缀导致每轮前移边界
+            var longHistory: [LLMMessage] = []
+            for i in 0..<12 {
+                longHistory.append(.user("第\(i)轮：" + String(repeating: "内容", count: 80)))
+                longHistory.append(.assistant("回复\(i)：" + String(repeating: "正文", count: 80)))
+            }
+            let firstFold = ReFoldManager.apply(
+                history: longHistory,
+                boundary: ReFoldBoundary(boundaryTurnIndex: 0, stride: 4),
+                modelContextWindow: 32_000,
+                effectiveInputBudget: 2_000,
+                allowRestoreTool: false
+            )
+            let secondFold = ReFoldManager.apply(
+                history: longHistory,
+                boundary: firstFold.updatedBoundary,
+                modelContextWindow: 32_000,
+                effectiveInputBudget: 2_000,
+                allowRestoreTool: false
             )
             try expect(
-                lastUser == "林昭推开窗观察街面",
-                "末尾用户指令应保持纯净，不再注入 Depth-0 模板提醒：\(lastUser)"
-            )
-            try expect(
-                sceneBlock.contains("客栈二楼")
-                    && sceneBlock.contains("半枚印章")
-                    && sceneBlock.contains("远方配角0（闲人）")
-                    && sceneBlock.contains("店小二尚不知情")
-                    && !sceneBlock.contains("已完结"),
-                "场景工作记忆块应包含在场快照、L1 未出场名录、认知信息差与 open 伏笔"
+                secondFold.updatedBoundary.boundaryTurnIndex == firstFold.updatedBoundary.boundaryTurnIndex,
+                "ReFold 折叠后在相同历史上再次调用不得继续前移 boundaryTurnIndex"
             )
 
             // 场景动态匹配文风参考（MUSE 语域对齐与宁缺毋滥门控）
@@ -195,7 +157,7 @@ extension SelfCheck {
                 recalledPast.contains("雾港城") && !recalledPast.contains("南疆王族信物"),
                 "BM25 检索必须遵守因果截断，不得泄漏锚点之后的未来剧情"
             )
-            return "渐进式披露 / 因果截断 / SceneMemoryBlock ok"
+            return "统一叙事编排 / Anchor 分块保留 / ReFold 缓存稳定 / 因果截断 ok"
         }
 
         // 流式 <think>...</think> 剥离状态机与原生客户端请求体协议验证
@@ -254,31 +216,7 @@ extension SelfCheck {
             return "ThinkTagStreamSplitter / Gemini 原生协议 ok"
         }
 
-        // WorldBook v2 Phase 2：世界书常驻/关键词/1 层递归触发与原序输出
-        check("world.worldbookRecursiveTrigger") {
-            let entries = [
-                WorldbookEntry(id: "w1", title: "世界基调", body: "低魔江湖世界。", activationMode: .constant),
-                WorldbookEntry(id: "w2", title: "青云剑", body: "青云剑乃太虚宗镇派神兵。", activationMode: .keyword, keys: ["断剑", "青云剑"]),
-                WorldbookEntry(id: "w3", title: "太虚宗", body: "太虚宗位于雪山之巅。", activationMode: .keyword, keys: ["太虚宗"]),
-                WorldbookEntry(id: "w4", title: "无关暗器", body: "暴雨梨花针。", activationMode: .keyword, keys: ["梨花针"]),
-            ]
-            let assemblyBooks = entries.map {
-                PromptAssembly.Worldbook(id: $0.id, name: $0.title, content: $0.body)
-            }
-            let result = DynamicContextSelector.selectWorldbooks(
-                assemblyBooks,
-                entries: entries,
-                activeCharacters: [],
-                scanText: "他从怀里摸出那半截断剑。",
-                budget: 8_000,
-                stickyIDs: []
-            )
-            let ids = result.books.map(\.id)
-            try expect(ids == ["w1", "w2", "w3"], "应保留常驻+直接命中+递归触发并保持原序，实际：\(ids)")
-            return "世界书递归触发 \(ids.count) 条 ok"
-        }
-
-        // WorldBook v2 Phase 2：端侧 BM25 仅检索未被末尾窗口覆盖的早期历史片段
+        // 端侧 BM25 仅检索未被末尾窗口覆盖的早期历史片段
         check("store.manuscriptBM25Recall") {
             let early = "第一章：林昭在雾港城老码头买下一艘黑木船，船舱暗格里藏着一张泛黄海图。\n"
             let filler = String(repeating: "夜风吹过长街，众人各自沉默赶路。\n", count: 30)
@@ -295,28 +233,6 @@ extension SelfCheck {
             try expect(combined.contains("泛黄海图"), "召回内容应包含早期硬事实")
             try expect(!combined.contains("站在客栈二楼"), "不应重复召回当前末尾窗口已有的片段")
             return "BM25 早期历史召回 \(recalled.count) 段 ok"
-        }
-
-        // WorldBook v2 Phase 3：一致性审校五维证据链 JSON 解析
-        check("world.consistencyCheckParse") {
-            let raw = """
-            {
-              "issues": [
-                {
-                  "category": "人物认知与记忆",
-                  "severity": "高",
-                  "fact_quote": "林昭尚未拆开密信",
-                  "contradiction_quote": "林昭脱口说出城主与南疆勾结",
-                  "reason": "人物在不知情时提前说出了秘密情报"
-                }
-              ]
-            }
-            """
-            let issues = try WorldJSON.parseConsistencyIssues(raw)
-            try expect(issues.count == 1, "应解析出 1 条一致性矛盾")
-            try expect(issues.first?.category == "人物认知与记忆", "类别字段解析错误")
-            try expect(issues.first?.severity == "高", "严重度字段解析错误")
-            return "一致性审校解析 \(issues.count) 条 ok"
         }
 
     }

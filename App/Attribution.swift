@@ -44,12 +44,12 @@ enum Attribution {
 
     /// 兼容归档基线与原作者致谢。
     static let originalAppName = "Frthink"
-    static let originalVersion = "v0.8.213"
+    static let originalVersion = "v0.8.236"
     static let originalAuthor = "Fr33"
-    static let creditLine = "归档与提示词基线兼容 Frthink \(originalVersion)（原作者 \(originalAuthor)）"
+    static let creditLine = "归档导入与提示词基线兼容 Frthink \(originalVersion)（原作者 \(originalAuthor)）"
 
     static let portNotice = """
-    本应用独立迭代长篇叙事引擎与 iOS 原生交互，同时保持与 Android 版 Frthink（原作者 Fr33）的 JSON 归档互通。
+    本应用独立迭代长篇叙事引擎与 iOS 原生交互，导出纯明文 JSON 存档，并支持导入 Android 版 Frthink（原作者 Fr33）备份文件。
     原版 Frthink 及其内置提示词模板版权归原作者所有。
     """
 }

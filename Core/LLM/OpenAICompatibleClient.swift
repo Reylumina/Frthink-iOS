@@ -9,7 +9,7 @@ final class OpenAICompatibleClient: LLMClient {
     private let baseURL: String
     private let apiKey: String
     private let provider: ProviderSetting
-    private let onUsage: (@Sendable (Int) -> Void)?
+    private let onUsage: (@Sendable (LLMUsageRecord) -> Void)?
 
     /// 全应用共享一条 URLSession。
     ///
@@ -35,7 +35,7 @@ final class OpenAICompatibleClient: LLMClient {
         baseURL: String,
         apiKey: String,
         provider: ProviderSetting,
-        onUsage: (@Sendable (Int) -> Void)? = nil
+        onUsage: (@Sendable (LLMUsageRecord) -> Void)? = nil
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
@@ -64,7 +64,7 @@ final class OpenAICompatibleClient: LLMClient {
     ) throws -> URLRequest {
         var request = URLRequest(url: try endpoint(path, base: base))
         request.httpMethod = body == nil ? "GET" : "POST"
-        // 生成请求永不命中缓存；共享 session 里也不保留响应体。
+        // 禁用 HTTP 缓存，共享 session 不保留响应体。
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let style = provider.requestStyle
         if !apiKey.isEmpty {
@@ -112,15 +112,17 @@ final class OpenAICompatibleClient: LLMClient {
         do {
             var req = request
             req.stream = true
+            let baseAttemptId = req.attemptId
             var (bytes, http) = try await openStream(for: req)
 
-            // 最多按顺序回退两次：剥离不支持的 stream_options 或 tools。
-            for _ in 0..<2 where (400..<500).contains(http.statusCode) {
+            // 最多按顺序回退两次：剥离不支持的 stream_options 或 tools，并更新幂等键避免网关重放首次 4xx。
+            for attempt in 1...2 where (400..<500).contains(http.statusCode) {
                 let body = try await Self.drain(bytes)
                 if provider.requestStyle.sendsStreamOptions,
                    req.sendStreamOptions,
                    Self.isUnsupportedStreamOptions(status: http.statusCode, body: body) {
                     req.sendStreamOptions = false
+                    req.attemptId = baseAttemptId.map { "\($0)-retry\(attempt)" }
                     (bytes, http) = try await openStream(for: req)
                     continue
                 }
@@ -129,6 +131,7 @@ final class OpenAICompatibleClient: LLMClient {
                     req.tools = nil
                     req.toolChoiceName = nil
                     req.parallelToolCalls = nil
+                    req.attemptId = baseAttemptId.map { "\($0)-retry\(attempt)" }
                     (bytes, http) = try await openStream(for: req)
                     continue
                 }
@@ -221,10 +224,11 @@ final class OpenAICompatibleClient: LLMClient {
                     cachedTokens: reportedCachedTokens
                 )
             }
-            let tokens = LLMTokenUsage.resolveTotal(
+            let record = LLMTokenUsage.resolveRecord(
                 reportedPrompt: reportedPromptTokens,
                 reportedCompletion: reportedCompletionTokens,
                 reportedTotal: reportedTotalTokens,
+                reportedCached: reportedCachedTokens,
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
@@ -234,8 +238,8 @@ final class OpenAICompatibleClient: LLMClient {
                     || reportedPromptTokens > 0
                     || reportedCompletionTokens > 0
             )
-            if tokens > 0 {
-                onUsage?(tokens)
+            if record.totalTokens > 0 {
+                onUsage?(record)
             }
         }
         // 记录接收到的原始 SSE 行数据。在判定「空响应」时附带输出，
@@ -477,7 +481,8 @@ final class OpenAICompatibleClient: LLMClient {
             body: req.jsonBody(
                 style: provider.requestStyle,
                 providerLevel: provider.effectiveThinkingLevel
-            )
+            ),
+            attemptId: req.attemptId
         )
         let data: Data
         do {
@@ -492,7 +497,8 @@ final class OpenAICompatibleClient: LLMClient {
                 body: req.jsonBody(
                     style: provider.requestStyle,
                     providerLevel: provider.effectiveThinkingLevel
-                )
+                ),
+                attemptId: req.attemptId.map { "\($0)-retry1" }
             )
             (data, _) = try await send(retryRequest)
         }
@@ -527,10 +533,11 @@ final class OpenAICompatibleClient: LLMClient {
             || (usage?.resolvedTotalTokens ?? 0) > 0
             || (usage?.resolvedPromptTokens ?? 0) > 0
             || (usage?.resolvedCompletionTokens ?? 0) > 0
-        let tokens = LLMTokenUsage.resolveTotal(
+        let record = LLMTokenUsage.resolveRecord(
             reportedPrompt: usage?.resolvedPromptTokens,
             reportedCompletion: usage?.resolvedCompletionTokens,
             reportedTotal: usage?.resolvedTotalTokens,
+            reportedCached: usage?.resolvedCachedTokens,
             request: req,
             outputText: outputText,
             reasoningText: reasoningText,
@@ -544,8 +551,8 @@ final class OpenAICompatibleClient: LLMClient {
                 cachedTokens: usage?.resolvedCachedTokens ?? 0
             )
         }
-        if tokens > 0 {
-            onUsage?(tokens)
+        if record.totalTokens > 0 {
+            onUsage?(record)
         }
         return (decoded, raw)
     }

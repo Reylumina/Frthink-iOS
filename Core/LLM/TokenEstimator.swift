@@ -137,7 +137,7 @@ struct PromptBudget {
         model: String,
         contextWindowOverride: Int? = nil
     ) throws -> PromptBudget {
-        // 输入预算为 0 表示跟随模型默认值：以总窗口容量减去输出上限与 1024 安全余量进行计算。
+        // 输入预算为 0 时跟随模型默认值：总窗口减去输出上限与 1024 安全余量。
         let rawWindow = contextWindowOverride ?? TokenEstimator.contextWindow(for: model)
         let window = rawWindow > 0 ? min(max(rawWindow, 1024), 1_000_000) : 0
         var outputBudget = min(max(settings.reservedOutputTokens, 1024), 100_000)

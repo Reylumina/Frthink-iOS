@@ -93,41 +93,42 @@ struct StoryChoicesSheet: View {
             }
 
             if !choice.involvedEntityIDs.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: Theme.Spacing.xs) {
-                        ForEach(choice.involvedEntityIDs, id: \.self) { entityID in
-                            StatusPill(
-                                text: resolvedEntityName(entityID),
-                                tone: .neutral
-                            )
-                        }
-                    }
-                }
+                involvedEntitiesStrip(choice.involvedEntityIDs)
             }
 
-            HStack(spacing: Theme.Spacing.m) {
-                Button("填入输入框") {
-                    onFillInstruction(formattedInstruction(choice))
-                    dismiss()
-                }
-                .font(Theme.labelSmall)
-
-                Spacer(minLength: 0)
-
-                Button("直接续写") {
-                    try? session.addPlotBeat(
-                        summary: "\(choice.title)：\(choice.direction)",
-                        settingsCorpusLibraries: store.settings.corpusLibraries
-                    )
-                    onSendInstruction(formattedInstruction(choice))
-                    dismiss()
-                }
-                .font(Theme.labelSmall.weight(.semibold))
-            }
-            .buttonStyle(.borderless)
-            .padding(.top, Theme.Spacing.xs)
+            choiceActionBar(choice)
         }
         .padding(.vertical, Theme.Spacing.xs)
+    }
+
+    private func involvedEntitiesStrip(_ entityIDs: [String]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Theme.Spacing.xs) {
+                ForEach(entityIDs, id: \.self) { entityID in
+                    StatusPill(text: resolvedEntityName(entityID), tone: .neutral)
+                }
+            }
+        }
+    }
+
+    private func choiceActionBar(_ choice: StoryChoice) -> some View {
+        HStack(spacing: Theme.Spacing.m) {
+            Button("填入输入框") {
+                onFillInstruction(formattedInstruction(choice))
+                dismiss()
+            }
+            .font(Theme.labelSmall)
+
+            Spacer(minLength: 0)
+
+            Button("直接续写") {
+                onSendInstruction(formattedInstruction(choice))
+                dismiss()
+            }
+            .font(Theme.labelSmall.weight(.semibold))
+        }
+        .buttonStyle(.borderless)
+        .padding(.top, Theme.Spacing.xs)
     }
 
     private func resolvedEntityName(_ entityID: String) -> String {

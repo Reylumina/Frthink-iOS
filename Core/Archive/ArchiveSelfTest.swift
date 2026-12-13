@@ -93,8 +93,8 @@ enum ArchiveSelfTest {
                 universeEntries: []
             )
             let data = try Archive.makeProjectArchive([backup])
-            let isText = String(decoding: data, as: UTF8.self).contains("\"gzip+base64\"")
-            check("信封字段", isText)
+            let rawText = String(decoding: data, as: UTF8.self)
+            check("明文 JSON 信封字段", rawText.contains("\"none\"") && rawText.contains("第一章"))
             let restored = try Archive.readProjectArchive(data)
             check(
                 "存档往返",

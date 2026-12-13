@@ -4,7 +4,7 @@
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://swift.org)
 [![iOS Build](https://github.com/Reylumina/Frthink-iOS/actions/workflows/ios.yml/badge.svg)](https://github.com/Reylumina/Frthink-iOS/actions/workflows/ios.yml)
 
-**Trama** 是一款面向中文长篇创作的原生 iOS 写作应用，源自 Android 应用 Frthink v0.8.213（原作者 Fr33，包名 `com.frthink.app`），保持与原版 JSON 归档互通，并在此基础上构建了长篇叙事记忆与上下文引擎。
+**Trama** 是一款面向中文长篇创作的原生 iOS 写作应用，提供长篇叙事记忆、多字段本地检索与三层上下文编排，支持纯明文 JSON 存档导入导出及 Android 原版 Frthink（v0.8.236）备份导入。
 
 ---
 
@@ -41,7 +41,7 @@
 ![世界工作台与分文件加密存储](assets/architecture-storage.svg)
 
 - **世界工作台**：分为「档案 · 剧情 · 规则」三栏，管理人物、地点、物件、世界观四类独立档案页、剧情时间线、伏笔追踪与逐字写作规则；支持两阶段全书同步与项目级平行分支。
-- **阅读与翻译**：内置长篇阅读器，支持章节识别、全文搜索、书签、三套纸感主题（燕麦暖纸、晨雾瓷白、松烟青纸）及对应深色展墙（全应用同步覆盖正文、气泡、卡片、列表与强调色），以及原文/译文对照。
+- **阅读与翻译**：内置长篇阅读器，支持分层章节识别（中文章回/卷章/序终/IF 分支、英文数词与 Markdown 标题）、全文搜索、书签、三套纸感主题（燕麦暖纸、晨雾瓷白、松烟青纸）及对应深色展墙（全应用同步覆盖正文、气泡、卡片、列表与强调色），以及原文/译文对照。
 - **用量统计**：本地记录按日与按模型的 Token 消耗及缓存命中率，在设置页通过 Swift Charts 展示趋势与构成。
 - **本地加密与归档**：正文分页、叙事账本与剧情增量日志采用 `AES-256-GCM` 本地加密，主密钥与 API Key 存系统 Keychain；支持 JSON 归档导入导出及常见编码 `.txt` 导入导出。
 
@@ -54,7 +54,7 @@
 | 服务商 | 接口协议 | 说明 |
 |---|---|---|
 | DeepSeek | Chat Completions / Anthropic Messages | 思维链分流与缓存命中统计 |
-| Claude | Anthropic Messages (`/v1/messages`) | Extended Thinking 与双缓存断点 |
+| Claude | Anthropic Messages (`/v1/messages`) | Adaptive Thinking（`output_config.effort`）与双缓存断点 |
 | Gemini | Gemini REST (`/v1beta`) | 思考档位与显式/隐式缓存 |
 | OpenRouter | Chat Completions | 统一推理参数与多模型路由 |
 | 自定义服务商 | Chat Completions / Responses / Anthropic Messages | 内置 OpenCode Go、Command Code、OpenDesign 等兼容端点预设，支持本地回环免 Key 服务 |
@@ -66,10 +66,10 @@
 ```text
 .github/workflows/ ios.yml（模拟器编译、真机归档与未签名 IPA 构建）
 assets/            架构图 SVG
-App/               应用入口、根导航、演示数据与署名
+App/               应用入口、根导航与署名
 SelfCheck/         运行时自检（SelfCheck / NarrativeSelfCheck / ContextEngineSelfCheck，仅 Debug）
 Core/
-  Archive/         JSON 存档信封、gzip、导入导出与自检向量
+  Archive/         纯明文 JSON 存档、Android 备份兼容导入与自检向量
   Design/          主题色板、语义 Theme 与通用组件
   LLM/             多协议客户端与工厂
   Models/          项目、世界、设置与用量数据模型
@@ -99,5 +99,5 @@ Info.plist
 
 ## 署名与许可证
 
-- 归档格式与原版提示词基线源自 Android 版 **Frthink v0.8.213**（原作者 **Fr33**）；原应用及其提示词版权归原作者所有。
+- 归档导入兼容与原版提示词基线对齐 Android 版 **Frthink v0.8.236**（原作者 **Fr33**）；原应用及其提示词版权归原作者所有。
 - 本仓库原创 iOS 代码与文档基于 [MIT License](LICENSE) 开源。

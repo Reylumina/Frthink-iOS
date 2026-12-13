@@ -4,14 +4,8 @@ import Foundation
 
 /// 把正文切成可单独送给模型的片段。
 enum WorldDigest {
-    /// 单段 token 上限：调用方传入实际预算，最大封顶 4000。
-    static let tokenChunkCap = 4_000
-
     /// 段间重叠，避免跨段的人名/因果被切断（Android 96 token）。
     static let overlapTokens = 96
-
-    /// 超长文本阈值：码点数不少于 50 万时采用前缀截取分析模式。
-    static let wholeTextCodePointThreshold = 500_000
 
     /// 一个正文分段：文本与在全文里的码点范围。
     ///
@@ -22,32 +16,6 @@ enum WorldDigest {
         let startCodePoint: Int
         /// 0-based 终点，开区间。
         let endCodePoint: Int
-    }
-
-    /// 是否走大书模式（按 `codePointCount` 比较，而非 UTF-16 长度）。
-    static func usesWholeTextPass(_ text: String) -> Bool {
-        text.unicodeScalars.count >= wholeTextCodePointThreshold
-    }
-
-    /// 截取上下文预算允许范围内的最长前缀文本。
-    ///
-    /// 按 1.2 的安全系数估算 token，超出预算即停。
-    static func prefixChunk(of text: String, tokenBudget: Int) -> String {
-        guard !text.isEmpty, tokenBudget > 0 else { return "" }
-        // 扣除单条消息的基础 token 开销，确保估算总量严格在预算限额内。
-        let limit = Double(max(1, tokenBudget - 6))
-        var tokens = 0.0
-        var end = text.startIndex
-        while end < text.endIndex {
-            let character = text[end]
-            let weight = character.unicodeScalars.reduce(0.0) {
-                $0 + TokenEstimator.weight(of: $1)
-            }
-            if (tokens + weight) * 1.2 > limit { break }
-            tokens += weight
-            end = text.index(after: end)
-        }
-        return String(text[..<end])
     }
 
     /// 按 token 预算切段，段间保留 overlapTokens 回退。
@@ -130,10 +98,5 @@ enum WorldDigest {
         }
 
         return result
-    }
-
-    /// 截取正文尾部指定 token 量的文本用于增量抽取，控制请求上下文体量。
-    static func tail(_ text: String, tokens: Int) -> String {
-        TokenEstimator.trimTail(text, toTokens: tokens)
     }
 }

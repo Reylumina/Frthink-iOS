@@ -13,7 +13,7 @@ final class AppStore {
     var settings: AppSettings
     /// 持久化多维 Token 用量账本（按日、按模型、按输入/输出/缓存）。
     private(set) var tokenUsageLedger: TokenUsageLedger
-    /// 轻提示，UI 读它弹一个 banner 后置 nil。
+    /// 轻提示文案，界面弹出横幅后清空。
     var toast: String?
     /// 轻提示上的动作按钮（撤销一类）。
     var toastActionTitle: String?
@@ -21,16 +21,19 @@ final class AppStore {
     var errorMessage: String?
 
     let fileStore: FileStore
-    /// 会话缓存。**不参与观察**——它是在 `RootView` 求值 body 时被填充的，
+    /// 当前活跃书稿 ID（由 `RootView` 维护）；内存警告时保护当前会话不被驱逐。
+    @ObservationIgnored var activeProjectID: String?
+    /// 项目被移入回收站、彻底删除或重置时取消其后台叙事同步任务（由 App 层注入，避免 Core 依赖 Features）。
+    @ObservationIgnored var onCancelProjectSync: ((String) -> Void)?
+    /// 会话缓存（`@ObservationIgnored`）：在 `RootView` 求值 body 时填充，
+    /// 若参与观察会触发周期性重绘。
     /// 如果算作被观察属性，写入就会变成「在视图更新期间改状态」。
     @ObservationIgnored private var sessions: [String: ProjectSession] = [:]
     /// 内存警告时释放非当前会话；观察者 token 在 deinit 移除。
     @ObservationIgnored private var memoryObserver: NSObjectProtocol?
     /// 钥匙串读取是跨进程同步调用，设置页每次重绘都会问一遍，很慢。
-    /// 这里缓存一份，只在启动、写 Key、保存设置时刷新。
+    /// 内存缓存；仅在启动、写入 Key 或保存设置时刷新。
     @ObservationIgnored private var apiKeyCache: [String: String] = [:]
-    /// 记录已归因至用量账本的缓存观测序号，防止未上报 usage 的请求复算陈旧缓存统计。
-    @ObservationIgnored private var lastObservedCacheRequests = 0
     /// 钥匙串内容变化的可观察计数。缓存本身不参与观察，界面上只读这个数来刷新。
     private(set) var apiKeyRevision = 0
 
@@ -41,7 +44,7 @@ final class AppStore {
     /// 令牌用于标识任务归属：旧任务收尾时仅清理匹配的登记项。
     @ObservationIgnored private var worldTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
 
-    init(fileStore: FileStore = FileStore()) {
+    init(fileStore: FileStore = FileStore(), installMockProvider: Bool = false) {
         self.fileStore = fileStore
         var loadedSettings = fileStore.loadSettings()
         var settingsChanged = false
@@ -59,17 +62,19 @@ final class AppStore {
         reload()
         refreshAPIKeyCache()
         #if DEBUG
-        installMockProviderIfRequested()
+        if installMockProvider {
+            installMockProviderSetting()
+        }
         #endif
         memoryObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                // 当前会话由 RootView 强引用，从缓存移除不会丢对象；
-                // 这样内存警告时能把整份 payload 的额外缓存释放掉。
-                await self?.trimSessionCache(keeping: [])
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let keep: Set<String> = self.activeProjectID.map { [$0] } ?? []
+                await self.trimSessionCache(keeping: keep)
             }
         }
     }
@@ -85,16 +90,17 @@ final class AppStore {
     /// iOS 切入后台可能立即终止进程，2 秒防抖延迟可能导致未落盘内容丢失。
     /// 此处等待写盘完成后再行返回，确保数据完整持久化。
     func flushDirtySessions() async {
-        for session in sessions.values where session.isDirty || session.hasPendingNarrativeSave {
+        for session in sessions.values
+        where session.isDirty || session.hasPendingSourceSave || session.hasPendingNarrativeSave {
             await session.saveNowAndWait()
         }
     }
 
-    /// 刷新脏会话，并向系统申请后台执行时间。
+    /// 同步向系统申请后台执行时间，再异步把所有脏会话写盘。
     ///
-    /// `flushDirtySessions()` 为异步操作：若未申请后台时间，`scenePhase` 的 onChange
-    /// 立即返回可能导致进程在写盘过程中被挂起，引发数据丢失。
-    func flushDirtySessionsInBackground() async {
+    /// `beginBackgroundTask` 必须在 `scenePhase == .background` 回调中同步注册，
+    /// 不能推迟到异步 `Task` 内，否则系统可能在任务启动前即挂起进程导致数据丢失。
+    func beginBackgroundFlush() {
         final class TaskTokenBox: @unchecked Sendable {
             var id: UIBackgroundTaskIdentifier = .invalid
         }
@@ -108,14 +114,16 @@ final class AppStore {
                 }
             }
         }
-        defer {
-            let remaining = box.id
-            box.id = .invalid
-            if remaining != .invalid {
-                UIApplication.shared.endBackgroundTask(remaining)
+        Task { @MainActor [weak self] in
+            defer {
+                let remaining = box.id
+                box.id = .invalid
+                if remaining != .invalid {
+                    UIApplication.shared.endBackgroundTask(remaining)
+                }
             }
+            await self?.flushDirtySessions()
         }
-        await flushDirtySessions()
     }
 
     /// 仅保留指定书稿的会话缓存。切换书稿时调用；非目标书稿先持久化落盘再释放内存，
@@ -124,7 +132,7 @@ final class AppStore {
         let evicted = sessions.keys.filter { !keepIDs.contains($0) }
         for id in evicted {
             guard let session = sessions[id] else { continue }
-            if session.isDirty || session.hasPendingNarrativeSave {
+            if session.isDirty || session.hasPendingSourceSave || session.hasPendingNarrativeSave {
                 await session.saveNowAndWait()
             }
             sessions.removeValue(forKey: id)
@@ -133,7 +141,7 @@ final class AppStore {
 
     // MARK: - 世界任务
 
-    /// 登记正在跑的世界任务；同一本书同时只允许一个。
+    /// 登记运行中的世界任务；同书目同一时刻仅允许单项任务。
     ///
     /// 返回的令牌交给收尾方：任务结束时用同一个令牌调用 `finishWorldTask`，
     /// 只会清掉自己那一条登记，不会误清同一本书后来新起任务。
@@ -171,7 +179,7 @@ final class AppStore {
         projects.filter { $0.isTrashed }
     }
 
-    /// 新建书稿。落盘失败返回 nil：调用方不应该拿着一个磁盘上不存在的项目去开会话。
+    /// 新建书稿；落盘失败返回 nil。
     @discardableResult
     func createProject(title: String) -> Project? {
         var p = Project(title: title.isEmpty ? Project.untitledTitle : title)
@@ -284,6 +292,9 @@ final class AppStore {
         case .corrupted:
             errorMessage = "「\(project.title)」的数据无法解密或解析，已按只读打开。请从备份恢复；当前编辑不会写回磁盘。"
             return (ProjectPayload(), true)
+        case .keyUnavailable:
+            errorMessage = "系统钥匙串暂时不可用（设备可能处于锁定状态），「\(project.title)」已按只读打开。请解锁后重新打开。"
+            return (ProjectPayload(), true)
         }
     }
 
@@ -318,7 +329,7 @@ final class AppStore {
         }
     }
 
-    /// 轻提示，带一个可选的动作（例如「撤销」）。
+    /// 轻提示，附可选操作（如「撤销」）。
     func showToast(_ text: String, actionTitle: String? = nil, action: (() -> Void)? = nil) {
         toastActionTitle = actionTitle
         toastAction = action
@@ -329,6 +340,7 @@ final class AppStore {
     func trash(_ project: Project) {
         guard let idx = projects.firstIndex(where: { $0.id == project.id }) else { return }
         cancelWorldTask(for: project.id)
+        onCancelProjectSync?(project.id)
         var p = projects[idx]
         p.trashedAt = Date()
         projects[idx] = p
@@ -342,6 +354,7 @@ final class AppStore {
 
     func deleteForever(_ project: Project) {
         cancelWorldTask(for: project.id)
+        onCancelProjectSync?(project.id)
         do {
             try fileStore.deleteProject(project.id)
         } catch {
@@ -355,6 +368,7 @@ final class AppStore {
     /// 重置指定书目的设定、剧情、规则与对话状态，正文、章节与译文保持不变。
     func resetBookState(_ project: Project) {
         cancelWorldTask(for: project.id)
+        onCancelProjectSync?(project.id)
         let session = openSession(for: project)
         session.resetBookState()
         touch(project)
@@ -369,7 +383,7 @@ final class AppStore {
         }
     }
 
-    /// 创建分支：复制成一个新项目，不是在同一项目内建树。
+    /// 创建项目级平行分支（独立副本）。
     ///
     /// 对齐原版 `L1/W0.java:175-246` 逻辑：
     /// - 标题后缀为 `" · 分支 N"`，N 为**同根节点下的最大 branchOrder + 1**（非当前项目的 +1）
@@ -428,11 +442,15 @@ final class AppStore {
                 clonedWorkspace.reFoldBoundary = ReFoldBoundary()
                 clonedWorkspace.anchorIndex = AnchorIndex()
                 clonedWorkspace.pendingSyncNodeIDs = []
-                try? fileStore.narrative.saveWorkspace(clonedWorkspace, previous: nil, projectID: copy.id)
+                for nodeID in clonedWorkspace.storyGraph.nodes.keys {
+                    clonedWorkspace.storyGraph.nodes[nodeID]?.manuscriptAnchor = nil
+                }
+                try fileStore.narrative.saveWorkspace(clonedWorkspace, previous: nil, projectID: copy.id)
             }
             reload()
             return copy
         } catch {
+            try? fileStore.deleteProject(copy.id)
             errorMessage = "创建分支失败：\(error.localizedDescription)"
             return project
         }
@@ -489,7 +507,7 @@ final class AppStore {
         apiKeyRevision += 1
     }
 
-    /// 有没有填过任何一个 Key（或已配置本地免 Key 服务）。设置首页用它决定要不要提示。
+    /// 是否已配置任一有效 Key 或本地免 Key 服务。
     var hasAnyAPIKey: Bool {
         _ = apiKeyRevision
         return settings.providers.contains { !$0.requiresAPIKey || !apiKey(for: $0).isEmpty }
@@ -511,7 +529,7 @@ final class AppStore {
         return settings.providers.first(where: { $0.kind == provider.kind })?.id == provider.id
     }
 
-    /// 新增一个独立服务商实例（可同时配置多个不同预设的兼容服务商）。
+    /// 新增独立服务商实例（支持同预设多实例并存）。
     @discardableResult
     func addProvider(
         kind: ProviderKind,
@@ -566,8 +584,7 @@ final class AppStore {
 
     #if DEBUG
     /// 模拟器流式测试用的假供应方：只改内存设置，不写 Keychain、不落盘。
-    private func installMockProviderIfRequested() {
-        guard LaunchArguments.mockStream else { return }
+    private func installMockProviderSetting() {
         let provider = ProviderSetting(
             id: "mock-stream-provider",
             kind: .deepseek,
@@ -616,40 +633,22 @@ final class AppStore {
     @MainActor
     func syncCorpusChangesIntoOpenSessions() {
         for session in sessions.values {
-            session.syncWorldChangesIntoNarrativeState(
-                settingsCorpusLibraries: settings.corpusLibraries
-            )
+            session.syncCorpusLibrariesIntoNarrativeState(settings.corpusLibraries)
         }
     }
 
     func recordTokenUsage(
-        _ tokens: Int,
+        _ usage: LLMUsageRecord,
         provider: String = "",
         model: String = ""
     ) {
-        guard tokens > 0 else { return }
-        settings.tokenUsageTotal += tokens
+        guard usage.totalTokens > 0 else { return }
+        settings.tokenUsageTotal += usage.totalTokens
         try? fileStore.saveSettings(settings)
 
-        let cacheStats = LLMTokenUsage.currentCacheStats()
-        let hasFreshObservation = cacheStats.requestsWithUsage > lastObservedCacheRequests
-        if hasFreshObservation {
-            lastObservedCacheRequests = cacheStats.requestsWithUsage
-        }
-        let reportedPrompt = hasFreshObservation ? cacheStats.lastPromptTokens : 0
-        let reportedCached = hasFreshObservation ? cacheStats.lastCachedTokens : 0
-        let promptPart: Int
-        let completionPart: Int
-        let cachedPart: Int
-        if reportedPrompt > 0, reportedPrompt <= tokens {
-            promptPart = reportedPrompt
-            completionPart = max(0, tokens - reportedPrompt)
-            cachedPart = min(reportedPrompt, max(0, reportedCached))
-        } else {
-            promptPart = tokens
-            completionPart = 0
-            cachedPart = 0
-        }
+        let promptPart = max(0, usage.promptTokens)
+        let completionPart = max(0, usage.completionTokens)
+        let cachedPart = min(promptPart, max(0, usage.cachedTokens))
         tokenUsageLedger.record(
             provider: provider,
             model: model,
@@ -677,10 +676,10 @@ final class AppStore {
         let key = apiKeyOverride ?? apiKey(for: provider)
         let providerTitle = provider.displayTitle
         let resolvedModel = provider.resolvedModel
-        let usageHandler: @Sendable (Int) -> Void = { [weak self] tokens in
-            guard tokens > 0 else { return }
+        let usageHandler: @Sendable (LLMUsageRecord) -> Void = { [weak self] usage in
+            guard usage.totalTokens > 0 else { return }
             Task { @MainActor [weak self] in
-                self?.recordTokenUsage(tokens, provider: providerTitle, model: resolvedModel)
+                self?.recordTokenUsage(usage, provider: providerTitle, model: resolvedModel)
             }
         }
         return try LLMClientFactory.makeClient(

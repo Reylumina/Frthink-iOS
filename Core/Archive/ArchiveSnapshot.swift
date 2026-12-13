@@ -28,6 +28,8 @@ extension Archive {
         var messages: [ChatMessage]
         var world: WorldBook
         var continuationAnchor: Int?
+        /// 场次边界偏移（Trama 换场隔离）。
+        var sceneBoundaryOffset: Int?
         /// 项目级补充指令（P02）。若未包含该字段，存档往返将导致配置丢失。
         var assistantSupplement: String
         /// 原文（翻译源）。Android 放在 `localSourceDocuments[0]` 里。
@@ -58,6 +60,7 @@ extension Archive {
             messages: [ChatMessage] = [],
             world: WorldBook = WorldBook(),
             continuationAnchor: Int? = nil,
+            sceneBoundaryOffset: Int? = nil,
             assistantSupplement: String = "",
             sourceText: String = "",
             bodyPromptSendWhole: Bool = false,
@@ -77,6 +80,7 @@ extension Archive {
             self.messages = messages
             self.world = world
             self.continuationAnchor = continuationAnchor
+            self.sceneBoundaryOffset = sceneBoundaryOffset
             self.assistantSupplement = assistantSupplement
             self.sourceText = sourceText
             self.bodyPromptSendWhole = bodyPromptSendWhole
@@ -98,6 +102,7 @@ extension Archive {
             self.messages = payload.messages
             self.world = payload.world
             self.continuationAnchor = payload.continuationAnchor
+            self.sceneBoundaryOffset = payload.sceneBoundaryOffset
             self.assistantSupplement = payload.assistantSupplement
             self.sourceText = sourceText
             self.bodyPromptSendWhole = payload.bodyPromptSendWhole
@@ -119,6 +124,7 @@ extension Archive {
                 messages: messages,
                 world: world,
                 continuationAnchor: continuationAnchor,
+                sceneBoundaryOffset: sceneBoundaryOffset,
                 assistantSupplement: assistantSupplement,
                 bodyPromptSendWhole: bodyPromptSendWhole,
                 bodyPromptTailCodePoints: bodyPromptTailCodePoints,
@@ -148,6 +154,7 @@ extension Archive {
             continuationAnchor =
                 (try? c.decodeIfPresent(Int.self, forKey: .continuationAnchorOffset))
                 ?? (try? c.decodeIfPresent(Int.self, forKey: .continuationAnchor))
+            sceneBoundaryOffset = try? c.decodeIfPresent(Int.self, forKey: .sceneBoundaryOffset)
             assistantSupplement =
                 (try? c.decode(String.self, forKey: .assistantSupplement))
                 ?? (try? c.decode(String.self, forKey: .projectAssistantPrompt))
@@ -192,9 +199,8 @@ extension Archive {
 
             // 消息：kind → role，versions → variants。
             //
-            // 版本里可能有没有正文的失败版本（`content == null`）。先按「有正文的版本」
-            // 建变体数组，再用 activeVersionId 在这一数组里的位置定选中项——直接拿
-            // versions 的下标去索引 compactMap 后的数组，会错位到另一版。
+            // 按有正文的版本建变体数组，再用 activeVersionId 在该数组中的位置确定选中项；
+            // 直接用 versions 下标索引 compactMap 后的数组会错位。
             let rawMessages = (try? c.decode([MessageJSON].self, forKey: .messages)) ?? []
             messages = rawMessages.map { raw in
                 let role: ChatMessage.Role
@@ -225,10 +231,16 @@ extension Archive {
                     id: raw.id ?? UUID().uuidString,
                     role: role,
                     content: variants.indices.contains(selected) ? variants[selected] : "",
-                    createdAt: created
+                    createdAt: created,
+                    model: raw.model,
+                    contextMode: raw.contextMode ?? .full,
+                    prunedSummary: raw.prunedSummary
                 )
                 message.variants = variants
                 message.selectedVariant = selected
+                if let reasonings = raw.variantReasonings, !reasonings.isEmpty {
+                    message.variantReasonings = reasonings
+                }
                 return message
             }
 
@@ -366,10 +378,11 @@ extension Archive {
 
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: SnapshotKeys.self)
-            // 导出的 schemaVersion 写 20 —— 这是原版认识的值。
+            // 导出 schemaVersion 固定写 20，对齐原版识别值。
             try c.encode(Self.androidSchemaVersion, forKey: .schemaVersion)
             try c.encode(manuscript, forKey: .authoritativeBody)
             try c.encodeIfPresent(continuationAnchor, forKey: .continuationAnchorOffset)
+            try c.encodeIfPresent(sceneBoundaryOffset, forKey: .sceneBoundaryOffset)
             try c.encode(assistantSupplement, forKey: .projectAssistantPrompt)
             try c.encode(bodyPromptSendWhole, forKey: .bodyPromptSendWhole)
             try c.encode(bodyPromptTailCodePoints, forKey: .bodyPromptTailCodePoints)
@@ -417,7 +430,7 @@ extension Archive {
                 let activeID = message.variants.indices.contains(message.selectedVariant)
                     ? "\(message.id)-v\(message.selectedVariant)"
                     : (versions.first?["id"] as? String ?? "")
-                return [
+                var dict: [String: Any] = [
                     "id": message.id,
                     "kind": kind,
                     "title": message.role == .user ? "你" : "码字机",
@@ -426,6 +439,19 @@ extension Archive {
                     "versions": versions,
                     "activeVersionId": activeID,
                 ]
+                if let model = message.model, !model.isEmpty {
+                    dict["model"] = model
+                }
+                if !message.variantReasonings.isEmpty {
+                    dict["variantReasonings"] = message.variantReasonings
+                }
+                if message.contextMode != .full {
+                    dict["contextMode"] = message.contextMode.rawValue
+                }
+                if let prunedSummary = message.prunedSummary, !prunedSummary.isEmpty {
+                    dict["prunedSummary"] = prunedSummary
+                }
+                return dict
             }
             try encodeAny(messageJSON, key: .messages, into: &c)
 
@@ -583,6 +609,7 @@ extension Archive {
         case chapters
         case continuationAnchorOffset
         case continuationAnchor
+        case sceneBoundaryOffset
         case assistantSupplement
         // 行为参数与界面状态
         case bodyPromptSendWhole
@@ -864,6 +891,10 @@ extension Archive {
         var content: String?
         var versions: [VersionJSON]?
         var activeVersionId: String?
+        var model: String?
+        var variantReasonings: [String?]?
+        var contextMode: MessageContextMode?
+        var prunedSummary: String?
     }
 
     /// 世界分析断点（`characterAnalysisCheckpoint`）。原版按段记录完成状态，

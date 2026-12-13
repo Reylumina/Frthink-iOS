@@ -84,10 +84,15 @@ struct ProjectArchiveSection: View {
                 await session?.saveNowAndWait()
                 let data = try await Task.detached(priority: .userInitiated) {
                     let narrative: NarrativeState?
-                    if case .loaded(let ws) = files.narrative.loadWorkspaceState(projectID: project.id) {
+                    switch files.narrative.loadWorkspaceState(projectID: project.id) {
+                    case .loaded(let ws):
                         narrative = ws
-                    } else {
+                    case .missing:
                         narrative = nil
+                    case .corrupted:
+                        throw ArchiveError.corruptedDetail("《\(project.title)》的叙事账本已损坏，已中止导出以防静默丢数据。")
+                    case .keyUnavailable:
+                        throw ArchiveError.corruptedDetail("设备密钥暂不可用，无法读取《\(project.title)》的叙事账本。")
                     }
                     let backup = Archive.ProjectBackup(
                         project: project,
@@ -167,44 +172,59 @@ struct FullArchiveSection: View {
         }
         isPreparingExport = true
         let projects = store.projects
-        // 全量导出采用流式读取已落盘文件，避免全量项目驻留内存，确保导出数据的一致性。
         let sessions = projects.compactMap { store.cachedSession(for: $0.id) }
         let files = store.fileStore
         let settings = store.settings
         let universeEntries = store.settings.universeEntries
         Task { @MainActor in
+            defer { isPreparingExport = false }
             do {
                 for session in sessions {
                     await session.saveNowAndWait()
                 }
                 let data = try await Task.detached(priority: .userInitiated) {
-                    let backups = try projects.map { project in
-                        let narrative: NarrativeState?
-                        if case .loaded(let ws) = files.narrative.loadWorkspaceState(projectID: project.id) {
-                            narrative = ws
-                        } else {
-                            narrative = nil
-                        }
-                        return Archive.ProjectBackup(
-                            project: project,
-                            payload: try files.loadVerifiedFullPayload(project.id),
-                            sourceText: files.loadSource(project.id),
-                            translations: files.loadTranslations(project.id),
-                            universeEntries: universeEntries,
-                            tramaNarrative: narrative
-                        )
-                    }
-                    return try Archive.makeFullArchive(
+                    try Self.buildFullArchiveData(
+                        projects: projects,
+                        files: files,
                         settings: settings,
-                        projects: backups
+                        universeEntries: universeEntries
                     )
                 }.value
                 onExportReady(data, Archive.filename(kind: .full))
             } catch {
                 store.errorMessage = error.localizedDescription
             }
-            isPreparingExport = false
         }
+    }
+
+    private nonisolated static func buildFullArchiveData(
+        projects: [Project],
+        files: FileStore,
+        settings: AppSettings,
+        universeEntries: [UniverseEntry]
+    ) throws -> Data {
+        let backups = try projects.map { project -> Archive.ProjectBackup in
+            let narrative: NarrativeState?
+            switch files.narrative.loadWorkspaceState(projectID: project.id) {
+            case .loaded(let ws):
+                narrative = ws
+            case .missing:
+                narrative = nil
+            case .corrupted:
+                throw ArchiveError.corruptedDetail("《\(project.title)》的叙事账本已损坏，已中止导出以防静默丢数据。")
+            case .keyUnavailable:
+                throw ArchiveError.corruptedDetail("设备密钥暂不可用，无法读取《\(project.title)》的叙事账本。")
+            }
+            return Archive.ProjectBackup(
+                project: project,
+                payload: try files.loadVerifiedFullPayload(project.id),
+                sourceText: files.loadSource(project.id),
+                translations: files.loadTranslations(project.id),
+                universeEntries: universeEntries,
+                tramaNarrative: narrative
+            )
+        }
+        return try Archive.makeFullArchive(settings: settings, projects: backups)
     }
 
 }

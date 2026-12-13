@@ -3,7 +3,7 @@ import Foundation
 extension Archive {
     /// 全量存档载荷（对应原版 `I1\S`）。
     ///
-    /// `credentialSecrets` 故意不实现：API Key 只在系统钥匙串里，导出永远不带
+    /// `credentialSecrets` 不导出：API Key 仅保存在系统钥匙串中。
     /// （原版界面文案就是「不含 API 信息」）。
     struct FullBackupPayload: Codable {
         var formatVersion: Int
@@ -414,7 +414,7 @@ extension Archive {
 
     // MARK: - 导出
 
-    /// 组一个书项目存档（整份文件的 UTF-8 字节）。
+    /// 构建书项目存档（UTF-8 JSON 字节）。
     static func makeProjectArchive(_ backups: [ProjectBackup]) throws -> Data {
         try makeEnvelope(
             format: projectFormat,
@@ -422,7 +422,7 @@ extension Archive {
         )
     }
 
-    /// 组一个全量存档。
+    /// 构建全量存档。
     static func makeFullArchive(
         settings: AppSettings,
         projects: [ProjectBackup],
@@ -452,24 +452,12 @@ extension Archive {
         }
     }
 
-    /// 经由 JSON 序列化、gzip 压缩及 base64 编码后封装至信封结构。任一步骤失败均归类为「无法创建存档」。
-    private static func makeEnvelope<T: Encodable>(format: String, payload: T) throws -> Data {
-        let json: Data
-        do {
-            json = try jsonEncoder.encode(payload)
-        } catch {
-            throw ArchiveError.createFailed
-        }
-        let compressed: Data
-        do {
-            compressed = try Gzip.compress(json)
-        } catch {
-            throw ArchiveError.createFailed
-        }
-        let envelope = Envelope(
+    /// 直接编码为明文 JSON 信封（`compression: "none"`），导出文件打开即所见。
+    private static func makeEnvelope<T: Codable>(format: String, payload: T) throws -> Data {
+        let envelope = PlainEnvelope(
             format: format,
             createdAt: nowMillis,
-            payload: compressed.base64EncodedString()
+            payload: payload
         )
         do {
             return try jsonEncoder.encode(envelope)
@@ -497,9 +485,20 @@ extension Archive {
 
     // MARK: - 导入
 
-    /// 读书项目存档：解信封 → 解压 → 解载荷 → 语义校验。
+    /// 读书项目存档：支持新版纯明文 JSON 与历史 gzip+base64 信封。
     static func readProjectArchive(_ data: Data) throws -> ProjectArchivePayload {
-        try decodeProjectArchive(openEnvelope(data, kind: .project))
+        let header = try decodeEnvelopeHeader(data, kind: .project)
+        if header.compression == plainCompressionName {
+            let envelope: PlainEnvelope<ProjectArchivePayload>
+            do {
+                envelope = try jsonDecoder.decode(PlainEnvelope<ProjectArchivePayload>.self, from: data)
+            } catch {
+                throw ArchiveError.corruptedDetail(isFull: false, detail: decodeDetail(error))
+            }
+            try validate(envelope.payload)
+            return envelope.payload
+        }
+        return try decodeProjectArchive(openLegacyGzipEnvelope(data, kind: .project))
     }
 
     private static func decodeProjectArchive(_ json: Data) throws -> ProjectArchivePayload {
@@ -516,23 +515,57 @@ extension Archive {
         return payload
     }
 
-    /// 自动识别格式并分派到对应读取器。
-    ///
-    /// 两个入口的格式白名单有交集，因此先按 format 判定；信封只解析一次，
-    /// 内层 JSON 由两个解码器共用。
+    /// 自动识别格式并分派到对应读取器（同时兼容新版明文 JSON 与历史 gzip+base64 备份）。
     static func openAny(_ data: Data) throws -> Archive.AnyArchive {
-        let envelope = try? jsonDecoder.decode(Envelope.self, from: data)
-        let looksFull = envelope.map { isAcceptedFormat($0.format, kind: .full) } ?? false
-        let looksProject = envelope.map { isAcceptedFormat($0.format, kind: .project) } ?? false
-        // 两种格式都接受时按全量口径解压；复用已解析的信封避免重复构造 payload。
-        let json = try openEnvelope(
-            data,
-            kind: looksFull ? .full : .project,
-            decoded: envelope
-        )
+        guard data.count >= 2 else { throw ArchiveError.emptyOrDamaged }
+        guard data.count <= maxBytes else { throw ArchiveError.fileTooLarge(isFull: true) }
 
-        // 先按信封里的 format 走对应读取器；失败则记住它的错误，
-        // 两项均失败时抛出包含具体细节的错误原因，避免提示过于宽泛。
+        let header: EnvelopeHeader
+        do {
+            header = try jsonDecoder.decode(EnvelopeHeader.self, from: data)
+        } catch {
+            throw ArchiveError.notAnArchive(isFull: true)
+        }
+        let looksFull = isAcceptedFormat(header.format, kind: .full)
+        let looksProject = isAcceptedFormat(header.format, kind: .project)
+        guard header.version == envelopeVersion, (looksFull || looksProject) else {
+            throw ArchiveError.unsupportedFormat
+        }
+
+        if header.compression == plainCompressionName {
+            var lastError: Error?
+            var fullMissingSettings = false
+            if looksFull {
+                do {
+                    let env = try jsonDecoder.decode(PlainEnvelope<FullBackupPayload>.self, from: data)
+                    try validate(env.payload)
+                    return .full(env.payload)
+                } catch DecodingError.keyNotFound(let key, _) where key.stringValue == "settings" {
+                    fullMissingSettings = true
+                    lastError = ArchiveError.notAnArchive(isFull: true)
+                } catch let archiveError as ArchiveError {
+                    lastError = archiveError
+                } catch {
+                    lastError = ArchiveError.corruptedDetail(isFull: true, detail: decodeDetail(error))
+                }
+            }
+            if looksProject {
+                do {
+                    let env = try jsonDecoder.decode(PlainEnvelope<ProjectArchivePayload>.self, from: data)
+                    try validate(env.payload)
+                    return .projects(env.payload)
+                } catch let archiveError as ArchiveError {
+                    if lastError == nil || fullMissingSettings { lastError = archiveError }
+                } catch {
+                    if lastError == nil || fullMissingSettings {
+                        lastError = ArchiveError.corruptedDetail(isFull: false, detail: decodeDetail(error))
+                    }
+                }
+            }
+            throw lastError ?? ArchiveError.notAnArchive(isFull: true)
+        }
+
+        let json = try openLegacyGzipEnvelope(data, kind: looksFull ? .full : .project)
         var lastError: Error?
         if looksFull {
             do { return .full(try decodeFullBackup(json)) } catch { lastError = error }
@@ -558,9 +591,43 @@ extension Archive {
         }
     }
 
-    /// 读全量存档。
+    /// 读全量存档：支持新版纯明文 JSON 与历史 gzip+base64 信封。
     static func readFullBackup(_ data: Data) throws -> FullBackupPayload {
-        try decodeFullBackup(openEnvelope(data, kind: .full))
+        let header = try decodeEnvelopeHeader(data, kind: .full)
+        if header.compression == plainCompressionName {
+            let envelope: PlainEnvelope<FullBackupPayload>
+            do {
+                envelope = try jsonDecoder.decode(PlainEnvelope<FullBackupPayload>.self, from: data)
+            } catch DecodingError.keyNotFound(let key, _) where key.stringValue == "settings" {
+                throw ArchiveError.notAnArchive(isFull: true)
+            } catch {
+                throw ArchiveError.corruptedDetail(isFull: true, detail: decodeDetail(error))
+            }
+            try validate(envelope.payload)
+            return envelope.payload
+        }
+        return try decodeFullBackup(openLegacyGzipEnvelope(data, kind: .full))
+    }
+
+    private static func decodeEnvelopeHeader(_ data: Data, kind: Kind) throws -> EnvelopeHeader {
+        guard data.count >= 2 else { throw ArchiveError.emptyOrDamaged }
+        guard data.count <= maxBytes else {
+            throw ArchiveError.fileTooLarge(isFull: kind.isFull)
+        }
+        let header: EnvelopeHeader
+        do {
+            header = try jsonDecoder.decode(EnvelopeHeader.self, from: data)
+        } catch {
+            throw ArchiveError.notAnArchive(isFull: kind.isFull)
+        }
+        guard header.version == envelopeVersion,
+              isAcceptedFormat(header.format, kind: kind) else {
+            throw ArchiveError.unsupportedFormat
+        }
+        guard header.compression == plainCompressionName || header.compression == compressionName else {
+            throw ArchiveError.unsupportedCompression
+        }
+        return header
     }
 
     private static func decodeFullBackup(_ json: Data) throws -> FullBackupPayload {
@@ -581,47 +648,21 @@ extension Archive {
         return payload
     }
 
-    /// 校验顺序严格对齐原版（spec 03 §9.3）：文件体积 → JSON 结构 → format/version →
-    /// compression → base64/gzip → 载荷。
-    ///
-    /// `decoded` 仅供 `openAny` 使用：其判定格式时已完成信封解析，此处直接复用，
-    /// 避免对同一文件重复执行 base64 payload 解析。其他调用方传入 nil 自行解码。
-    private static func openEnvelope(
+    /// 解开历史 `gzip+base64` 信封（向后兼容老备份）。
+    private static func openLegacyGzipEnvelope(
         _ data: Data,
-        kind: Kind,
-        decoded: Envelope? = nil
+        kind: Kind
     ) throws -> Data {
-        // 1. 2 ≤ n ≤ maxBytes。
-        guard data.count >= 2 else { throw ArchiveError.emptyOrDamaged }
-        guard data.count <= maxBytes else {
-            throw ArchiveError.fileTooLarge(isFull: kind.isFull)
-        }
-
-        // 2. 整份文件当 JSON 信封读。
+        _ = try decodeEnvelopeHeader(data, kind: kind)
         let envelope: Envelope
-        if let decoded {
-            envelope = decoded
-        } else {
-            do {
-                envelope = try jsonDecoder.decode(Envelope.self, from: data)
-            } catch {
-                throw ArchiveError.notAnArchive(isFull: kind.isFull)
-            }
+        do {
+            envelope = try jsonDecoder.decode(Envelope.self, from: data)
+        } catch {
+            throw ArchiveError.corrupted(isFull: kind.isFull)
         }
-
-        // 3. format + version。
-        guard envelope.version == envelopeVersion,
-              isAcceptedFormat(envelope.format, kind: kind)
-        else {
-            throw ArchiveError.unsupportedFormat
-        }
-
-        // 4. 压缩标记。
         guard envelope.compression == compressionName else {
             throw ArchiveError.unsupportedCompression
         }
-
-        // 5. base64 → gzip。Java 的 Base64 默认每 76 字符换行，用宽容模式解。
         guard let compressed = Data(
             base64Encoded: envelope.payload,
             options: .ignoreUnknownCharacters
@@ -637,17 +678,16 @@ extension Archive {
         }
     }
 
-    /// 原版的接受规则：
-    /// - 书项目存档只认 `writing-workspace-backup`；
-    /// - 全量存档认 `writing-workspace-backup`、`frthink-full-backup`，以及任何
-    ///   以 `-full-backup` 结尾的 format（给后续版本留的兼容口）。
+    /// 接受规则：兼容新版 Trama 明文 JSON 与历史备份格式。
     static func isAcceptedFormat(_ format: String, kind: Kind) -> Bool {
         switch kind {
         case .project:
-            return format == projectFormat
+            return format == projectFormat || format == legacyProjectFormat
         case .full:
             return format == projectFormat
+                || format == legacyProjectFormat
                 || format == fullFormat
+                || format == legacyFullFormat
                 || format.hasSuffix("-full-backup")
         }
     }
@@ -747,6 +787,7 @@ extension Archive {
         defer { files.discardImportStagingRoot(stagingRoot) }
         let stagedFiles = FileStore(root: stagingRoot)
         for backup in backups {
+            var payload = backup.snapshot.projectPayload
             let project = Project(
                 id: backup.projectId,
                 title: backup.title.isEmpty ? Project.untitledTitle : backup.title,
@@ -756,14 +797,14 @@ extension Archive {
                 coverImagePayload: backup.coverImageBase64.isEmpty
                     ? nil
                     : backup.coverImageBase64,
+                bodyCharacterCount: payload.manuscript.count,
+                bodyUTF16Length: payload.manuscript.utf16.count,
                 branchRootId: backup.branchRootId,
                 branchOrder: backup.branchOrder,
                 trashedAt: backup.trashedAt > 0
                     ? Date(timeIntervalSince1970: TimeInterval(backup.trashedAt) / 1000)
                     : nil
             )
-
-            var payload = backup.snapshot.projectPayload
             // 锚点为 UTF-16 偏移量，若存档来自其他版本可能出现越界，此时直接丢弃。
             if let anchor = payload.continuationAnchor,
                anchor < 0 || anchor > payload.manuscript.utf16.count {
@@ -888,7 +929,6 @@ extension Archive {
         keepLocal(\.sleepTimeStateSync, unlessArchived: "sleepTimeStateSync")
         keepLocal(\.autoSceneContextPruning, unlessArchived: "autoSceneContextPruning")
         keepLocal(\.reasoningContextPolicy, unlessArchived: "reasoningContextPolicy")
-        keepLocal(\.dynamicContextActivation, unlessArchived: "dynamicContextActivation")
         keepLocal(\.enableWriterReadOnlyTools, unlessArchived: "enableWriterReadOnlyTools")
         keepLocal(\.lightPaperTheme, unlessArchived: "lightPaperTheme")
         keepLocal(\.reinforceStyleAtTail, unlessArchived: "reinforceStyleAtTail")

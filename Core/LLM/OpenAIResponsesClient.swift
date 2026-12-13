@@ -15,7 +15,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
     private let baseURL: String
     private let apiKey: String
     private let provider: ProviderSetting
-    private let onUsage: (@Sendable (Int) -> Void)?
+    private let onUsage: (@Sendable (LLMUsageRecord) -> Void)?
 
     private var session: URLSession { OpenAICompatibleClient.sharedSession }
 
@@ -23,7 +23,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         baseURL: String,
         apiKey: String,
         provider: ProviderSetting,
-        onUsage: (@Sendable (Int) -> Void)? = nil
+        onUsage: (@Sendable (LLMUsageRecord) -> Void)? = nil
     ) {
         self.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         self.apiKey = apiKey
@@ -65,7 +65,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
     static func requestBody(
         for request: LLMRequest,
         providerLevel: ThinkingLevel,
-        offStyle: ReasoningOffStyle
+        style: ProviderRequestStyle
     ) -> Data {
         let systemParts = request.messages
             .filter { $0.role == "system" }
@@ -131,12 +131,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         }
 
         if effectiveLevel != .off {
-            let effort: String
-            switch effectiveLevel {
-            case .low: effort = "low"
-            case .high, .max: effort = "high"
-            case .off: effort = "none"
-            }
+            let effort = style.wireEffort(for: effectiveLevel)
             body["reasoning"] = [
                 "effort": effort,
                 "summary": "auto",
@@ -144,7 +139,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         } else {
             // Responses API 推理模型在开启 reasoning 时拒绝 temperature；关闭推理时正常透传。
             body["temperature"] = request.temperature
-            if !request.omitThinking, offStyle == .reasoningEffortNone {
+            if !request.omitThinking, style.offStyle == .reasoningEffortNone {
                 body["reasoning"] = ["effort": "none"]
             }
         }
@@ -257,7 +252,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             let body = Self.requestBody(
                 for: req,
                 providerLevel: provider.effectiveThinkingLevel,
-                offStyle: provider.effectiveReasoningOffStyle
+                style: provider.requestStyle
             )
             let urlRequest = try makeRequest(
                 path: "/responses",
@@ -296,10 +291,11 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
                     arguments: entry.arguments
                 )
             }
-            let total = LLMTokenUsage.resolveTotal(
+            let record = LLMTokenUsage.resolveRecord(
                 reportedPrompt: reportedInputTokens,
                 reportedCompletion: reportedOutputTokens,
                 reportedTotal: reportedTotalTokens,
+                reportedCached: reportedCachedTokens,
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
@@ -308,13 +304,13 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             )
             if let promptTokens = reportedInputTokens, promptTokens > 0 {
                 LLMTokenUsage.recordCacheObservation(
-                    provider: provider.displayTitle,
+                    provider: provider.kind.rawValue,
                     promptTokens: promptTokens,
                     cachedTokens: reportedCachedTokens ?? 0
                 )
             }
-            if total > 0 {
-                onUsage?(total)
+            if record.totalTokens > 0 {
+                onUsage?(record)
             }
         }
 
@@ -335,18 +331,13 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             switch eventType {
             case "response.output_text.delta":
                 if let delta = obj["delta"] as? String, !delta.isEmpty {
-                    emittedAnything = true
-                    for event in splitter.push(delta) {
-                        switch event {
-                        case .delta(let text):
-                            accumulatedOutput += text
-                        case .reasoning(let text):
-                            accumulatedReasoning += text
-                        case .toolCalls, .finished:
-                            break
-                        }
-                        continuation.yield(event)
-                    }
+                    LLMHTTPTransport.emitSplitEvents(
+                        splitter.push(delta),
+                        output: &accumulatedOutput,
+                        reasoning: &accumulatedReasoning,
+                        emitted: &emittedAnything,
+                        continuation: continuation
+                    )
                 }
 
             case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
@@ -433,17 +424,13 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             }
         }
 
-        for event in splitter.finish() {
-            switch event {
-            case .delta(let text):
-                accumulatedOutput += text
-            case .reasoning(let text):
-                accumulatedReasoning += text
-            case .toolCalls, .finished:
-                break
-            }
-            continuation.yield(event)
-        }
+        LLMHTTPTransport.emitSplitEvents(
+            splitter.finish(),
+            output: &accumulatedOutput,
+            reasoning: &accumulatedReasoning,
+            emitted: &emittedAnything,
+            continuation: continuation
+        )
 
         let collectedCalls: [LLMToolCall] = toolOrder.compactMap { key in
             guard let entry = pendingToolCalls[key], !entry.name.isEmpty else { return nil }
@@ -485,6 +472,9 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         if request.failOnLength, parsed.incompleteReason == "max_output_tokens" {
             throw LLMError.truncated(detail: "工具调用输出被截断")
         }
+        if parsed.toolCalls.isEmpty {
+            throw LLMError.emptyResponse(detail: "Responses API 未返回 function_call 块")
+        }
         return parsed.toolCalls
     }
 
@@ -500,7 +490,7 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
         let body = Self.requestBody(
             for: req,
             providerLevel: provider.effectiveThinkingLevel,
-            offStyle: provider.effectiveReasoningOffStyle
+            style: provider.requestStyle
         )
         let urlRequest = try makeRequest(
             path: "/responses",
@@ -515,67 +505,86 @@ final class OpenAIResponsesClient: LLMClient, @unchecked Sendable {
             throw LLMError.streamError(detail: Self.extractErrorDetail(from: root))
         }
 
+        let extracted = Self.extractOutputParts(from: root)
+        let joinedText = ThinkTagStreamSplitter.stripThinkTags(from: extracted.textParts.joined()).prose
+        let incompleteReason = (root["incomplete_details"] as? [String: Any])?["reason"] as? String
+
+        reportCompletionUsage(
+            root["usage"] as? [String: Any],
+            request: req,
+            outputText: joinedText,
+            toolCalls: extracted.toolCalls
+        )
+
+        return CompletedResponse(
+            text: joinedText,
+            toolCalls: extracted.toolCalls,
+            incompleteReason: incompleteReason
+        )
+    }
+
+    private static func extractOutputParts(
+        from root: [String: Any]
+    ) -> (textParts: [String], toolCalls: [LLMToolCall]) {
         var textParts: [String] = []
         var toolCalls: [LLMToolCall] = []
 
-        if let outputItems = root["output"] as? [[String: Any]] {
-            for item in outputItems {
-                let type = item["type"] as? String ?? ""
-                if type == "message", let content = item["content"] as? [[String: Any]] {
-                    for part in content {
-                        let partType = part["type"] as? String ?? ""
-                        if (partType == "output_text" || partType == "text"),
-                           let text = part["text"] as? String, !text.isEmpty {
-                            textParts.append(text)
-                        }
-                    }
-                } else if type == "function_call" {
-                    let name = (item["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !name.isEmpty else { continue }
-                    let callID = (item["call_id"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString
-                    let args = item["arguments"] as? String ?? "{}"
-                    toolCalls.append(LLMToolCall(id: callID, functionName: name, arguments: args))
+        for item in (root["output"] as? [[String: Any]]) ?? [] {
+            let type = item["type"] as? String ?? ""
+            switch type {
+            case "message":
+                for part in (item["content"] as? [[String: Any]]) ?? [] {
+                    let partType = part["type"] as? String ?? ""
+                    guard (partType == "output_text" || partType == "text"),
+                          let text = part["text"] as? String, !text.isEmpty else { continue }
+                    textParts.append(text)
                 }
+            case "function_call":
+                let name = (item["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let callID = (item["call_id"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString
+                let args = item["arguments"] as? String ?? "{}"
+                toolCalls.append(LLMToolCall(id: callID, functionName: name, arguments: args))
+            default:
+                break
             }
         }
         if textParts.isEmpty, let directText = root["output_text"] as? String, !directText.isEmpty {
             textParts.append(directText)
         }
+        return (textParts, toolCalls)
+    }
 
-        let joinedText = ThinkTagStreamSplitter.stripThinkTags(from: textParts.joined()).prose
-        let incompleteReason = (root["incomplete_details"] as? [String: Any])?["reason"] as? String
-
-        if let usage = root["usage"] as? [String: Any] {
-            let inputTokens = usage["input_tokens"] as? Int
-            let outputTokens = usage["output_tokens"] as? Int
-            let totalTokens = usage["total_tokens"] as? Int
-            let cachedTokens = (usage["input_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int
-            let resolved = LLMTokenUsage.resolveTotal(
-                reportedPrompt: inputTokens,
-                reportedCompletion: outputTokens,
-                reportedTotal: totalTokens,
-                request: req,
-                outputText: joinedText,
-                toolCalls: toolCalls,
-                emittedAnything: !joinedText.isEmpty || !toolCalls.isEmpty
-            )
-            if let inputTokens, inputTokens > 0 {
-                LLMTokenUsage.recordCacheObservation(
-                    provider: provider.displayTitle,
-                    promptTokens: inputTokens,
-                    cachedTokens: cachedTokens ?? 0
-                )
-            }
-            if resolved > 0 {
-                onUsage?(resolved)
-            }
-        }
-
-        return CompletedResponse(
-            text: joinedText,
+    private func reportCompletionUsage(
+        _ usage: [String: Any]?,
+        request: LLMRequest,
+        outputText: String,
+        toolCalls: [LLMToolCall]
+    ) {
+        let inputTokens = usage?["input_tokens"] as? Int
+        let outputTokens = usage?["output_tokens"] as? Int
+        let totalTokens = usage?["total_tokens"] as? Int
+        let cachedTokens = (usage?["input_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int
+        let record = LLMTokenUsage.resolveRecord(
+            reportedPrompt: inputTokens,
+            reportedCompletion: outputTokens,
+            reportedTotal: totalTokens,
+            reportedCached: cachedTokens,
+            request: request,
+            outputText: outputText,
             toolCalls: toolCalls,
-            incompleteReason: incompleteReason
+            emittedAnything: !outputText.isEmpty || !toolCalls.isEmpty
         )
+        if let inputTokens, inputTokens > 0 {
+            LLMTokenUsage.recordCacheObservation(
+                provider: provider.kind.rawValue,
+                promptTokens: inputTokens,
+                cachedTokens: cachedTokens ?? 0
+            )
+        }
+        if record.totalTokens > 0 {
+            onUsage?(record)
+        }
     }
 
     // MARK: - 模型列表与连通测试

@@ -51,12 +51,12 @@ struct ManuscriptSyncResult: Equatable {
 @MainActor
 enum ManuscriptSyncEngine {
 
-    /// 按自然段或换行边界切分未同步的正文区间（UTF-16 安全，不截断代理对），并为续段附带只读前情参考。
+    /// 按自然段或换行边界切分未同步的正文区间（UTF-16 安全，不截断代理对），并为续段附带按段落对齐的只读前情参考。
     static func splitIntoSyncChunks(
         fullText: String,
         startUTF16: Int,
-        targetChunkUTF16: Int = 3_500,
-        contextOverlapUTF16: Int = 250
+        targetChunkUTF16: Int = NarrativeConfig.Sync.chunkTargetUTF16,
+        contextOverlapUTF16: Int = NarrativeConfig.Sync.leadingContextUTF16
     ) -> [ManuscriptSyncChunk] {
         let ns = fullText as NSString
         let length = ns.length
@@ -78,7 +78,7 @@ enum ManuscriptSyncEngine {
                 let rawMaxEnd = min(length, cursor + safeTarget)
                 let composed = ns.rangeOfComposedCharacterSequence(at: max(cursor, rawMaxEnd - 1))
                 let safeMaxEnd = min(length, max(cursor + 1, composed.location + composed.length))
-                let minBoundary = min(safeMaxEnd, cursor + Int(Double(safeTarget) * 0.65))
+                let minBoundary = min(safeMaxEnd, cursor + Int(Double(safeTarget) * NarrativeConfig.Sync.chunkMinBoundaryRatio))
                 let searchRange = NSRange(location: minBoundary, length: max(0, safeMaxEnd - minBoundary))
 
                 let doubleNewline = ns.range(of: "\n\n", options: .backwards, range: searchRange)
@@ -100,7 +100,18 @@ enum ManuscriptSyncEngine {
                 let leadingContext: String
                 if cursor > 0 && safeOverlap > 0 {
                     let rawLeadStart = max(0, cursor - safeOverlap)
-                    let safeLeadStart = ns.rangeOfComposedCharacterSequence(at: rawLeadStart).location
+                    var safeLeadStart = ns.rangeOfComposedCharacterSequence(at: rawLeadStart).location
+                    // 若回溯起点不在文首，尽量对齐到其后首个换行符，避免从句中截断前情。
+                    if safeLeadStart > 0 {
+                        let alignRange = NSRange(
+                            location: safeLeadStart,
+                            length: min(NarrativeConfig.Sync.paragraphAlignWindowUTF16, cursor - safeLeadStart)
+                        )
+                        let nl = ns.range(of: "\n", options: [], range: alignRange)
+                        if nl.location != NSNotFound, nl.location + nl.length < cursor {
+                            safeLeadStart = nl.location + nl.length
+                        }
+                    }
                     leadingContext = ns.substring(
                         with: NSRange(location: safeLeadStart, length: cursor - safeLeadStart)
                     ).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,35 +170,23 @@ enum ManuscriptSyncEngine {
         targetChunkUTF16: Int,
         onProgress: (@MainActor (ManuscriptSyncProgress) -> Void)?
     ) async throws -> ManuscriptSyncResult {
-        let projectID = session.project.id
-        let canReadByPage = session.canReadByPage
-        let pageCount = session.bodyPageCount
-        let fileStore = store.fileStore
-        let fallbackManuscript = (canReadByPage && pageCount > 0) ? nil : session.manuscript
-
-        let fullText = await Task.detached(priority: .userInitiated) {
-            let pages = ProjectSession.loadManuscriptPages(
-                projectID: projectID,
-                canReadByPage: canReadByPage,
-                bodyPageCount: pageCount,
-                fileStore: fileStore,
-                fallbackManuscript: fallbackManuscript
-            )
-            return pages.joined()
-        }.value
-
         var workspace = session.ensureNarrativeState(
             settingsCorpusLibraries: store.settings.corpusLibraries
         )
         if rescanFromStart {
             workspace.syncedManuscriptUTF16Offset = 0
-            // 仅清理未挂接非同步子节点的老旧 sync_* 节点，防止重扫全书时重复堆叠剧情线。
+            // 仅清理未挂接非同步子节点的老旧同步/整理/去重节点，防止重扫全书时重复堆叠剧情线。
+            let isSyncMaintenanceNode: (PlotNode) -> Bool = { node in
+                node.id.hasPrefix("sync_")
+                    || node.id.hasPrefix("dedupe_")
+                    || node.id.hasPrefix("consolidate_")
+            }
             let prunableSyncIDs = Set(
                 workspace.storyGraph.nodes.values
                     .filter { node in
-                        node.id.hasPrefix("sync_")
+                        isSyncMaintenanceNode(node)
                             && !workspace.storyGraph.downstreamImpactedNodes(of: node.id).contains {
-                                !$0.id.hasPrefix("sync_")
+                                !isSyncMaintenanceNode($0)
                             }
                     }
                     .map(\.id)
@@ -195,15 +194,33 @@ enum ManuscriptSyncEngine {
             if !prunableSyncIDs.isEmpty {
                 _ = workspace.storyGraph.pruneSubtree { prunableSyncIDs.contains($0.id) }
             }
+            // 重扫必须同步重置活账本、机械锚点与金字塔，消除旧同步节点的残留状态。
+            workspace.realignBranchLedgersToHead()
+            workspace.anchorIndex = AnchorIndex()
+            workspace.pyramid = NarrativePyramid()
             session.noteNarrativeStateUpdated(workspace)
         }
 
+        let startOffset = workspace.syncedManuscriptUTF16Offset
+        let fullUTF16Length = session.manuscriptUTF16Length
+        let contextLeadUTF16 = NarrativeConfig.Sync.leadingContextUTF16
+        let readFromUTF16 = max(0, startOffset - contextLeadUTF16)
+        let pageSlices = session.readManuscriptPageSlices(fromUTF16: readFromUTF16)
+        let sliceBaseOffset = pageSlices.first?.utf16Start ?? 0
+        let windowText = pageSlices.map(\.text).joined()
+        let relativeStart = max(0, startOffset - sliceBaseOffset)
         let chunks = splitIntoSyncChunks(
-            fullText: fullText,
-            startUTF16: workspace.syncedManuscriptUTF16Offset,
+            fullText: windowText,
+            startUTF16: relativeStart,
             targetChunkUTF16: targetChunkUTF16
-        )
-        let fullUTF16Length = (fullText as NSString).length
+        ).map { chunk in
+            ManuscriptSyncChunk(
+                text: chunk.text,
+                utf16Start: chunk.utf16Start + sliceBaseOffset,
+                utf16End: chunk.utf16End + sliceBaseOffset,
+                leadingContext: chunk.leadingContext
+            )
+        }
 
         guard !chunks.isEmpty else {
             if workspace.syncedManuscriptUTF16Offset < fullUTF16Length {
@@ -267,11 +284,11 @@ enum ManuscriptSyncEngine {
                 messages: stage1Payload.messages,
                 stream: false,
                 temperature: CommitCoordinator.deltaExtractionTemperature,
-                maxTokens: max(provider.maxTokens, 4_096),
+                maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
                 thinking: false,
                 failOnLength: true
             )
-            let rawStage1 = try await client.complete(stage1Request)
+            let rawStage1 = try await completeWithBackoff(client: client, request: stage1Request)
             try Task.checkCancellation()
 
             var workingWorkspace = session.ensureNarrativeState(
@@ -323,34 +340,52 @@ enum ManuscriptSyncEngine {
             let stage2Threads = stage2State.threads.values
                 .filter { !$0.state.isTerminal }
                 .sorted { $0.id < $1.id }
-            let stage2Events = stage2State.sortedEpisodicEvents()
-                .filter { $0.status == .ongoing }
+            let stage2AllEvents = stage2State.sortedEpisodicEvents()
+            let stage2Events = stage2AllEvents.filter { $0.status == .ongoing }
+            let stage2RecentResolved = Array(stage2AllEvents.filter { $0.status == .resolved }.prefix(4))
             let stage2Payload = DeltaExtractor.buildPlotExtractionPayload(
                 excerpt: chunk.text,
                 leadingContext: chunk.leadingContext,
                 knownEntities: stage2Entities,
                 existingBeliefsByCharacter: stage2BeliefsByCharacter,
                 activeThreads: stage2Threads,
-                activeEvents: stage2Events
+                activeEvents: stage2Events,
+                recentResolvedEvents: stage2RecentResolved
             )
             let stage2Request = LLMRequest(
                 model: provider.resolvedModel,
                 messages: stage2Payload.messages,
                 stream: false,
                 temperature: CommitCoordinator.deltaExtractionTemperature,
-                maxTokens: max(provider.maxTokens, 4_096),
+                maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
                 thinking: false,
                 failOnLength: true
             )
-            let rawStage2 = try await client.complete(stage2Request)
+            let rawStage2 = try await completeWithBackoff(client: client, request: stage2Request)
             try Task.checkCancellation()
 
-            // 重载最新叙事状态并按顺序重放两阶段增量，避免 stage 2 等待期间覆盖并发编辑。
+            // 重载最新叙事状态并按顺序重放两阶段增量，避免 stage 2 等待期间覆盖并发删除或编辑。
             var finalWorkspace = session.ensureNarrativeState(
                 settingsCorpusLibraries: store.settings.corpusLibraries
             )
-            if !stage1Delta.isEmpty {
-                finalWorkspace.applyLedgerDelta(stage1Delta, sourceNodeID: nodeID)
+            let safeStage1Upserts = stage1Result.upserts.filter { candidate in
+                if existingEntityIDs.contains(candidate.id) {
+                    guard let current = finalWorkspace.entityPages[candidate.id] else {
+                        return false
+                    }
+                    if let before = stateBefore.entityPages[candidate.id],
+                       current.updatedAt > before.updatedAt {
+                        return false
+                    }
+                }
+                return true
+            }
+            let safeStage1Delta = PlotNodeDelta(
+                entityPageUpserts: safeStage1Upserts,
+                factEvents: stage1Result.factEvents
+            )
+            if !safeStage1Delta.isEmpty {
+                finalWorkspace.applyLedgerDelta(safeStage1Delta, sourceNodeID: nodeID)
             }
             let finalState = finalWorkspace.currentState()
             let finalEntities = finalState.entityPages.values.sorted { $0.id < $1.id }
@@ -381,7 +416,7 @@ enum ManuscriptSyncEngine {
             )
 
             var combinedDelta = PlotNodeDelta(
-                entityPageUpserts: stage1Result.upserts,
+                entityPageUpserts: safeStage1Upserts,
                 factEvents: stage1Result.factEvents,
                 epistemicBeliefs: stage2Result.delta.epistemicBeliefs,
                 threadEvents: stage2Result.delta.threadEvents,
@@ -551,17 +586,23 @@ enum ManuscriptSyncEngine {
                 model: provider.resolvedModel,
                 messages: payload.messages,
                 stream: false,
-                temperature: 0.1,
-                maxTokens: max(provider.maxTokens, 2_048),
+                temperature: NarrativeConfig.Sync.dedupeTemperature,
+                maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.dedupeMaxTokens),
                 thinking: false,
                 failOnLength: true
             )
-            guard let raw = try? await client.complete(request),
-                  let suggestions = EntityResolver.parseDedupeResponse(
-                      from: raw,
-                      candidateIDs: payload.candidateIDs,
-                      existingIDs: payload.existingIDs
-                  ),
+            let raw: String
+            do {
+                raw = try await completeWithBackoff(client: client, request: request)
+            } catch {
+                if error.isLLMCancellation { return }
+                continue
+            }
+            guard let suggestions = EntityResolver.parseDedupeResponse(
+                from: raw,
+                candidateIDs: payload.candidateIDs,
+                existingIDs: payload.existingIDs
+            ),
                   !suggestions.isEmpty else {
                 continue
             }
@@ -569,28 +610,47 @@ enum ManuscriptSyncEngine {
             var latestWorkspace = session.ensureNarrativeState(
                 settingsCorpusLibraries: store.settings.corpusLibraries
             )
-            var didMutate = false
-            for suggestion in suggestions {
-                if mergeDuplicateEntity(
+            let validDirectives = suggestions.compactMap { suggestion -> EntityMergeDirective? in
+                guard suggestion.sourceID != suggestion.targetID,
+                      let sourcePage = latestWorkspace.entityPages[suggestion.sourceID],
+                      let targetPage = latestWorkspace.entityPages[suggestion.targetID],
+                      sourcePage.kind == targetPage.kind,
+                      !sourcePage.isLocked,
+                      !targetPage.isLocked else {
+                    return nil
+                }
+                return EntityMergeDirective(
                     sourceID: suggestion.sourceID,
                     targetID: suggestion.targetID,
                     canonicalName: suggestion.canonicalName,
-                    extraAliases: suggestion.extraAliases,
-                    in: &latestWorkspace
-                ) {
-                    removedCount += 1
-                    didMutate = true
-                }
+                    extraAliases: suggestion.extraAliases
+                )
             }
-            if didMutate {
+            guard !validDirectives.isEmpty else { continue }
+
+            let mergeDelta = PlotNodeDelta(entityMerges: validDirectives)
+            let mergeNodeID = "dedupe_\(UUID().uuidString)"
+            let headID = latestWorkspace.storyGraph.headNodeID
+            let branchLabel = latestWorkspace.storyGraph.nodes[headID]?.branchLabel ?? "主线"
+            let mergeNode = PlotNode(
+                id: mergeNodeID,
+                parentID: headID,
+                branchLabel: branchLabel,
+                summary: "合并重复实体（\(validDirectives.count) 项）",
+                delta: mergeDelta
+            )
+            if (try? latestWorkspace.storyGraph.appendNode(mergeNode)) != nil {
+                let beforeCount = latestWorkspace.entityPages.count
+                latestWorkspace.applyLedgerDelta(mergeDelta, sourceNodeID: mergeNodeID)
+                removedCount += max(0, beforeCount - latestWorkspace.entityPages.count)
                 session.noteNarrativeStateUpdated(latestWorkspace)
             }
         }
         return removedCount
     }
 
-    /// 条件触发终态实体整理 Pass：仅清理被反复改写或近况膨胀实体的跨字段重复与过时近况，
-    /// 以独立可撤销的 `PlotNode` 落盘，且 `episodicEvents` 恒为空，绝不叠加或改写剧情线。
+    /// 条件触发终态实体整理 Pass：清理被反复改写或近况膨胀实体的跨字段重复与过时近况，
+    /// 以独立可撤销的 `PlotNode` 落盘，仅更新档案与近况（`episodicEvents` 为空）。
     private static func consolidateTouchedEntitiesIfNeeded(
         touchCounts: [String: Int],
         client: any LLMClient,
@@ -639,14 +699,19 @@ enum ManuscriptSyncEngine {
             model: provider.resolvedModel,
             messages: payload.messages,
             stream: false,
-            temperature: 0.1,
-            maxTokens: max(provider.maxTokens, 4_096),
+            temperature: NarrativeConfig.Sync.dedupeTemperature,
+            maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
             thinking: false,
             failOnLength: true
         )
         let nodeID = "consolidate_\(UUID().uuidString)"
-        guard let raw = try? await client.complete(request),
-              !Task.isCancelled,
+        let raw: String
+        do {
+            raw = try await completeWithBackoff(client: client, request: request)
+        } catch {
+            return
+        }
+        guard !Task.isCancelled,
               let consolidationDelta = try? EntityExtractor.parseConsolidationResult(
                   from: raw,
                   targetPages: targets,
@@ -676,80 +741,43 @@ enum ManuscriptSyncEngine {
         }
     }
 
-    private static func mergeDuplicateEntity(
-        sourceID: String,
-        targetID: String,
-        canonicalName: String,
-        extraAliases: [String],
-        in workspace: inout NarrativeState
-    ) -> Bool {
-        guard sourceID != targetID,
-              let sourcePage = workspace.entityPages[sourceID],
-              let targetPage = workspace.entityPages[targetID],
-              sourcePage.kind == targetPage.kind,
-              !sourcePage.isLocked,
-              !targetPage.isLocked else {
+    /// 对 HTTP 429 / 5xx 及瞬态网络错误执行有界指数退避重试，避免长篇同步因单次限流中断。
+    private static func completeWithBackoff(
+        client: any LLMClient,
+        request: LLMRequest,
+        maxAttempts: Int = 3
+    ) async throws -> String {
+        var attempt = 0
+        var delayNs: UInt64 = 1_500_000_000
+        while true {
+            attempt += 1
+            do {
+                return try await client.complete(request)
+            } catch {
+                if error.isLLMCancellation || attempt >= maxAttempts || !isTransientRetryable(error) {
+                    throw error
+                }
+                try await Task.sleep(nanoseconds: delayNs)
+                delayNs = min(delayNs * 2, 12_000_000_000)
+            }
+        }
+    }
+
+    private static func isTransientRetryable(_ error: Error) -> Bool {
+        if let llm = error as? LLMError {
+            if case .http(let status, _) = llm {
+                return status == 429 || (500...599).contains(status)
+            }
             return false
         }
-
-        let mergedTarget = EntityResolver.mergeEntityPage(
-            into: targetPage,
-            from: sourcePage,
-            preferredName: canonicalName,
-            extraAliases: extraAliases
-        )
-        workspace.entityPages[targetID] = mergedTarget
-        workspace.entityPages.removeValue(forKey: sourceID)
-
-        for (oldKey, fact) in Array(workspace.activeFacts) where fact.entityID == sourceID {
-            workspace.activeFacts.removeValue(forKey: oldKey)
-            var migrated = fact
-            migrated.entityID = targetID
-            let targetSlot = migrated.slotKey
-            if let existing = workspace.activeFacts[targetSlot], existing.authority > migrated.authority {
-                continue
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed:
+                return true
+            default:
+                return false
             }
-            workspace.activeFacts[targetSlot] = migrated
         }
-
-        for (oldKey, belief) in Array(workspace.epistemicBeliefs) where belief.characterID == sourceID {
-            workspace.epistemicBeliefs.removeValue(forKey: oldKey)
-            var migrated = belief
-            migrated.characterID = targetID
-            let targetSlot = migrated.slotKey
-            if let existing = workspace.epistemicBeliefs[targetSlot], existing.authority > migrated.authority {
-                continue
-            }
-            workspace.epistemicBeliefs[targetSlot] = migrated
-        }
-
-        for eventID in Array(workspace.episodicEvents.keys) {
-            guard var event = workspace.episodicEvents[eventID],
-                  event.participantEntityIDs.contains(sourceID) else { continue }
-            event.participantEntityIDs = EntityResolver.deduplicatedNonEmptyStrings(
-                event.participantEntityIDs.map { $0 == sourceID ? targetID : $0 }
-            )
-            workspace.episodicEvents[eventID] = event
-        }
-
-        for threadID in Array(workspace.threads.keys) {
-            guard var thread = workspace.threads[threadID],
-                  thread.relatedEntityIDs.contains(sourceID) else { continue }
-            thread.relatedEntityIDs = EntityResolver.deduplicatedNonEmptyStrings(
-                thread.relatedEntityIDs.map { $0 == sourceID ? targetID : $0 }
-            )
-            workspace.threads[threadID] = thread
-        }
-
-        let targetFactIDs = workspace.activeFacts.values
-            .filter { $0.entityID == targetID && !$0.isRetracted }
-            .map(\.id)
-            .sorted()
-        workspace.entityPages[targetID]?.currentFactIDs = targetFactIDs
-        if workspace.activePOVCharacterID == sourceID {
-            workspace.activePOVCharacterID = targetID
-        }
-        workspace.hasLiveLedgers = true
-        return true
+        return false
     }
 }

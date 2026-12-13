@@ -93,57 +93,14 @@ struct CorpusLibrarySheet: View {
 
     private func row(_ library: CorpusLibrary) -> some View {
         HStack(spacing: Theme.Spacing.m) {
-            Button {
-                activeLibraryID = library.id
-            } label: {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    HStack(spacing: Theme.Spacing.s) {
-                        Text(library.name)
-                            .font(Theme.label)
-                            .foregroundStyle(.primary)
-                        if library.id == currentLibraryID {
-                            StatusPill(text: "当前", tone: .accent)
-                        }
-                    }
-                    HStack(spacing: Theme.Spacing.s) {
-                        Text("\(library.entries.count) 条")
-                            .font(Theme.metadata)
-                            .foregroundStyle(.secondary)
-                        StatusPill(
-                            text: library.enabled ? "已启用" : "已停用",
-                            tone: library.enabled ? .neutral : .warning
-                        )
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            rowSelectButton(library)
 
             Toggle("", isOn: enabledBinding(library))
                 .labelsHidden()
                 .controlSize(.small)
                 .accessibilityLabel("启用「\(library.name)」")
 
-            Menu {
-                Button {
-                    nameAction = .rename(library)
-                } label: {
-                    Label("重命名", systemImage: "pencil")
-                }
-                Button(role: .destructive) {
-                    pendingDelete = library
-                } label: {
-                    Label("删除", systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(Theme.label)
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: Theme.Layout.hitTarget, minHeight: Theme.Layout.hitTarget)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多操作")
+            rowActionMenu(library)
         }
         .frame(minHeight: Theme.Layout.hitTarget)
         .themeAnimation(Theme.motionSelection, value: library.enabled)
@@ -160,6 +117,57 @@ struct CorpusLibrarySheet: View {
             }
             .tint(palette.accent)
         }
+    }
+
+    private func rowSelectButton(_ library: CorpusLibrary) -> some View {
+        Button {
+            activeLibraryID = library.id
+        } label: {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                HStack(spacing: Theme.Spacing.s) {
+                    Text(library.name)
+                        .font(Theme.label)
+                        .foregroundStyle(.primary)
+                    if library.id == currentLibraryID {
+                        StatusPill(text: "当前", tone: .accent)
+                    }
+                }
+                HStack(spacing: Theme.Spacing.s) {
+                    Text("\(library.entries.count) 条")
+                        .font(Theme.metadata)
+                        .foregroundStyle(.secondary)
+                    StatusPill(
+                        text: library.enabled ? "已启用" : "已停用",
+                        tone: library.enabled ? .neutral : .warning
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func rowActionMenu(_ library: CorpusLibrary) -> some View {
+        Menu {
+            Button {
+                nameAction = .rename(library)
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button(role: .destructive) {
+                pendingDelete = library
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(Theme.label)
+                .foregroundStyle(.secondary)
+                .frame(minWidth: Theme.Layout.hitTarget, minHeight: Theme.Layout.hitTarget)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("更多操作")
     }
 
     private var currentLibraryID: String? {

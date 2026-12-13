@@ -212,7 +212,7 @@ struct EntityPage: Identifiable, Codable, Hashable {
         }
 
         if !conflictWarnings.isEmpty {
-            let lines = conflictWarnings.map { "- ⚠️ \($0)" }
+            let lines = conflictWarnings.map { "- [冲突] \($0)" }
             sections.append("## 待确认冲突\n" + lines.joined(separator: "\n"))
         }
 
@@ -251,6 +251,8 @@ struct EpisodicEvent: Identifiable, Codable, Hashable {
     var status: EpisodicEventStatus
     var authority: AuthorityRank
     var quoteAnchor: TextSpanAnchor?
+    /// 事件在正文中首次出现的 UTF-16 偏移，用于保持剧情时间线自然顺序而不因后期编辑漂移。
+    var firstSeenUTF16Offset: Int?
     var nodeID: String
     var updatedAt: Date
 
@@ -286,6 +288,7 @@ struct EpisodicEvent: Identifiable, Codable, Hashable {
         status: EpisodicEventStatus = .ongoing,
         authority: AuthorityRank = .canonProseQuote,
         quoteAnchor: TextSpanAnchor? = nil,
+        firstSeenUTF16Offset: Int? = nil,
         nodeID: String = "root",
         updatedAt: Date = Date()
     ) {
@@ -300,6 +303,7 @@ struct EpisodicEvent: Identifiable, Codable, Hashable {
         self.status = status
         self.authority = authority
         self.quoteAnchor = quoteAnchor
+        self.firstSeenUTF16Offset = firstSeenUTF16Offset ?? quoteAnchor?.utf16Start
         self.nodeID = nodeID
         self.updatedAt = updatedAt
     }
@@ -317,6 +321,8 @@ struct EpisodicEvent: Identifiable, Codable, Hashable {
         status = (try? c.decode(EpisodicEventStatus.self, forKey: .status)) ?? .ongoing
         authority = (try? c.decode(AuthorityRank.self, forKey: .authority)) ?? .canonProseQuote
         quoteAnchor = try? c.decodeIfPresent(TextSpanAnchor.self, forKey: .quoteAnchor)
+        firstSeenUTF16Offset = (try? c.decodeIfPresent(Int.self, forKey: .firstSeenUTF16Offset))
+            ?? quoteAnchor?.utf16Start
         nodeID = (try? c.decode(String.self, forKey: .nodeID)) ?? "root"
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
     }
@@ -355,18 +361,34 @@ struct NarrativePyramidPatch: Codable, Hashable {
     var addedVolumeOneLiners: [String]
     var addedClosedPlotlines: [String]
     var addedRecentSceneCards: [String]
+    var consumedRecentSceneCardsCount: Int
+    var consumedClosedPlotlinesCount: Int
     var anchorIndexVersion: UInt64?
 
     init(
         addedVolumeOneLiners: [String] = [],
         addedClosedPlotlines: [String] = [],
         addedRecentSceneCards: [String] = [],
+        consumedRecentSceneCardsCount: Int = 0,
+        consumedClosedPlotlinesCount: Int = 0,
         anchorIndexVersion: UInt64? = nil
     ) {
         self.addedVolumeOneLiners = addedVolumeOneLiners
         self.addedClosedPlotlines = addedClosedPlotlines
         self.addedRecentSceneCards = addedRecentSceneCards
+        self.consumedRecentSceneCardsCount = consumedRecentSceneCardsCount
+        self.consumedClosedPlotlinesCount = consumedClosedPlotlinesCount
         self.anchorIndexVersion = anchorIndexVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        addedVolumeOneLiners = (try? c.decode([String].self, forKey: .addedVolumeOneLiners)) ?? []
+        addedClosedPlotlines = (try? c.decode([String].self, forKey: .addedClosedPlotlines)) ?? []
+        addedRecentSceneCards = (try? c.decode([String].self, forKey: .addedRecentSceneCards)) ?? []
+        consumedRecentSceneCardsCount = (try? c.decode(Int.self, forKey: .consumedRecentSceneCardsCount)) ?? 0
+        consumedClosedPlotlinesCount = (try? c.decode(Int.self, forKey: .consumedClosedPlotlinesCount)) ?? 0
+        anchorIndexVersion = try? c.decodeIfPresent(UInt64.self, forKey: .anchorIndexVersion)
     }
 }
 

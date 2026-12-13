@@ -255,25 +255,38 @@ struct LLMRequest {
         }
         let level = effectiveLevel(providerLevel: providerLevel)
         guard level != .off else {
-            switch style.offStyle {
-            case .none: break
-            case .reasoningEffortNone: body["reasoning_effort"] = "none"
-            case .thinkingDisabled: body["thinking"] = ["type": "disabled"]
-            case .reasoningDisabled: body["reasoning"] = ["enabled": false]
-            case .enableThinkingFalse: body["enable_thinking"] = false
+            switch style.onStyle {
+            case .glm:
+                // 智谱 GLM-5.3+ 禁止传 thinking.disabled，关闭时降档至 low。
+                body["thinking"] = ["type": "enabled"]
+                body["reasoning_effort"] = "low"
+            case .kimi:
+                // Kimi K3+ 默认始终推理，关闭时降档至 low。
+                body["reasoning_effort"] = "low"
+            default:
+                switch style.offStyle {
+                case .none: break
+                case .reasoningEffortNone: body["reasoning_effort"] = "none"
+                case .thinkingDisabled: body["thinking"] = ["type": "disabled"]
+                case .reasoningDisabled: body["reasoning"] = ["effort": "none"]
+                case .enableThinkingFalse: body["enable_thinking"] = false
+                }
             }
             body["temperature"] = temperature
             applyOptionalMinP(to: &body, allowed: style.allowsMinP)
             return
         }
+        let effort = style.wireEffort(for: level)
         switch style.onStyle {
-        case .deepSeek:
+        case .deepSeek, .glm:
             body["thinking"] = ["type": "enabled"]
-            body["reasoning_effort"] = level.rawValue
+            body["reasoning_effort"] = effort
         case .reasoningObject:
-            body["reasoning"] = ["effort": level.rawValue]
-        case .reasoningEffort:
-            body["reasoning_effort"] = level.rawValue
+            body["reasoning"] = ["effort": effort]
+        case .enableThinkingTrue:
+            body["enable_thinking"] = true
+        case .kimi, .grok, .reasoningEffort:
+            body["reasoning_effort"] = effort
         }
     }
 
@@ -345,6 +358,14 @@ extension Error {
     }
 }
 
+/// 单次 LLM 请求的结构化 Token 用量记录（含缓存命中量），替代全局可变统计读取。
+struct LLMUsageRecord: Sendable, Equatable {
+    let promptTokens: Int
+    let completionTokens: Int
+    let cachedTokens: Int
+    var totalTokens: Int { promptTokens + completionTokens }
+}
+
 /// 单次 LLM 请求的 Token 用量统计与本地估算回退。
 enum LLMTokenUsage {
     struct CacheStats: Sendable, Equatable {
@@ -390,6 +411,64 @@ enum LLMTokenUsage {
         defer { cacheBox.lock.unlock() }
         return cacheBox.stats
     }
+    /// 优先采用服务端返回的 `usage` 拆分量；若仅返回一侧或未返回（如部分流式网关或中途停止），
+    /// 则在已产生有效输出时按 `TokenEstimator` 补齐缺失侧，返回结构化 `LLMUsageRecord`。
+    static func resolveRecord(
+        reportedPrompt: Int? = nil,
+        reportedCompletion: Int? = nil,
+        reportedTotal: Int? = nil,
+        reportedCached: Int? = nil,
+        request: LLMRequest,
+        outputText: String = "",
+        reasoningText: String = "",
+        toolCalls: [LLMToolCall] = [],
+        emittedAnything: Bool = true
+    ) -> LLMUsageRecord {
+        let p = max(0, reportedPrompt ?? 0)
+        let c = max(0, reportedCompletion ?? 0)
+        let t = max(0, reportedTotal ?? 0)
+        let rawCached = max(0, reportedCached ?? 0)
+
+        guard emittedAnything || p > 0 || c > 0 || t > 0 else {
+            return LLMUsageRecord(promptTokens: 0, completionTokens: 0, cachedTokens: 0)
+        }
+
+        let promptTokens: Int
+        let completionTokens: Int
+        if p > 0, c > 0 {
+            promptTokens = p
+            completionTokens = c
+        } else if p > 0, t > p {
+            promptTokens = p
+            completionTokens = t - p
+        } else if c > 0, t > c {
+            promptTokens = t - c
+            completionTokens = c
+        } else {
+            promptTokens = p > 0 ? p : estimatePromptTokens(for: request)
+            let estimatedCompletion = estimateCompletionTokens(
+                outputText: outputText,
+                reasoningText: reasoningText,
+                toolCalls: toolCalls
+            )
+            if c > 0 {
+                completionTokens = c
+            } else if t > promptTokens {
+                completionTokens = t - promptTokens
+            } else {
+                completionTokens = estimatedCompletion
+            }
+        }
+        let safePrompt = max(0, promptTokens)
+        let safeCompletion = max(0, completionTokens)
+        let safeCached = safePrompt > 0 ? min(safePrompt, rawCached) : 0
+        return LLMUsageRecord(
+            promptTokens: safePrompt,
+            completionTokens: safeCompletion,
+            cachedTokens: safeCached
+        )
+    }
+
     /// 优先采用服务端返回的 `usage` 总量；若仅返回一侧或未返回（如部分流式网关或中途停止），
     /// 则在已产生有效输出时按 `TokenEstimator` 补齐缺失侧或估算完整输入+输出消耗。
     static func resolveTotal(
@@ -402,23 +481,16 @@ enum LLMTokenUsage {
         toolCalls: [LLMToolCall] = [],
         emittedAnything: Bool = true
     ) -> Int {
-        if let reportedTotal, reportedTotal > 0 {
-            return reportedTotal
-        }
-        let p = max(0, reportedPrompt ?? 0)
-        let c = max(0, reportedCompletion ?? 0)
-        if p > 0, c > 0 {
-            return p + c
-        }
-        guard emittedAnything || p > 0 || c > 0 else { return 0 }
-
-        let promptTokens = p > 0 ? p : estimatePromptTokens(for: request)
-        let completionTokens = c > 0 ? c : estimateCompletionTokens(
+        resolveRecord(
+            reportedPrompt: reportedPrompt,
+            reportedCompletion: reportedCompletion,
+            reportedTotal: reportedTotal,
+            request: request,
             outputText: outputText,
             reasoningText: reasoningText,
-            toolCalls: toolCalls
-        )
-        return max(0, promptTokens + completionTokens)
+            toolCalls: toolCalls,
+            emittedAnything: emittedAnything
+        ).totalTokens
     }
 
     static func estimatePromptTokens(for request: LLMRequest) -> Int {

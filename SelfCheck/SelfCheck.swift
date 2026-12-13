@@ -7,7 +7,7 @@ import Foundation
 /// CI 的 `xcrun simctl launch --console-pty` 会把输出抓下来，所以这是
 /// **「业务逻辑实际执行」**的验证，而非仅验证「可编译」。
 ///
-/// 仅测试纯业务逻辑：不依赖网络与用户数据。旨在覆盖仅通过静态代码审查难以发现的问题——
+/// 仅测试纯业务逻辑，不依赖网络与用户数据，覆盖静态检查无法验证的运行时行为。
 /// 提示词块顺序、token 估算数值、预算推导、存档 gzip 往返。
 enum SelfCheck {
 
@@ -278,12 +278,56 @@ enum SelfCheck {
             return String(format: "0x%08X", crc)
         }
 
-        // 7 · 章节识别正则
+        // 7 · 章节识别分层文法（含中/英/IF/Markdown 标题与误判排除）
         check("chapter.regex") {
-            let text = "第一章 · 旧书店\n正文\n第二章 未寄出的信\n楔子\n随便一行"
+            let text = """
+            # 序章 归来
+            正文段落。
+            第一卷 第一章 · 码头
+            正文。
+            **第二章：谁的错？（上）**
+            「第三章不能这样写。」
+            第四章还没看完，他便合上了书。
+            If he knew the truth
+            卷二 暗潮
+            番外一 旧梦
+            终章 落幕
+            IF章 另一种结局
+            IF线：分歧点
+            IF 2 平行分支
+            CHAPTER 5: Dawn
+            Chapter Twenty-One: The Return
+            Part Three
+            Prologue
+            ## 自定义分节标题
+            一、紧贴正文的列表项不误判
+
+            一、独立成段的中文序号章
+            随便一行
+            """
             let chapters = ChapterScanner.scan(text)
-            try expect(chapters.count == 3, "应识别 3 个章节，实际 \(chapters.count): \(chapters.map(\.title))")
-            return chapters.map(\.title).joined(separator: " / ")
+            let titles = chapters.map(\.title)
+            try expect(
+                titles == [
+                    "序章 归来",
+                    "第一卷 第一章 · 码头",
+                    "第二章：谁的错？（上）",
+                    "卷二 暗潮",
+                    "番外一 旧梦",
+                    "终章 落幕",
+                    "IF章 另一种结局",
+                    "IF线：分歧点",
+                    "IF 2 平行分支",
+                    "CHAPTER 5: Dawn",
+                    "Chapter Twenty-One: The Return",
+                    "Part Three",
+                    "Prologue",
+                    "自定义分节标题",
+                    "一、独立成段的中文序号章",
+                ],
+                "章节识别不符预期：\(titles)"
+            )
+            return titles.joined(separator: " / ")
         }
 
         // 8 · 空结果标记

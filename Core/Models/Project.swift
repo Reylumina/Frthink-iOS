@@ -1,6 +1,6 @@
 import Foundation
 
-/// 书架上的一个书项目。
+/// 书架项目元数据。
 ///
 /// 字段与 Android 端 `projects` 表一一对应（`updatedAt`/`trashedAt` 在那边是
 /// epoch 毫秒，这里用 `Date`，落盘走 ISO8601）。
@@ -124,7 +124,7 @@ struct RequestSnapshot: Identifiable, Codable, Hashable {
     }
 }
 
-/// 一个章节标题在正文中的位置。正文本身是连续字符串，章节只是索引。
+/// 章节标题在正文中的 UTF-16 偏移索引。
 struct Chapter: Identifiable, Codable, Hashable {
     var id: String
     var title: String

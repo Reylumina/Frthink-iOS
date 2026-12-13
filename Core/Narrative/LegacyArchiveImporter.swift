@@ -13,15 +13,8 @@ struct LegacyImportReport: Codable, Hashable {
     var preservedExemplarCount: Int
 }
 
-/// 单本书迁移并持久化后的结果组合。
-struct LegacyImportedProject {
-    var project: Project
-    var workspace: NarrativeState
-    var report: LegacyImportReport
-}
-
-/// 一次性旧存档迁移器：提取正文、人物设定、世界书、长期写作规则、伏笔与深度蒸馏仿写资产，
-/// 并初始化分支剧情图与独立实体页；中间分析断点与历史摘要修订等遗留字段不再带入新叙事状态。
+/// 一次性旧存档迁移器：仅用于 Android `.frthink` 旧存档的一次性迁移，提取正文、人物设定、世界书、
+/// 长期写作规则与深度蒸馏仿写资产，并初始化分支剧情图与独立实体页。
 enum LegacyArchiveImporter {
 
     static func importFromPayload(
@@ -113,7 +106,7 @@ enum LegacyArchiveImporter {
                 voiceProfile: card.voice,
                 hardBoundaries: boundaries,
                 currentFactIDs: [],
-                conflictWarnings: card.snapshotConflicts ?? [],
+                conflictWarnings: [],
                 enabled: card.enabled ?? true,
                 updatedAt: card.updatedAt
             )
@@ -208,50 +201,6 @@ enum LegacyArchiveImporter {
                 )
             }
 
-            if let snap = card.dynamicSnapshot {
-                let loc = snap.location.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !loc.isEmpty {
-                    factEvents.append(
-                        WorldFactEvent(
-                            id: "import_\(entityID)_loc",
-                            entityID: entityID,
-                            attribute: WorldFactEvent.StandardAttribute.location,
-                            value: loc,
-                            nodeID: rootID,
-                            authority: .canonProseQuote,
-                            createdAt: snap.updatedAt
-                        )
-                    )
-                }
-                let cond = snap.condition.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cond.isEmpty {
-                    factEvents.append(
-                        WorldFactEvent(
-                            id: "import_\(entityID)_cond",
-                            entityID: entityID,
-                            attribute: WorldFactEvent.StandardAttribute.condition,
-                            value: cond,
-                            nodeID: rootID,
-                            authority: .canonProseQuote,
-                            createdAt: snap.updatedAt
-                        )
-                    )
-                }
-                if !snap.possessions.isEmpty {
-                    factEvents.append(
-                        WorldFactEvent(
-                            id: "import_\(entityID)_poss",
-                            entityID: entityID,
-                            attribute: WorldFactEvent.StandardAttribute.possession,
-                            value: snap.possessions.joined(separator: "、"),
-                            nodeID: rootID,
-                            authority: .canonProseQuote,
-                            createdAt: snap.updatedAt
-                        )
-                    )
-                }
-            }
-
             let personalMemory = card.personalMemory.trimmingCharacters(in: .whitespacesAndNewlines)
             if !personalMemory.isEmpty {
                 epistemicBeliefs.append(
@@ -292,54 +241,6 @@ enum LegacyArchiveImporter {
             )
         }
 
-        var threadEvents: [ProspectiveThreadEvent] = []
-        for thread in payload.world.openThreads {
-            let goalText = thread.obligation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? thread.title
-                : "\(thread.title)：\(thread.obligation)"
-            let relatedIDs = thread.relatedCharacters.map { name -> String in
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                return entityNameToID[trimmed] ?? trimmed
-            }
-            let cleanContext = thread.plantedContext.trimmingCharacters(in: .whitespacesAndNewlines)
-            let anchor: TextSpanAnchor? = cleanContext.isEmpty
-                ? nil
-                : TextSpanAnchor.make(
-                    pageIndex: 0,
-                    utf16Start: 0,
-                    utf16Length: (cleanContext as NSString).length,
-                    quote: cleanContext
-                )
-
-            threadEvents.append(
-                ProspectiveThreadEvent(
-                    id: "import_plant_\(thread.id)",
-                    threadID: thread.id,
-                    kind: .plant,
-                    goal: goalText,
-                    activationCue: cleanContext,
-                    recurrence: .once,
-                    relatedEntityIDs: relatedIDs,
-                    evidenceAnchor: anchor,
-                    authority: .canonProseQuote,
-                    nodeID: rootID,
-                    createdAt: thread.updatedAt
-                )
-            )
-            if thread.status == .resolved {
-                threadEvents.append(
-                    ProspectiveThreadEvent(
-                        id: "import_sat_\(thread.id)",
-                        threadID: thread.id,
-                        kind: .markSatisfied,
-                        authority: .canonProseQuote,
-                        nodeID: rootID,
-                        createdAt: thread.updatedAt
-                    )
-                )
-            }
-        }
-
         var episodicEvents: [EpisodicEvent] = []
         for eventCard in payload.world.events {
             let cleanTitle = eventCard.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -376,7 +277,6 @@ enum LegacyArchiveImporter {
             entityPageUpserts: entityPages,
             factEvents: factEvents,
             epistemicBeliefs: epistemicBeliefs,
-            threadEvents: threadEvents,
             episodicEvents: episodicEvents
         )
 
@@ -414,238 +314,14 @@ enum LegacyArchiveImporter {
             importedEntityCount: workspace.entityPages.count,
             importedDirectiveCount: workspace.directives.activeDirectives().count,
             importedFactCount: factEvents.count,
-            importedThreadCount: payload.world.openThreads.count,
+            importedThreadCount: 0,
             preservedStyleTemplate: !preservedStyle.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             preservedExemplarCount: preservedStyle.exemplars.count
         )
         return (workspace, report)
     }
 
-    /// 打开备份存档并通过临时暂存目录原子写入全部项目数据与分文件叙事状态。
-    @discardableResult
-    static func importFromArchiveData(
-        _ data: Data,
-        into files: FileStore,
-        ownerID: String,
-        now: Date = Date()
-    ) throws -> [LegacyImportedProject] {
-        let archive = try Archive.openAny(data)
-        let settingsCorpusLibraries: [CorpusLibrary]
-        switch archive {
-        case .full(let full):
-            settingsCorpusLibraries = full.settings.corpusLibraries
-        case .projects:
-            settingsCorpusLibraries = []
-        }
-
-        let stagingRoot: URL
-        do {
-            stagingRoot = try files.makeImportStagingRoot()
-        } catch {
-            throw ArchiveError.writeFailed(error.localizedDescription)
-        }
-        defer { files.discardImportStagingRoot(stagingRoot) }
-
-        let stagedFiles = FileStore(root: stagingRoot)
-        var imported: [LegacyImportedProject] = []
-
-        for backup in archive.projects {
-            let resolvedTitle = backup.title.isEmpty ? Project.untitledTitle : backup.title
-            var payload = backup.snapshot.projectPayload
-            if let anchor = payload.continuationAnchor,
-               anchor < 0 || anchor > payload.manuscript.utf16.count {
-                payload.continuationAnchor = nil
-            }
-            if payload.chapters.isEmpty, !payload.manuscript.isEmpty {
-                payload.chapters = ChapterScanner.scan(payload.manuscript)
-            }
-
-            let project = Project(
-                id: backup.projectId,
-                title: resolvedTitle,
-                synopsis: backup.synopsis,
-                updatedAt: now,
-                revision: 0,
-                coverImagePayload: backup.coverImageBase64.isEmpty ? nil : backup.coverImageBase64,
-                branchRootId: backup.branchRootId,
-                branchOrder: backup.branchOrder,
-                trashedAt: backup.trashedAt > 0
-                    ? Date(timeIntervalSince1970: TimeInterval(backup.trashedAt) / 1000)
-                    : nil,
-                bodyCharacterCount: payload.manuscript.count,
-                bodyUTF16Length: (payload.manuscript as NSString).length
-            )
-
-            let translations = backup.translations.map { segment -> TranslationSegment in
-                var copy = segment
-                copy.owner = ownerID
-                copy.project = project.id
-                return copy
-            }
-
-            let (workspace, report) = importFromPayload(
-                payload,
-                projectID: project.id,
-                projectTitle: resolvedTitle,
-                settingsCorpusLibraries: settingsCorpusLibraries,
-                now: now
-            )
-
-            do {
-                try stagedFiles.saveProject(project)
-                try stagedFiles.savePayload(payload, projectID: project.id)
-                try stagedFiles.saveBody(
-                    payload.manuscript,
-                    chapters: payload.chapters,
-                    projectID: project.id
-                )
-                try stagedFiles.saveSource(backup.sourceText, projectID: project.id)
-                try stagedFiles.saveTranslations(translations, projectID: project.id)
-                try stagedFiles.narrative.saveWorkspace(workspace, projectID: project.id)
-                try files.commitStagedProject(projectID: project.id, stagingRoot: stagingRoot)
-            } catch {
-                throw ArchiveError.writeFailed(error.localizedDescription)
-            }
-
-            imported.append(
-                LegacyImportedProject(
-                    project: project,
-                    workspace: workspace,
-                    report: report
-                )
-            )
-        }
-
-        return imported
-    }
-
-    /// 将世界书流程更新后的文风、人物与长期规则增量合并进已挂载叙事状态，避免与新账本分裂。
-    static func syncWorldChanges(
-        from payload: ProjectPayload,
-        projectID: String,
-        projectTitle: String,
-        settingsCorpusLibraries: [CorpusLibrary] = [],
-        syncLegacyCharacters: Bool = false,
-        syncLongTermRules: Bool = false,
-        into workspace: inout NarrativeState,
-        now: Date = Date()
-    ) -> Bool {
-        var changed = false
-
-        let exemplars = collectExemplars(
-            from: payload.world,
-            projectID: projectID,
-            projectTitle: projectTitle,
-            settingsCorpusLibraries: settingsCorpusLibraries
-        )
-        var nextStyle = workspace.preservedStyle
-        if nextStyle.styleTemplate != payload.world.styleTemplate {
-            nextStyle.styleTemplate = payload.world.styleTemplate
-        }
-        if nextStyle.styleNotes != payload.world.styleNotes {
-            nextStyle.styleNotes = payload.world.styleNotes
-        }
-        if nextStyle.exemplars != exemplars {
-            nextStyle.exemplars = exemplars
-            nextStyle.centroidExemplar = exemplars.first
-        }
-        if nextStyle != workspace.preservedStyle {
-            workspace.preservedStyle = nextStyle
-            changed = true
-        }
-
-        let currentState = workspace.currentState()
-        var delta = PlotNodeDelta()
-        var hasDelta = false
-        let rootID = workspace.storyGraph.rootNodeID
-
-        if syncLegacyCharacters {
-            for card in payload.world.characters {
-                let cleanName = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !cleanName.isEmpty else { continue }
-                let existing = currentState.entityPages[card.id]
-                    ?? currentState.entityPages.values.first { $0.name == cleanName }
-                let cardBoundaries = normalizedBoundaries(from: card.boundaries)
-                let candidate = EntityPage(
-                    id: existing?.id ?? card.id,
-                    kind: existing?.kind ?? .character,
-                    name: cleanName,
-                    aliases: card.aliases,
-                    triggerKeywords: existing?.triggerKeywords ?? [],
-                    activationMode: existing?.activationMode ?? .mentioned,
-                    summary: existing?.summary ?? "",
-                    identity: card.identity,
-                    voiceProfile: card.voice,
-                    hardBoundaries: cardBoundaries.isEmpty ? (existing?.hardBoundaries ?? []) : cardBoundaries,
-                    currentFactIDs: existing?.currentFactIDs ?? [],
-                    conflictWarnings: existing?.conflictWarnings ?? (card.snapshotConflicts ?? []),
-                    enabled: card.enabled ?? true,
-                    updatedAt: card.updatedAt
-                )
-                let semanticUnchanged = existing.map {
-                    $0.name == candidate.name
-                        && $0.aliases == candidate.aliases
-                        && $0.triggerKeywords == candidate.triggerKeywords
-                        && $0.activationMode == candidate.activationMode
-                        && $0.identity == candidate.identity
-                        && $0.voiceProfile == candidate.voiceProfile
-                        && $0.hardBoundaries == candidate.hardBoundaries
-                        && $0.enabled == candidate.enabled
-                        && $0.conflictWarnings == candidate.conflictWarnings
-                } ?? false
-                if !semanticUnchanged {
-                    delta.entityPageUpserts.append(candidate)
-                    hasDelta = true
-                }
-            }
-        }
-
-        if syncLongTermRules {
-            let effectiveRules = normalizedLongTermRules(from: payload.world)
-            let activeImportedRule = currentState.directiveLedger.directives.first {
-                $0.status == .active
-                    && ($0.id == "import_long_term_rules" || $0.id.hasPrefix("import_long_term_rules_"))
-            }
-            if let existingRule = activeImportedRule {
-                if existingRule.verbatimRule != effectiveRules {
-                    let replacement: AuthorDirective? = effectiveRules.isEmpty
-                        ? nil
-                        : AuthorDirective(
-                            id: "import_long_term_rules_\(UUID().uuidString.prefix(8))",
-                            verbatimRule: effectiveRules,
-                            scope: .global,
-                            sourceNodeID: rootID,
-                            createdAt: now,
-                            updatedAt: now
-                        )
-                    delta.directiveSupersedes.append(
-                        DirectiveSupersede(targetID: existingRule.id, replacement: replacement)
-                    )
-                    hasDelta = true
-                }
-            } else if !effectiveRules.isEmpty {
-                delta.directiveAdds.append(
-                    AuthorDirective(
-                        id: "import_long_term_rules",
-                        verbatimRule: effectiveRules,
-                        scope: .global,
-                        sourceNodeID: rootID,
-                        createdAt: now,
-                        updatedAt: now
-                    )
-                )
-                hasDelta = true
-            }
-        }
-
-        if hasDelta {
-            workspace.applyLedgerDelta(delta, sourceNodeID: workspace.storyGraph.headNodeID)
-            changed = true
-        }
-        return changed
-    }
-
-    private static func collectExemplars(
+    static func collectExemplars(
         from world: WorldBook,
         projectID: String,
         projectTitle: String,

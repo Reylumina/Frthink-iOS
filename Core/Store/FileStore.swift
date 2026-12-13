@@ -6,13 +6,13 @@ import Foundation
 /// ```
 /// Application Support/Trama/
 ///   settings.json
-///   projects/<projectID>/project.json      — Project 元数据
-///   projects/<projectID>/payload.json      — ProjectPayload，AES-256-GCM 密文
-///   projects/<projectID>/body.pages/*.bin  — 正文分页，逐页 AES-256-GCM 密文
-///   projects/<projectID>/body.json         — 遗留单文件正文（仅迁移读取）
-///   projects/<projectID>/body.meta.json    — 字数/UTF-16 长度/章节/页数/块索引，AES-256-GCM 密文
-///   projects/<projectID>/source.json       — 原文（翻译源），AES-256-GCM 密文
-///   projects/<projectID>/translations.json — [TranslationSegment]，AES-256-GCM 密文
+///   projects/<projectID>/project.json      : Project 元数据
+///   projects/<projectID>/payload.json      : ProjectPayload，AES-256-GCM 密文
+///   projects/<projectID>/body.pages/*.bin  : 正文分页，逐页 AES-256-GCM 密文
+///   projects/<projectID>/body.json         : 遗留单文件正文（仅迁移读取）
+///   projects/<projectID>/body.meta.json    : 字数/UTF-16 长度/章节/页数/块索引，AES-256-GCM 密文
+///   projects/<projectID>/source.json       : 原文（翻译源），AES-256-GCM 密文
+///   projects/<projectID>/translations.json : [TranslationSegment]，AES-256-GCM 密文
 /// ```
 ///
 /// Android 端用 Room。这里按项目分文件：payload 本身就是整块 JSON，
@@ -38,18 +38,18 @@ struct FileStore {
 
     // MARK: - 编码器
 
-    private let encoder: JSONEncoder = {
+    private func makeEncoder() -> JSONEncoder {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
         e.outputFormatting = [.withoutEscapingSlashes]
         return e
-    }()
+    }
 
-    private let decoder: JSONDecoder = {
+    private func makeDecoder() -> JSONDecoder {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
         return d
-    }()
+    }
 
     // MARK: - 路径
 
@@ -93,7 +93,7 @@ struct FileStore {
 
     // MARK: - 导入暂存
 
-    /// 导入时先写这一份暂存根目录，成功后才整体换进 `projects/`。
+    /// 导入前先写入暂存目录，校验通过后再替换至 `projects/`。
     ///
     /// 若直接写入正式目录，中途失败将导致原有数据丢失且残留未完成文件；
     /// 在覆盖导入场景下尤需避免此问题，以防旧数据清除后新数据写入不全。
@@ -105,7 +105,7 @@ struct FileStore {
         return root
     }
 
-    /// 用暂存目录整体替换（或新建）一个书项目目录。
+    /// 以暂存目录原子替换或新建书目目录。
     ///
     /// `replaceItemAt` 在同一卷上做目录级替换，失败时旧目录仍在；文件系统不支持
     /// 目录替换时退回「旧目录改名备份 → 新目录改名到位 → 删备份」，后两步失败会把
@@ -158,6 +158,7 @@ struct FileStore {
         case missing
         case loaded(Data)
         case unreadable
+        case keyUnavailable
     }
 
     func readEncryptedResult(_ url: URL) -> EncryptedReadResult {
@@ -168,10 +169,13 @@ struct FileStore {
             return .unreadable
         }
         if PayloadCipher.isEncrypted(fileData) {
-            guard let plain = try? PayloadCipher.open(fileData) else {
+            do {
+                return .loaded(try PayloadCipher.open(fileData))
+            } catch PayloadCipherError.keyUnavailable {
+                return .keyUnavailable
+            } catch {
                 return .unreadable
             }
-            return .loaded(plain)
         }
         if let sealed = try? PayloadCipher.seal(fileData) {
             try? write(sealed, to: url)
@@ -201,6 +205,7 @@ struct FileStore {
             return []
         }
         var out: [Project] = []
+        let decoder = makeDecoder()
         // 跳过点开头的条目：`commitStagedProject` 的回退备份目录里也有
         // project.json，不跳过会在书架里冒出同 id 的重复书。
         for id in ids where !id.hasPrefix(".") {
@@ -214,7 +219,7 @@ struct FileStore {
     }
 
     func saveProject(_ project: Project) throws {
-        let data = try encoder.encode(project)
+        let data = try makeEncoder().encode(project)
         try write(data, to: file("project.json", in: project.id))
     }
 
@@ -224,19 +229,30 @@ struct FileStore {
 
     // MARK: - 负载
 
-    /// payload 的读取结果。缺失和损坏必须分开：损坏时不能当空书再覆盖写回。
+    /// payload 的读取结果。缺失、损坏与钥匙串不可用必须分开：损坏或锁屏不可用时不能当空书再覆盖写回。
     enum PayloadLoadState {
         case missing
         case corrupted
+        case keyUnavailable
         case loaded(ProjectPayload)
     }
 
     func loadPayloadState(_ projectID: String) -> PayloadLoadState {
         let url = file("payload.json", in: projectID)
-        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
-        guard let plain = readEncrypted(url),
-              let payload = try? decoder.decode(ProjectPayload.self, from: plain)
-        else { return .corrupted }
+        let plain: Data
+        switch readEncryptedResult(url) {
+        case .missing:
+            return .missing
+        case .keyUnavailable:
+            return .keyUnavailable
+        case .unreadable:
+            return .corrupted
+        case .loaded(let data):
+            plain = data
+        }
+        guard let payload = try? makeDecoder().decode(ProjectPayload.self, from: plain) else {
+            return .corrupted
+        }
 
         // 正文独立成文件后，payload.json 里的 manuscript 仅为旧数据兼容与备用。
         // `body.meta.json` 只含长度和章节，打开书不需要解密整份正文。
@@ -281,7 +297,7 @@ struct FileStore {
 
     func savePayload(_ payload: ProjectPayload, projectID: String) throws {
         try writeEncrypted(
-            try encoder.encode(payload),
+            try makeEncoder().encode(payload),
             to: file("payload.json", in: projectID)
         )
     }
@@ -310,6 +326,8 @@ struct FileStore {
             throw BodyLoadError.payloadUnavailable("payload.json 不存在")
         case .corrupted:
             throw BodyLoadError.payloadUnavailable("payload.json 无法解密或解析")
+        case .keyUnavailable:
+            throw BodyLoadError.payloadUnavailable("系统钥匙串加密密钥暂时不可用")
         }
         guard let meta = loadBodyMeta(projectID),
               let count = meta.pageCount,
@@ -397,7 +415,7 @@ struct FileStore {
         guard let plain = readEncrypted(file("body.json", in: projectID)) else {
             return nil
         }
-        return try? decoder.decode(BodyDocument.self, from: plain)
+        return try? makeDecoder().decode(BodyDocument.self, from: plain)
     }
 
     func loadBodyPage(_ projectID: String, index: Int) -> String? {
@@ -411,11 +429,15 @@ struct FileStore {
         case loaded(BodyDocument)
         case missing
         case corrupted
+        case keyUnavailable
     }
 
-    /// 区分「正文尚未创建」与「页文件或元信息损坏/无法解密」，避免用空串覆写原稿。
+    /// 区分「正文尚未创建」、「密钥不可用」与「页文件或元信息损坏」，避免用空串覆写原稿。
     func loadBodyResult(_ projectID: String) -> BodyLoadResult {
+        let decoder = makeDecoder()
         switch readEncryptedResult(file("body.meta.json", in: projectID)) {
+        case .keyUnavailable:
+            return .keyUnavailable
         case .unreadable:
             return .corrupted
         case .loaded(let metaPlain):
@@ -432,6 +454,8 @@ struct FileStore {
         switch readEncryptedResult(file("body.json", in: projectID)) {
         case .missing:
             return .missing
+        case .keyUnavailable:
+            return .keyUnavailable
         case .unreadable:
             return .corrupted
         case .loaded(let plain):
@@ -446,12 +470,17 @@ struct FileStore {
         var text = ""
         text.reserveCapacity(meta.utf16Length)
         for index in 0..<pageCount {
-            guard case .loaded(let data) = readEncryptedResult(bodyPageURL(projectID, index: index)),
-                  let page = String(data: data, encoding: .utf8)
-            else {
+            switch readEncryptedResult(bodyPageURL(projectID, index: index)) {
+            case .loaded(let data):
+                guard let page = String(data: data, encoding: .utf8) else {
+                    return .corrupted
+                }
+                text += page
+            case .keyUnavailable:
+                return .keyUnavailable
+            case .missing, .unreadable:
                 return .corrupted
             }
-            text += page
         }
         return .loaded(BodyDocument(text: text, chapters: meta.chapters))
     }
@@ -566,7 +595,7 @@ struct FileStore {
         )
         // 先写新元数据再删多余尾页，避免删页后崩溃导致旧元数据指向缺失页。
         try writeEncrypted(
-            try encoder.encode(meta),
+            try makeEncoder().encode(meta),
             to: file("body.meta.json", in: projectID)
         )
         let existing = (try? FileManager.default.contentsOfDirectory(
@@ -602,21 +631,21 @@ struct FileStore {
         guard let plain = readEncrypted(file("body.meta.json", in: projectID)) else {
             return nil
         }
-        return try? decoder.decode(BodyMeta.self, from: plain)
+        return try? makeDecoder().decode(BodyMeta.self, from: plain)
     }
 
     // MARK: - 原文
 
     func loadSource(_ projectID: String) -> String {
         guard let plain = readEncrypted(file("source.json", in: projectID)),
-              let s = try? decoder.decode(SourceDocument.self, from: plain)
+              let s = try? makeDecoder().decode(SourceDocument.self, from: plain)
         else { return "" }
         return s.text
     }
 
     func saveSource(_ text: String, projectID: String) throws {
         try writeEncrypted(
-            try encoder.encode(SourceDocument(text: text)),
+            try makeEncoder().encode(SourceDocument(text: text)),
             to: file("source.json", in: projectID)
         )
     }
@@ -629,14 +658,14 @@ struct FileStore {
 
     func loadTranslations(_ projectID: String) -> [TranslationSegment] {
         guard let plain = readEncrypted(file("translations.json", in: projectID)),
-              let list = try? decoder.decode([TranslationSegment].self, from: plain)
+              let list = try? makeDecoder().decode([TranslationSegment].self, from: plain)
         else { return [] }
         return list.sorted { $0.segment < $1.segment }
     }
 
     func saveTranslations(_ list: [TranslationSegment], projectID: String) throws {
         try writeEncrypted(
-            try encoder.encode(list),
+            try makeEncoder().encode(list),
             to: file("translations.json", in: projectID)
         )
     }
@@ -645,6 +674,7 @@ struct FileStore {
 
     func loadSettings() -> AppSettings {
         let url = root.appendingPathComponent("settings.json")
+        let decoder = makeDecoder()
         guard let data = try? Data(contentsOf: url),
               let decoded = try? decoder.decode(AppSettings.self, from: data)
         else { return AppSettings() }
@@ -679,20 +709,20 @@ struct FileStore {
     }
 
     func saveSettings(_ settings: AppSettings) throws {
-        let data = try encoder.encode(settings)
+        let data = try makeEncoder().encode(settings)
         try write(data, to: root.appendingPathComponent("settings.json"))
     }
 
     func loadTokenUsageLedger() -> TokenUsageLedger {
         let url = root.appendingPathComponent("token_usage.json")
         guard let data = try? Data(contentsOf: url),
-              let ledger = try? decoder.decode(TokenUsageLedger.self, from: data)
+              let ledger = try? makeDecoder().decode(TokenUsageLedger.self, from: data)
         else { return TokenUsageLedger() }
         return ledger
     }
 
     func saveTokenUsageLedger(_ ledger: TokenUsageLedger) throws {
-        let data = try encoder.encode(ledger)
+        let data = try makeEncoder().encode(ledger)
         try write(data, to: root.appendingPathComponent("token_usage.json"))
     }
 }

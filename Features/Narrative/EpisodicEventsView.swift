@@ -115,7 +115,7 @@ struct EpisodicEventsView: View {
 
     private var emptyMessage: String {
         switch filterScope {
-        case .ongoing: return "眼下暂无进行中的关键事件，写到关键转折时会自动收进来。"
+        case .ongoing: return "暂无进行中的关键事件，正文出现关键转折时自动收录。"
         case .resolved: return "还没有已收尾的关键事件。"
         case .all: return "暂时还没有记下的关键事件。"
         }
@@ -367,9 +367,9 @@ private struct EpisodicEventEditorSheet: View {
 
     private var basicSection: some View {
         Section {
-            TextField("事件标题（如：雾港码头夜审）", text: $titleDraft)
+            TextField("事件标题（如：码头会面）", text: $titleDraft)
                 .font(Theme.label)
-            TextField("所属故事线（可选，如：南疆追查线）", text: $arcTitleDraft)
+            TextField("所属故事线（可选，如：主线调查）", text: $arcTitleDraft)
                 .font(Theme.labelSmall)
             TextField("发生地点或场次（可选）", text: $sceneDraft)
                 .font(Theme.labelSmall)

@@ -478,7 +478,6 @@ extension SelfCheck {
                     manuscript: fullBody,
                     messages: [],
                     world: WorldBook(),
-                    assistantSupplement: "",
                     settings: fallbackSettings,
                     projectID: "p-fallback",
                     enabledUniverseEntryIDs: [],

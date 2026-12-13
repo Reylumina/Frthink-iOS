@@ -7,8 +7,12 @@ import Foundation
 /// 鉴权：`x-goog-api-key: <key>`。
 final class GeminiClient: LLMClient {
     private final class ExplicitCacheRegistry: @unchecked Sendable {
+        private static let maxEntries = 32
+        private static let maxUnsupportedEntries = 64
+
         private let lock = NSLock()
         private var entries: [String: (name: String, expiresAt: Date)] = [:]
+        private var unsupportedModels: [String: Date] = [:]
 
         func get(key: String) -> String? {
             lock.lock()
@@ -23,14 +27,55 @@ final class GeminiClient: LLMClient {
 
         func set(key: String, name: String, ttlSeconds: TimeInterval = 840) {
             lock.lock()
-            entries[key] = (name: name, expiresAt: Date().addingTimeInterval(ttlSeconds))
-            lock.unlock()
+            defer { lock.unlock() }
+            let now = Date()
+            entries = entries.filter { $0.value.expiresAt > now }
+            if entries.count >= Self.maxEntries, entries[key] == nil {
+                let overflow = entries.count - Self.maxEntries + 1
+                let keysToEvict = entries
+                    .sorted { $0.value.expiresAt < $1.value.expiresAt }
+                    .prefix(overflow)
+                    .map(\.key)
+                for oldKey in keysToEvict {
+                    entries.removeValue(forKey: oldKey)
+                }
+            }
+            entries[key] = (name: name, expiresAt: now.addingTimeInterval(ttlSeconds))
         }
 
         func remove(key: String) {
             lock.lock()
             entries.removeValue(forKey: key)
             lock.unlock()
+        }
+
+        func isUnsupported(modelKey: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let expiresAt = unsupportedModels[modelKey] else { return false }
+            guard expiresAt > Date() else {
+                unsupportedModels.removeValue(forKey: modelKey)
+                return false
+            }
+            return true
+        }
+
+        func markUnsupported(modelKey: String, ttlSeconds: TimeInterval = 1_800) {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = Date()
+            unsupportedModels = unsupportedModels.filter { $0.value > now }
+            if unsupportedModels.count >= Self.maxUnsupportedEntries, unsupportedModels[modelKey] == nil {
+                let overflow = unsupportedModels.count - Self.maxUnsupportedEntries + 1
+                let keysToEvict = unsupportedModels
+                    .sorted { $0.value < $1.value }
+                    .prefix(overflow)
+                    .map(\.key)
+                for oldKey in keysToEvict {
+                    unsupportedModels.removeValue(forKey: oldKey)
+                }
+            }
+            unsupportedModels[modelKey] = now.addingTimeInterval(ttlSeconds)
         }
     }
 
@@ -40,7 +85,7 @@ final class GeminiClient: LLMClient {
     private let baseURL: String
     private let apiKey: String
     private let provider: ProviderSetting
-    private let onUsage: (@Sendable (Int) -> Void)?
+    private let onUsage: (@Sendable (LLMUsageRecord) -> Void)?
 
     private var session: URLSession { OpenAICompatibleClient.sharedSession }
 
@@ -48,7 +93,7 @@ final class GeminiClient: LLMClient {
         baseURL: String,
         apiKey: String,
         provider: ProviderSetting,
-        onUsage: (@Sendable (Int) -> Void)? = nil
+        onUsage: (@Sendable (LLMUsageRecord) -> Void)? = nil
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
@@ -205,10 +250,21 @@ final class GeminiClient: LLMClient {
             && !(request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let level = forcesTool ? .off : effectiveThinkingLevel(request: request, providerLevel: providerLevel)
         if level != .off {
-            let geminiLevel: String = (level == .low) ? "LOW" : "HIGH"
+            let geminiLevel: String
+            switch level {
+            case .low: geminiLevel = "LOW"
+            case .medium: geminiLevel = "MEDIUM"
+            case .high, .xhigh, .max: geminiLevel = "HIGH"
+            case .off: geminiLevel = "MINIMAL"
+            }
             generationConfig["thinkingConfig"] = [
                 "includeThoughts": true,
                 "thinkingLevel": geminiLevel,
+            ]
+        } else if !request.omitThinking {
+            // Gemini 3/4 思考模型默认开启深度思考；显式关闭时发送 MINIMAL 避免后台任务白耗 token。
+            generationConfig["thinkingConfig"] = [
+                "thinkingLevel": "MINIMAL",
             ]
         }
 
@@ -245,7 +301,7 @@ final class GeminiClient: LLMClient {
         let name: String?
     }
 
-    private func resolveExplicitCacheName(for request: LLMRequest) async -> (key: String, name: String)? {
+    private func resolveExplicitCacheName(for request: LLMRequest) async throws -> (key: String, name: String)? {
         guard request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else {
             return nil
         }
@@ -267,7 +323,12 @@ final class GeminiClient: LLMClient {
         }
 
         let normalizedBase = Self.normalizedBaseURL(baseURL)
-        let cacheKey = SummaryKey.sha256Hex("\(provider.id)|\(normalizedBase)|\(request.model)|\(systemText)|\(toolsJSON)")
+        let modelKey = "\(provider.id)|\(normalizedBase)|\(request.model)"
+        if Self.cacheRegistry.isUnsupported(modelKey: modelKey) {
+            return nil
+        }
+
+        let cacheKey = SummaryKey.sha256Hex("\(modelKey)|\(systemText)|\(toolsJSON)")
         if let existing = Self.cacheRegistry.get(key: cacheKey) {
             return (cacheKey, existing)
         }
@@ -283,17 +344,29 @@ final class GeminiClient: LLMClient {
             createBody["tools"] = [["functionDeclarations": declarations]]
         }
         guard let payload = try? JSONSerialization.data(withJSONObject: createBody, options: [.sortedKeys]),
-              let urlRequest = try? makeRequest(v1betaSubpath: "/cachedContents", body: payload),
-              let data = try? await performData(urlRequest),
-              let created = try? JSONDecoder().decode(CachedContentResponse.self, from: data),
-              let name = created.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty
+              let urlRequest = try? makeRequest(v1betaSubpath: "/cachedContents", body: payload)
         else {
             return nil
         }
 
-        Self.cacheRegistry.set(key: cacheKey, name: name)
-        return (cacheKey, name)
+        do {
+            let data = try await performData(urlRequest)
+            guard let created = try? JSONDecoder().decode(CachedContentResponse.self, from: data),
+                  let name = created.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty
+            else {
+                return nil
+            }
+            Self.cacheRegistry.set(key: cacheKey, name: name)
+            return (cacheKey, name)
+        } catch {
+            if error.isLLMCancellation { throw error }
+            if case LLMError.http(let status, _) = error,
+               status == 400 || status == 403 || status == 404 || status == 405 || status == 501 {
+                Self.cacheRegistry.markUnsupported(modelKey: modelKey)
+            }
+            return nil
+        }
     }
 
     private static func effectiveThinkingLevel(
@@ -332,7 +405,7 @@ final class GeminiClient: LLMClient {
             var req = request
             req.stream = true
             let encodedModel = req.model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? req.model
-            let explicitCache = await resolveExplicitCacheName(for: req)
+            let explicitCache = try await resolveExplicitCacheName(for: req)
             do {
                 let urlRequest = try makeRequest(
                     v1betaSubpath: "/models/\(encodedModel):streamGenerateContent?alt=sse",
@@ -395,10 +468,11 @@ final class GeminiClient: LLMClient {
                     cachedTokens: reportedCachedTokens
                 )
             }
-            let tokens = LLMTokenUsage.resolveTotal(
+            let record = LLMTokenUsage.resolveRecord(
                 reportedPrompt: reportedPromptTokens,
                 reportedCompletion: reportedCompletionTokens,
                 reportedTotal: reportedTotalTokens,
+                reportedCached: reportedCachedTokens,
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
@@ -408,8 +482,8 @@ final class GeminiClient: LLMClient {
                     || reportedPromptTokens > 0
                     || reportedCompletionTokens > 0
             )
-            if tokens > 0 {
-                onUsage?(tokens)
+            if record.totalTokens > 0 {
+                onUsage?(record)
             }
         }
 
@@ -424,6 +498,7 @@ final class GeminiClient: LLMClient {
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst("data:".count).trimmingCharacters(in: .whitespaces)
             if payload.isEmpty { continue }
+            if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
                   let chunk = autoreleasepool(invoking: { try? decoder.decode(GenerateResponse.self, from: data) }) else {
                 undecodableLines += 1
@@ -471,34 +546,25 @@ final class GeminiClient: LLMClient {
                         accumulatedReasoning += text
                         continuation.yield(.reasoning(text))
                     } else {
-                        for event in splitter.push(text) {
-                            switch event {
-                            case .delta(let delta):
-                                accumulatedOutput += delta
-                            case .reasoning(let delta):
-                                accumulatedReasoning += delta
-                            case .toolCalls, .finished:
-                                break
-                            }
-                            continuation.yield(event)
-                        }
+                        LLMHTTPTransport.emitSplitEvents(
+                            splitter.push(text),
+                            output: &accumulatedOutput,
+                            reasoning: &accumulatedReasoning,
+                            emitted: &emittedAnything,
+                            continuation: continuation
+                        )
                     }
                 }
             }
         }
 
-        for event in splitter.finish() {
-            emittedAnything = true
-            switch event {
-            case .delta(let delta):
-                accumulatedOutput += delta
-            case .reasoning(let delta):
-                accumulatedReasoning += delta
-            case .toolCalls, .finished:
-                break
-            }
-            continuation.yield(event)
-        }
+        LLMHTTPTransport.emitSplitEvents(
+            splitter.finish(),
+            output: &accumulatedOutput,
+            reasoning: &accumulatedReasoning,
+            emitted: &emittedAnything,
+            continuation: continuation
+        )
 
         if !collectedToolCalls.isEmpty {
             emittedAnything = true
@@ -549,6 +615,9 @@ final class GeminiClient: LLMClient {
 
     func completeToolCall(_ request: LLMRequest) async throws -> [LLMToolCall] {
         let response = try await sendGenerateContent(request)
+        if request.failOnLength, response.candidates?.first?.finishReason == "MAX_TOKENS" {
+            throw LLMError.truncated(detail: "finish_reason=MAX_TOKENS")
+        }
         let parts = response.candidates?.first?.content?.parts ?? []
         let calls: [LLMToolCall] = parts.compactMap { part in
             guard let fc = part.functionCall else { return nil }
@@ -570,7 +639,7 @@ final class GeminiClient: LLMClient {
         var req = request
         req.stream = false
         let encodedModel = req.model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? req.model
-        let explicitCache = await resolveExplicitCacheName(for: req)
+        let explicitCache = try await resolveExplicitCacheName(for: req)
         let data: Data
         do {
             let urlRequest = try makeRequest(
@@ -624,10 +693,12 @@ final class GeminiClient: LLMClient {
             || totalTokens > 0
             || promptTokens > 0
             || completionTokens > 0
-        let tokens = LLMTokenUsage.resolveTotal(
+        let cachedTokens = u?.cachedContentTokenCount ?? 0
+        let record = LLMTokenUsage.resolveRecord(
             reportedPrompt: promptTokens,
             reportedCompletion: completionTokens,
             reportedTotal: totalTokens,
+            reportedCached: cachedTokens,
             request: req,
             outputText: outputText,
             reasoningText: reasoningText,
@@ -638,11 +709,11 @@ final class GeminiClient: LLMClient {
             LLMTokenUsage.recordCacheObservation(
                 provider: provider.kind.rawValue,
                 promptTokens: promptTokens,
-                cachedTokens: u?.cachedContentTokenCount ?? 0
+                cachedTokens: cachedTokens
             )
         }
-        if tokens > 0 {
-            onUsage?(tokens)
+        if record.totalTokens > 0 {
+            onUsage?(record)
         }
         return decoded
     }

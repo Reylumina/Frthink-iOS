@@ -150,7 +150,7 @@ enum StoryGraphWAL {
             do {
                 plain = try PayloadCipher.open(cipherSlice)
             } catch PayloadCipherError.keyUnavailable {
-                // 密钥不可用属于临时访问失败，严禁按尾帧截断删除有效日志。
+                // 密钥不可用属于临时访问失败，保留日志不作尾帧截断。
                 throw PayloadCipherError.keyUnavailable
             } catch {
                 if isLastFrame {

@@ -131,7 +131,7 @@ enum MemoryAuditor {
         )
     }
 
-    /// 针对选定审计发现直接向现状三账本施加单步整理归约，不在情节因果图中制造设定管理噪点节点。
+    /// 针对选定审计发现向剧情图追加确定性整理节点并归约现状账本，确保分支切换与重放不丢失清理结果。
     @discardableResult
     static func applyCleanup(
         findings: [MemoryFinding],
@@ -140,6 +140,7 @@ enum MemoryAuditor {
     ) throws -> Int {
         guard !findings.isEmpty else { return 0 }
         let headID = workspace.storyGraph.headNodeID
+        let auditNodeID = "audit_\(UUID().uuidString)"
         let state = workspace.currentState()
         let lineage = try workspace.storyGraph.lineage(to: headID)
 
@@ -184,7 +185,7 @@ enum MemoryAuditor {
                     believedTruth: latestFact.value,
                     knowsSecret: true,
                     authority: max(belief.authority, latestFact.authority),
-                    updatedAtNodeID: headID,
+                    updatedAtNodeID: auditNodeID,
                     quoteAnchor: latestFact.quoteAnchor,
                     updatedAt: now
                 )
@@ -202,7 +203,7 @@ enum MemoryAuditor {
                     threadID: thread.id,
                     kind: .promoteReady,
                     authority: max(thread.authority, .canonProseQuote),
-                    nodeID: headID,
+                    nodeID: auditNodeID,
                     createdAt: now
                 )
                 threadEventsByID[thread.id] = event
@@ -225,7 +226,17 @@ enum MemoryAuditor {
             epistemicBeliefs: beliefs,
             threadEvents: threadEvents
         )
-        workspace.applyLedgerDelta(delta, sourceNodeID: headID)
+        let branchLabel = workspace.storyGraph.nodes[headID]?.branchLabel ?? "主线"
+        let node = PlotNode(
+            id: auditNodeID,
+            parentID: headID,
+            branchLabel: branchLabel,
+            summary: "记忆核查整理（\(cleanedCount) 项）",
+            delta: delta,
+            createdAt: now
+        )
+        try workspace.storyGraph.appendNode(node)
+        workspace.applyLedgerDelta(delta, sourceNodeID: auditNodeID, timestamp: now)
         return cleanedCount
     }
 
@@ -487,14 +498,7 @@ enum MemoryAuditor {
     }
 
     private static func deduplicatedStrings(_ items: [String]) -> [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for raw in items {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
-            out.append(clean)
-        }
-        return out
+        EntityResolver.deduplicatedNonEmptyStrings(items)
     }
 
     private static func stableID(prefix: String, key: String) -> String {

@@ -8,17 +8,22 @@ struct NarrativeCommitReceipt {
     let committedNodeID: String
     let committedNode: PlotNode
     let previousLedgerSnapshot: NarrativeSnapshot
+    let previousAnchorIndex: AnchorIndex
+    let previousSyncedOffset: Int
+    let acceptedText: String
+    let pageIndex: Int
+    let baseUTF16Offset: Int
     let styleLint: StyleLintReport
     let previousSceneBoundaryOffset: Int?
 }
 
 /// 写作台「采纳后落盘」协调器：
-/// 确保未采纳气泡与候选变体绝不污染分支剧情图；仅在作者插入或追加正文后执行零延迟本地锚定、
-/// 文风检校与节点记账，维护待补抽队列并在后台补充结构化增量与分层金字塔滚动摘要。
+/// 仅在作者插入或追加正文后提交剧情节点并执行本地锚定、文风检查与后台增量抽取，
+/// 未采纳气泡与候选变体不写入剧情图。
 @MainActor
 enum CommitCoordinator {
 
-    static let deltaExtractionTemperature: Double = 0.15
+    static let deltaExtractionTemperature: Double = NarrativeConfig.Sync.deltaTemperature
     private static var syncTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private static var lockedProjects: Set<String> = []
     private static var lockWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -67,46 +72,25 @@ enum CommitCoordinator {
         )
         let previousHeadID = workspace.storyGraph.headNodeID
         let stateBeforeCommit = workspace.currentState()
+        let previousAnchorIndex = workspace.anchorIndex
+        let previousSyncedOffset = workspace.syncedManuscriptUTF16Offset
         let knownEntities = stateBeforeCommit.entityPages.values.sorted { $0.id < $1.id }
 
         let pageSize = max(1, FileStore.bodyPageSize)
         let safeOffset = max(0, insertionUTF16Offset)
-        let insertedUTF16Length = (text as NSString).length
-        let fullBody = session.manuscript
-        let nsBody = fullBody as NSString
-
+        let totalUTF16Length = session.manuscriptUTF16Length
         let startPage = min(
             max(0, safeOffset / pageSize),
-            max(0, max(0, nsBody.length - 1) / pageSize)
+            max(0, max(0, totalUTF16Length - 1) / pageSize)
         )
-        let endUTF16 = min(nsBody.length, safeOffset + max(1, insertedUTF16Length))
-        let endPage = max(startPage, max(0, endUTF16 - 1) / pageSize)
 
-        if nsBody.length > 0 {
-            for pageIdx in startPage...endPage {
-                let pageStart = pageIdx * pageSize
-                guard pageStart < nsBody.length else { break }
-                let pageLength = min(pageSize, nsBody.length - pageStart)
-                let pageSlice = nsBody.substring(
-                    with: NSRange(location: pageStart, length: pageLength)
-                )
-                AnchorExtractor.appendPage(
-                    pageSlice,
-                    pageIndex: pageIdx,
-                    baseUTF16Offset: pageStart,
-                    knownEntities: knownEntities,
-                    to: &workspace.anchorIndex
-                )
-            }
-        } else {
-            AnchorExtractor.appendPage(
-                text,
-                pageIndex: 0,
-                baseUTF16Offset: safeOffset,
-                knownEntities: knownEntities,
-                to: &workspace.anchorIndex
-            )
-        }
+        AnchorExtractor.appendPage(
+            text,
+            pageIndex: startPage,
+            baseUTF16Offset: safeOffset,
+            knownEntities: knownEntities,
+            to: &workspace.anchorIndex
+        )
 
         let leadingRange = (text as NSString).range(of: trimmed)
         let leadingUTF16 = leadingRange.location == NSNotFound ? 0 : leadingRange.location
@@ -147,7 +131,7 @@ enum CommitCoordinator {
             return nil
         }
 
-        if trimmed.count >= 40, !workspace.pendingSyncNodeIDs.contains(nodeID) {
+        if trimmed.count >= NarrativeConfig.Sync.commitMinimumChars, !workspace.pendingSyncNodeIDs.contains(nodeID) {
             workspace.pendingSyncNodeIDs.append(nodeID)
         }
 
@@ -169,11 +153,16 @@ enum CommitCoordinator {
             committedNodeID: nodeID,
             committedNode: node,
             previousLedgerSnapshot: stateBeforeCommit,
+            previousAnchorIndex: previousAnchorIndex,
+            previousSyncedOffset: previousSyncedOffset,
+            acceptedText: text,
+            pageIndex: startPage,
+            baseUTF16Offset: safeOffset,
             styleLint: lintReport,
             previousSceneBoundaryOffset: previousSceneBoundaryOffset
         )
 
-        if store.settings.sleepTimeStateSync, trimmed.count >= 40 {
+        if store.settings.sleepTimeStateSync, trimmed.count >= NarrativeConfig.Sync.commitMinimumChars {
             scheduleColdDeltaSync(
                 excerpt: trimmed,
                 nodeID: nodeID,
@@ -186,7 +175,7 @@ enum CommitCoordinator {
         return receipt
     }
 
-    /// 撤销对应采纳提交：中止挂起冷同步、从剧情线移除本次提交子树并无损退回三账本现状快照与换场起点。
+    /// 撤销对应采纳提交：中止挂起冷同步、从剧情线移除本次提交子树并重放分支账本（保留期间手工档案与全局规则改动）。
     static func undoCommit(_ receipt: NarrativeCommitReceipt, session: ProjectSession) {
         cancelPendingSync(projectID: receipt.projectID)
         guard var workspace = session.narrativeState else { return }
@@ -195,7 +184,12 @@ enum CommitCoordinator {
         if workspace.storyGraph.nodes[receipt.previousHeadNodeID] != nil {
             try? workspace.storyGraph.checkout(nodeID: receipt.previousHeadNodeID)
         }
-        workspace.restoreLedgerSnapshot(from: receipt.previousLedgerSnapshot)
+        workspace.realignBranchLedgersToHead()
+        workspace.anchorIndex = receipt.previousAnchorIndex
+        workspace.syncedManuscriptUTF16Offset = min(
+            workspace.syncedManuscriptUTF16Offset,
+            receipt.previousSyncedOffset
+        )
         session.setSceneBoundaryOffset(receipt.previousSceneBoundaryOffset)
         session.noteNarrativeStateUpdated(workspace)
     }
@@ -217,10 +211,11 @@ enum CommitCoordinator {
         return firstLine.range(of: chapterPattern, options: .regularExpression) != nil
     }
 
-    /// 重做对应采纳提交：将已撤销的剧情节拍放回图谱并重施其记录的三账本增量。
+    /// 重做对应采纳提交：将已撤销的剧情节拍放回图谱、恢复机械锚点，并在增量尚未抽取时重新入队待同步。
     static func redoCommit(_ receipt: NarrativeCommitReceipt, session: ProjectSession) {
         guard var workspace = session.narrativeState else { return }
         do {
+            let trimmed = receipt.acceptedText.trimmingCharacters(in: .whitespacesAndNewlines)
             if workspace.storyGraph.nodes[receipt.committedNodeID] == nil {
                 var restored = receipt.committedNode
                 restored.secondaryCausalParentIDs = restored.secondaryCausalParentIDs.filter {
@@ -228,10 +223,25 @@ enum CommitCoordinator {
                 }
                 try workspace.storyGraph.appendNode(restored)
                 workspace.applyLedgerDelta(restored.delta, sourceNodeID: restored.id)
+                if restored.delta.factEvents.isEmpty,
+                   restored.delta.episodicEvents.isEmpty,
+                   restored.delta.threadEvents.isEmpty,
+                   trimmed.count >= NarrativeConfig.Sync.commitMinimumChars,
+                   !workspace.pendingSyncNodeIDs.contains(restored.id) {
+                    workspace.pendingSyncNodeIDs.append(restored.id)
+                }
             } else if let existing = workspace.storyGraph.nodes[receipt.committedNodeID] {
                 try workspace.storyGraph.checkout(nodeID: existing.id)
-                workspace.applyLedgerDelta(existing.delta, sourceNodeID: existing.id)
+                workspace.realignBranchLedgersToHead()
             }
+            let knownEntities = workspace.currentState().entityPages.values.sorted { $0.id < $1.id }
+            AnchorExtractor.appendPage(
+                receipt.acceptedText,
+                pageIndex: receipt.pageIndex,
+                baseUTF16Offset: receipt.baseUTF16Offset,
+                knownEntities: knownEntities,
+                to: &workspace.anchorIndex
+            )
             session.noteNarrativeStateUpdated(workspace)
         } catch {
             return
@@ -316,13 +326,7 @@ enum CommitCoordinator {
             settingsCorpusLibraries: store.settings.corpusLibraries
         )
         let state = workspace.currentState()
-        let tailSource: String
-        if session.canReadByPage, session.bodyPageCount > 0,
-           let lastPage = session.bodyPage(session.bodyPageCount - 1) {
-            tailSource = lastPage
-        } else {
-            tailSource = session.manuscript
-        }
+        let tailSource = session.readManuscriptTail(maxUTF16: 3_000)
         let tail = PromptComposer.codePointTail(tailSource, limit: 2_500)
         let enabledUniverses = store.settings.enabledUniverseEntries(
             for: session.payload.enabledUniverseEntryIDs
@@ -402,7 +406,7 @@ enum CommitCoordinator {
                 }
             }
 
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: NarrativeConfig.Sync.debounceNanoseconds)
             guard !Task.isCancelled else { return }
 
             guard let provider = store.narrativeSyncProvider,
@@ -493,13 +497,14 @@ enum CommitCoordinator {
         let activeThreads = currentState.threads.values
             .filter { !$0.state.isTerminal }
             .sorted { $0.id < $1.id }
-        let activeEvents = currentState.sortedEpisodicEvents()
-            .filter { $0.status == .ongoing }
+        let allSortedEvents = currentState.sortedEpisodicEvents()
+        let activeEvents = allSortedEvents.filter { $0.status == .ongoing }
+        let recentResolvedEvents = Array(allSortedEvents.filter { $0.status == .resolved }.prefix(4))
         let leadingContext = resolveLeadingContext(
             beforeUTF16: baseUTF16Offset,
             pageIndex: pageIndex,
             session: session,
-            maxUTF16: 200
+            maxUTF16: NarrativeConfig.Sync.leadingContextUTF16
         )
 
         let extractionPayload = DeltaExtractor.buildExtractionPayload(
@@ -509,14 +514,15 @@ enum CommitCoordinator {
             existingFactsByEntity: existingFactsByEntity,
             existingBeliefsByCharacter: existingBeliefsByCharacter,
             activeThreads: activeThreads,
-            activeEvents: activeEvents
+            activeEvents: activeEvents,
+            recentResolvedEvents: recentResolvedEvents
         )
         let request = LLMRequest(
             model: provider.resolvedModel,
             messages: extractionPayload.messages,
             stream: false,
             temperature: deltaExtractionTemperature,
-            maxTokens: max(provider.maxTokens, 4_096),
+            maxTokens: max(provider.maxTokens, NarrativeConfig.Sync.stageMaxTokens),
             thinking: false,
             failOnLength: true
         )
@@ -562,6 +568,7 @@ enum CommitCoordinator {
         }
         targetNode.delta = updatedDelta
         latestWorkspace.storyGraph.nodes[nodeID] = targetNode
+        latestWorkspace.storyGraph.invalidateCheckpoints(from: nodeID)
         latestWorkspace.applyLedgerDelta(updatedDelta, sourceNodeID: nodeID)
         latestWorkspace.pendingSyncNodeIDs.removeAll { $0 == nodeID }
         latestWorkspace.syncedManuscriptUTF16Offset = max(
@@ -692,7 +699,14 @@ enum CommitCoordinator {
                 collected += nsCurr.substring(to: takeLen)
             }
             if !collected.isEmpty {
-                return PromptComposer.codePointTail(collected, limit: maxUTF16)
+                let tail = PromptComposer.codePointTail(collected, limit: maxUTF16)
+                if let nlIdx = tail.firstIndex(of: "\n"),
+                   tail.distance(from: tail.startIndex, to: nlIdx) <= 120 {
+                    let aligned = String(tail[tail.index(after: nlIdx)...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !aligned.isEmpty { return aligned }
+                }
+                return tail.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         let nsFull = session.manuscript as NSString
@@ -725,12 +739,12 @@ enum CommitCoordinator {
                 let span = nsPage.substring(with: NSRange(location: localStart, length: anchor.utf16Length))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if span.count >= 10 {
-                    return (String(span.prefix(3_000)), anchor.pageIndex, anchor.utf16Start)
+                    return (String(span.prefix(6_000)), anchor.pageIndex, anchor.utf16Start)
                 }
             }
             let cleanPage = pageText.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleanPage.count >= 10 {
-                return (String(cleanPage.prefix(3_000)), anchor.pageIndex, pageBase)
+                return (String(cleanPage.prefix(6_000)), anchor.pageIndex, pageBase)
             }
         }
 
@@ -741,13 +755,13 @@ enum CommitCoordinator {
             let span = nsFull.substring(with: NSRange(location: anchor.utf16Start, length: anchor.utf16Length))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if span.count >= 10 {
-                return (String(span.prefix(3_000)), anchor.pageIndex, anchor.utf16Start)
+                return (String(span.prefix(6_000)), anchor.pageIndex, anchor.utf16Start)
             }
         }
 
         let quote = anchor.quote.trimmingCharacters(in: .whitespacesAndNewlines)
         if quote.count >= 10 {
-            return (String(quote.prefix(3_000)), anchor.pageIndex, anchor.utf16Start)
+            return (String(quote.prefix(6_000)), anchor.pageIndex, anchor.utf16Start)
         }
         return nil
     }

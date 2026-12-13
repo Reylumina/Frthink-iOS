@@ -18,6 +18,7 @@ extension WriterController {
     ) {
         let messages = prepared.messages
         isGenerating = true
+        activeStreamingSession = session
         streamingMessageID = messageID
         streamingText = ""
         streamingCharacterCount = 0
@@ -237,7 +238,19 @@ extension WriterController {
                 && displayBuffer.isEmpty
                 && toolCalls.isEmpty
                 && round == 0
+            let isStreamProtocolError: Bool
+            if let llm = error as? LLMError {
+                switch llm {
+                case .emptyResponse, .decoding:
+                    isStreamProtocolError = true
+                default:
+                    isStreamProtocolError = false
+                }
+            } else {
+                isStreamProtocolError = false
+            }
             guard noContentYet,
+                  isStreamProtocolError,
                   !error.isLLMCancellation,
                   !Task.isCancelled,
                   let attemptId = request.attemptId,
@@ -271,6 +284,10 @@ extension WriterController {
         displayCharacterCount = 0
         streamingText = ""
         streamingCharacterCount = 0
+        reasoningBuffer = ""
+        reasoningBufferCharacterCount = 0
+        streamingReasoning = ""
+        streamingReasoningCharacterCount = 0
         displayTick &+= 1
         session.resetStreamingContent(of: messageID)
     }
@@ -360,8 +377,12 @@ extension WriterController {
             reasoningBuffer += text
             reasoningBufferCharacterCount += text.count
             scheduleStreamingDisplay()
-        case .toolCalls, .finished:
+        case .toolCalls:
             break
+        case .finished(let reason):
+            if let reason, reason.lowercased() == "length" || reason == "max_tokens" {
+                session.markInterrupted(messageID)
+            }
         }
     }
 
@@ -399,7 +420,7 @@ extension WriterController {
     }
 
     /// 流式思考预览窗口上限：仅向实时视图暴露末尾 2,400 字（完整思维链保留在 `reasoningBuffer` 落盘），
-    /// 彻底根治长 CoT（上万字）每帧重排 `UITextView` 与外层 `VStack` 导致的严重卡顿。
+    /// 控制长 CoT 场景下 `UITextView` 与外层 `VStack` 的重排开销。
     private static let streamingReasoningPreviewLimit = 2_400
 
     /// 文本与思考过程共用一次显示刷新，全部采用 O(1) 计数比较。
@@ -465,8 +486,14 @@ extension WriterController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.isGenerating {
-                    // 后台执行即将到期：主动中止流式连接，保留已接收文本并标记中断。
+                    // 后台执行即将到期：先同步把内存增量落盘并标中断，再中止连接并归还 backgroundTask。
                     self.backgroundExpired = true
+                    if let activeSession = self.activeStreamingSession,
+                       let messageID = self.streamingMessageID {
+                        self.persistPendingDelta(session: activeSession, messageID: messageID)
+                        activeSession.markInterrupted(messageID)
+                        activeSession.saveNow()
+                    }
                     self.stop()
                 }
                 self.endBackgroundTask()
@@ -641,38 +668,5 @@ extension WriterController {
     private func isCancellation(_ error: Error?) -> Bool {
         guard let error else { return false }
         return error.isLLMCancellation
-    }
-
-    func updateStickyCaches(
-        matchedCharacters: Set<String>,
-        matchedEvents: Set<String>,
-        matchedWorldbooks: Set<String>
-    ) {
-        stickyCharacterTurns = decayAndRefreshSticky(
-            stickyCharacterTurns,
-            matched: matchedCharacters
-        )
-        stickyEventTurns = decayAndRefreshSticky(
-            stickyEventTurns,
-            matched: matchedEvents
-        )
-        stickyWorldbookTurns = decayAndRefreshSticky(
-            stickyWorldbookTurns,
-            matched: matchedWorldbooks
-        )
-    }
-
-    private func decayAndRefreshSticky(
-        _ current: [String: Int],
-        matched: Set<String>
-    ) -> [String: Int] {
-        var next: [String: Int] = [:]
-        for (id, remaining) in current where remaining > 1 {
-            next[id] = remaining - 1
-        }
-        for id in matched {
-            next[id] = DynamicContextSelector.stickyDurationTurns
-        }
-        return next
     }
 }

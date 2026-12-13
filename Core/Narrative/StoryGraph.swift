@@ -501,7 +501,12 @@ struct StoryGraph: Codable, Hashable {
 
         if startIndex < path.count {
             for node in path[startIndex...] {
-                StateReducer.apply(delta: node.delta, nodeID: node.id, to: &state)
+                StateReducer.apply(
+                    delta: node.delta,
+                    nodeID: node.id,
+                    timestamp: node.createdAt,
+                    to: &state
+                )
             }
         }
         return state
@@ -526,7 +531,11 @@ struct StoryGraph: Codable, Hashable {
         guard let node = nodes[targetID],
               node.id != rootNodeID,
               !node.id.hasPrefix("consolidate_"),
+              !node.id.hasPrefix("dedupe_"),
               !node.id.hasPrefix("sync_"),
+              !node.id.hasPrefix("manual_"),
+              !node.id.hasPrefix("audit_"),
+              !node.id.hasPrefix("rollup_"),
               node.manuscriptAnchor == nil else {
             return nil
         }
@@ -590,6 +599,11 @@ struct StoryGraph: Codable, Hashable {
         }
         sortNodesDeterministically(&impacted)
         return impacted
+    }
+
+    /// 失效指定节点及其全部下游可达节点的重放检查点（原地改写节点增量后必须调用）。
+    mutating func invalidateCheckpoints(from nodeID: String) {
+        invalidateCheckpoints(reachableFrom: nodeID)
     }
 
     private mutating func invalidateCheckpoints(reachableFrom startID: String) {

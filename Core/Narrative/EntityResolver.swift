@@ -6,16 +6,53 @@ enum EntityResolver {
 
     /// 高频无归属称谓与泛称词表：单独出现时不建独立档案，也不写入实体别名以防跨角色串线。
     static let genericRoleTerms: Set<String> = [
-        "师父", "师傅", "师兄", "师姐", "师弟", "师妹", "掌门", "掌柜",
-        "小二", "店小二", "侍卫", "守卫", "护卫", "黑衣人", "蒙面人",
-        "老者", "老人", "少年", "少女", "男子", "女子", "青年", "妇人",
-        "父亲", "母亲", "父皇", "母后", "陛下", "殿下", "大人", "老爷",
-        "夫人", "小姐", "公子", "姑娘", "老板", "大夫", "郎中", "船夫",
-        "车夫", "路人", "旁人",
+        // 古风/武侠/宫廷称谓
+        "师父", "师傅", "师兄", "师姐", "师弟", "师妹", "师叔", "师伯", "师尊", "掌门",
+        "长老", "宗主", "堂主", "护法", "弟子", "掌柜", "掌事", "伙计", "账房", "小二",
+        "店小二", "侍卫", "守卫", "护卫", "暗卫", "统领", "副将", "将军", "士兵", "校尉",
+        "刺客", "杀手", "盗贼", "贼人", "黑衣人", "蒙面人", "白衣人", "青衣人", "道士",
+        "和尚", "尼姑", "书生", "秀才", "大夫", "郎中", "船夫", "车夫", "丫鬟", "奴婢",
+        "太监", "公公", "嬷嬷", "管事", "陛下", "殿下", "大人", "老爷", "夫人", "小姐",
+        "公子", "姑娘", "少爷", "老者", "老人", "少年", "少女", "男子", "女子", "青年",
+        "妇人", "路人", "旁人",
+        // 亲属称谓
+        "父亲", "母亲", "父皇", "母后", "爸爸", "妈妈", "爹", "娘", "爷爷", "奶奶",
+        "外公", "外婆", "叔叔", "阿姨", "姑姑", "舅舅", "伯父", "伯母", "哥哥", "姐姐",
+        "弟弟", "妹妹", "大哥", "大姐", "二哥", "二姐", "三哥", "三弟", "小妹", "表哥",
+        "表姐", "表弟", "表妹", "堂哥", "堂姐", "堂弟", "堂妹", "丈夫", "妻子", "老公",
+        "老婆", "儿子", "女儿", "孙子", "孙女",
+        // 现代职场与社会身份
+        "老师", "教授", "校长", "班主任", "同学", "同桌", "学长", "学姐", "学弟", "学妹",
+        "医生", "护士", "院长", "警官", "警察", "队长", "局长", "科长", "主任", "经理",
+        "主管", "秘书", "助理", "司机", "保安", "服务员", "老板", "老板娘", "房东", "律师",
+        "法官", "记者", "教练", "船长", "机长",
+        // 泛指人群与描述称呼
+        "神秘人", "陌生人", "男人", "女人", "男孩", "女孩", "小孩", "孩子", "中年人",
+        "中年男子", "中年女子", "年轻男子", "年轻女子", "众人", "大家", "所有人", "来人",
+    ]
+
+    /// 描述性修饰前缀 + 通用身份后缀组合（如「白衣少年」「年轻警官」「灰衣老者」）。
+    private static let genericDescriptiveSuffixes: [String] = [
+        "男子", "女子", "男人", "女人", "少年", "少女", "老者", "老人", "老头", "大叔",
+        "大妈", "妇人", "青年", "黑衣人", "蒙面人", "侍卫", "护卫", "守卫", "士兵",
+        "路人", "刺客", "杀手", "警官", "警察", "医生", "护士", "老师", "服务员", "保安",
+        "司机", "老板", "掌柜", "小二", "伙计", "弟子", "长老", "丫鬟", "太监", "和尚", "道士",
+    ]
+
+    private static let genericDescriptivePrefixes: [String] = [
+        "黑衣", "白衣", "青衣", "红衣", "灰衣", "蓝衣", "紫衣", "锦衣", "布衣", "蒙面",
+        "年轻", "中年", "年迈", "老迈", "陌生", "神秘", "高大", "瘦削", "矮胖", "持剑",
+        "佩刀", "带刀", "领头", "为首", "守门", "巡逻", "值守", "对面", "身旁", "角落",
+        "穿黑衣的", "穿白衣的", "戴面具的", "蒙着面的",
     ]
 
     private static let pronounTerms: Set<String> = [
         "他", "她", "它", "我", "你", "您", "他们", "她们", "它们", "我们", "你们", "众人",
+        "这人", "那人", "此人", "对方", "来者",
+    ]
+
+    private static let singleCharTitleTerms: Set<String> = [
+        "哥", "姐", "弟", "妹", "叔", "姨", "伯", "爷", "奶", "爹", "娘", "总", "老", "小",
     ]
 
     private static let comparisonPunctuation: Set<Character> = [
@@ -52,7 +89,108 @@ enum EntityResolver {
     static func isGenericRoleTerm(_ text: String) -> Bool {
         let key = normalizeName(text)
         guard !key.isEmpty else { return true }
-        return genericRoleTerms.contains(key) || pronounTerms.contains(key)
+        if genericRoleTerms.contains(key) || pronounTerms.contains(key) || singleCharTitleTerms.contains(key) {
+            return true
+        }
+        if key.count <= 8 {
+            for prefix in genericDescriptivePrefixes where key.hasPrefix(prefix) {
+                let tail = String(key.dropFirst(prefix.count))
+                if genericDescriptiveSuffixes.contains(tail) || genericRoleTerms.contains(tail) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// 从模型输出的引用字段中规范提取请求级短编号（支持 `"E1"`、`"[E1]"`、`"E1（林清羽）"`、`"EV2"` 等）。
+    static func parseShortIDToken(_ raw: String, prefix: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let stripped = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "[]【】()（）\"' "))
+        let upper = stripped.uppercased()
+        let upperPrefix = prefix.uppercased()
+        guard upper.hasPrefix(upperPrefix) else { return nil }
+        let afterPrefix = upper.dropFirst(upperPrefix.count)
+        let digits = afterPrefix.prefix(while: \.isNumber)
+        guard !digits.isEmpty else { return nil }
+        let remainder = afterPrefix.dropFirst(digits.count)
+        if let next = remainder.first {
+            let allowedSeparators: Set<Character> = [" ", "\t", "(", "（", ":", "：", "|", "｜", "-", "—", "]", "】", ")", "）"]
+            guard allowedSeparators.contains(next) else { return nil }
+        }
+        // 去掉前导零（如 E01 -> E1）以便命中短编号表。
+        guard let num = Int(digits), num > 0 else { return nil }
+        return "\(upperPrefix)\(num)"
+    }
+
+    /// 校验抽取项的 `name` 是否与已有实体兼容，防止模型把短编号 `E1` 标错给另一个人物导致别名污染。
+    static func isNameCompatible(_ incomingName: String, with existing: EntityPage) -> Bool {
+        let incomingKey = normalizeName(incomingName)
+        guard !incomingKey.isEmpty else { return true }
+        if isGenericRoleTerm(incomingName) {
+            return true
+        }
+        let existingNameKey = normalizeName(existing.name)
+        if incomingKey == existingNameKey {
+            return true
+        }
+        for alias in existing.aliases where !isGenericRoleTerm(alias) {
+            if normalizeName(alias) == incomingKey {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 按分类独立配额挑选已知实体注入提示词，防止人物被地点/物件/世界观挤出视野。
+    static func prioritizeEntitiesByKindQuota(
+        _ pages: [EntityPage],
+        in scanText: String,
+        targetKind: EntityKind? = nil,
+        quotas: [EntityKind: Int] = NarrativeConfig.EntityPromptQuota.byKind
+    ) -> [EntityPage] {
+        guard !pages.isEmpty else { return [] }
+        let orderedKinds: [EntityKind]
+        if let targetKind {
+            orderedKinds = [targetKind]
+        } else {
+            orderedKinds = [.character, .location, .artifact, .lore]
+        }
+
+        var selected: [EntityPage] = []
+        for kind in orderedKinds {
+            let cap = targetKind != nil
+                ? max(quotas[kind] ?? NarrativeConfig.EntityPromptQuota.focusedKindMinimum, NarrativeConfig.EntityPromptQuota.focusedKindMinimum)
+                : (quotas[kind] ?? 10)
+            guard cap > 0 else { continue }
+            let bucket = pages
+                .filter { $0.kind == kind }
+                .sorted { lhs, rhs in
+                    let lhsMentioned = isEntityMentioned(lhs, in: scanText)
+                    let rhsMentioned = isEntityMentioned(rhs, in: scanText)
+                    if lhsMentioned != rhsMentioned { return lhsMentioned && !rhsMentioned }
+                    if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                    return lhs.id < rhs.id
+                }
+                .prefix(cap)
+            selected.append(contentsOf: bucket)
+        }
+        return selected
+    }
+
+    static func isEntityMentioned(_ page: EntityPage, in scanText: String) -> Bool {
+        guard !scanText.isEmpty else { return false }
+        let name = page.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, scanText.localizedCaseInsensitiveContains(name) {
+            return true
+        }
+        return page.aliases.contains { alias in
+            let clean = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.count >= 2
+                && !isGenericRoleTerm(clean)
+                && scanText.localizedCaseInsensitiveContains(clean)
+        }
     }
 
     /// 过滤空串、主名本身与无归属泛称，并按归一化键保序去重。
@@ -363,24 +501,42 @@ enum EntityResolver {
             newEntityRefs: [String: EntityPage] = [:]
         ) -> EntityLookupResult {
             let cleanID = (rawID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
             if !cleanID.isEmpty {
-                if let realID = mapping?.entityShortToReal[cleanID.uppercased()],
+                // 1. 请求级短编号（如 E1 / [E1] / E1（林清羽））：必须交叉校验类型与姓名兼容性。
+                if let shortToken = EntityResolver.parseShortIDToken(cleanID, prefix: "E"),
+                   let realID = mapping?.entityShortToReal[shortToken],
                    let mapped = byID[realID] {
-                    return .matched(mapped)
+                    let kindOK = expectedKind == nil || mapped.kind == expectedKind
+                    let nameOK = cleanName.isEmpty || EntityResolver.isNameCompatible(cleanName, with: mapped)
+                    if kindOK && nameOK {
+                        return .matched(mapped)
+                    }
+                    // 类型或真名明显冲突：判定为模型标错短编号，拒绝误绑并回退到按 name 精确查找。
                 }
+
+                // 2. 本轮新建实体引用（如 NEW:林清寒）
                 if cleanID.lowercased().hasPrefix("new:") {
                     let refName = String(cleanID.dropFirst(4))
                     let refKey = EntityResolver.normalizeName(refName)
                     if !refKey.isEmpty, let created = newEntityRefs[refKey] {
-                        return .matched(created)
+                        if expectedKind == nil || created.kind == expectedKind {
+                            return .matched(created)
+                        }
                     }
                 }
+
+                // 3. 精确持久化 ID：同样校验类型与姓名兼容性。
                 if let exactByID = byID[cleanID] {
-                    return .matched(exactByID)
+                    let kindOK = expectedKind == nil || exactByID.kind == expectedKind
+                    let nameOK = cleanName.isEmpty || EntityResolver.isNameCompatible(cleanName, with: exactByID)
+                    if kindOK && nameOK {
+                        return .matched(exactByID)
+                    }
                 }
             }
 
-            let cleanName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveName = cleanName.isEmpty ? cleanID : cleanName
             let nameKey = EntityResolver.normalizeName(effectiveName)
 
@@ -394,8 +550,7 @@ enum EntityResolver {
                 return resolveWithExpectedKind(
                     expectedKind: expectedKind,
                     effectiveName: effectiveName,
-                    nameKey: nameKey,
-                    aliases: aliases
+                    nameKey: nameKey
                 )
             }
 
@@ -410,41 +565,25 @@ enum EntityResolver {
                 }
             }
 
+            _ = aliases
             return .notFound
         }
 
         private func resolveWithExpectedKind(
             expectedKind: EntityKind,
             effectiveName: String,
-            nameKey: String,
-            aliases: [String]
+            nameKey: String
         ) -> EntityLookupResult {
-            if !nameKey.isEmpty {
-                if let nameHits = byNormalizedName[expectedKind]?[nameKey], !nameHits.isEmpty {
-                    return uniqueOrAmbiguous(nameHits)
-                }
-                if !EntityResolver.isGenericRoleTerm(effectiveName),
-                   let aliasHits = byNormalizedAlias[expectedKind]?[nameKey],
-                   !aliasHits.isEmpty {
-                    return uniqueOrAmbiguous(aliasHits)
-                }
+            guard !nameKey.isEmpty else { return .notFound }
+            if let nameHits = byNormalizedName[expectedKind]?[nameKey], !nameHits.isEmpty {
+                return uniqueOrAmbiguous(nameHits)
             }
-
-            var reverseMatches: [String: EntityPage] = [:]
-            for alias in aliases {
-                let aliasKey = EntityResolver.normalizeName(alias)
-                guard !aliasKey.isEmpty,
-                      !EntityResolver.isGenericRoleTerm(alias) else { continue }
-                for match in byNormalizedName[expectedKind]?[aliasKey] ?? [] {
-                    reverseMatches[match.id] = match
-                }
-                for match in byNormalizedAlias[expectedKind]?[aliasKey] ?? [] {
-                    reverseMatches[match.id] = match
-                }
+            if !EntityResolver.isGenericRoleTerm(effectiveName),
+               let aliasHits = byNormalizedAlias[expectedKind]?[nameKey],
+               !aliasHits.isEmpty {
+                return uniqueOrAmbiguous(aliasHits)
             }
-            if !reverseMatches.isEmpty {
-                return uniqueOrAmbiguous(Array(reverseMatches.values))
-            }
+            // 不再使用 incoming aliases 反查已有实体，避免共享称谓把不同人物强行合并。
             return .notFound
         }
 
@@ -516,14 +655,19 @@ enum EntityResolver {
         let existingIDs = rankedExisting.map(\.id)
 
         let systemPrompt = """
-        核对「本轮新增候选」之间及候选与「已有档案」之间是否指代同一现实对象或同一人物，只返回一个 JSON 对象：
+        【任务】
+        核对同分类下的「本轮新增候选」之间，以及候选与「已有档案」之间是否指代同一对象或同一人物。
+
+        【输出格式】
+        仅返回严格 JSON 对象（不输出解释文字或额外键名）：
         {"resolutions":[{"id":0,"duplicate_candidate_id":-1,"merge_with_new_id":-1,"canonical_name":"","aliases":[]}]}
-        硬性规则：
-        1. 每个候选 `id`（0 到 \(sameKindCandidates.count - 1)）必须且仅出现一次。
-        2. 仅当确认为同一实体（例如本名与别称、简称、头衔变体，且身份描述兼容）时才合并；名称相似但实为不同个体或不确定时，必须保持 `duplicate_candidate_id: -1` 且 `merge_with_new_id: -1`。
-        3. 若命中「已有档案」，填写其 `candidate_id` 到 `duplicate_candidate_id`，并将 `merge_with_new_id` 设为 `-1`；不要修改已有档案名称。
-        4. 若与「已有档案」均不同，但与更小序号的本轮候选为同一实体，将 `duplicate_candidate_id` 设为 `-1`，并将 `merge_with_new_id` 设为该更小序号 `id`。
-        5. 禁止把无归属泛称（如师父、黑衣人、掌柜）作为合并依据。
+
+        【硬性约束】
+        1. 每个候选 `id`（0 至 \(sameKindCandidates.count - 1)）最多出现一次。
+        2. 仅当确认为同一实体（本名与别称、简称、头衔变体且身份描述兼容）时才合并；名称相似但实为不同个体或存在不确定性时，必须保持 `duplicate_candidate_id: -1` 且 `merge_with_new_id: -1`。
+        3. 若命中「已有档案」，将对应 `candidate_id` 填入 `duplicate_candidate_id` 并保持 `merge_with_new_id: -1`，不要修改已有档案名称。
+        4. 若未命中「已有档案」，但与更小序号的本轮候选为同一实体，保持 `duplicate_candidate_id: -1` 并将该更小序号 `id` 填入 `merge_with_new_id`。
+        5. 严禁把无归属泛称或称谓（如师父、黑衣人、掌柜、哥哥、医生、警官）作为合并依据。
         """
 
         var userLines: [String] = ["【实体分类】\(kind.displayName)（\(kind.rawValue)）", "【本轮新增候选】"]
@@ -552,40 +696,31 @@ enum EntityResolver {
         existingIDs: [String]
     ) -> [EntityDedupeSuggestion]? {
         guard !candidateIDs.isEmpty,
-              let jsonString = NarrativeJSONScanner.extractFirstJSONObject(from: raw),
-              let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = (object["resolutions"] as? [[String: Any]])
-                ?? (object["entity_resolutions"] as? [[String: Any]])
-                ?? (object["items"] as? [[String: Any]])
-        else {
+              let dto = try? ExtractionSchema.decode(ExtractionSchema.DedupeResponseDTO.self, from: raw),
+              let list = dto.resolutions else {
             return nil
         }
 
         var rawByIndex: [Int: (dupExisting: Int, mergeNew: Int, canonical: String, aliases: [String])] = [:]
         for item in list {
-            guard let id = parseInt(item["id"]),
+            guard let id = item.id,
                   candidateIDs.indices.contains(id),
                   rawByIndex[id] == nil else {
                 continue
             }
-            let dupExisting = parseInt(item["duplicate_candidate_id"] ?? item["duplicateCandidateId"]) ?? -1
-            let mergeNew = parseInt(item["merge_with_new_id"] ?? item["mergeWithNewId"]) ?? -1
+            let dupExisting = item.duplicateCandidateID
+            let mergeNew = item.mergeWithNewID
+            // 单条索引越界时跳过该项，不再因局部格式瑕疵整批丢弃有效去重结果。
             if dupExisting >= 0, !existingIDs.indices.contains(dupExisting) {
-                return nil
+                continue
             }
             if mergeNew >= 0, (!candidateIDs.indices.contains(mergeNew) || mergeNew == id) {
-                return nil
+                continue
             }
-            let canonical = NarrativeJSONScanner.firstNonEmptyString(
-                item,
-                keys: ["canonical_name", "canonicalName", "name"]
-            )
-            let aliases = parseStringArray(item["aliases"])
-            rawByIndex[id] = (dupExisting, mergeNew, canonical, aliases)
+            rawByIndex[id] = (dupExisting, mergeNew, item.canonicalName, item.aliases)
         }
 
-        guard rawByIndex.count == candidateIDs.count else {
+        guard !rawByIndex.isEmpty else {
             return nil
         }
 
@@ -698,17 +833,23 @@ enum EntityResolver {
         guard existing.count > limit else {
             return existing.sorted { $0.updatedAt > $1.updatedAt }
         }
-        let candidateChars = Set(
+        let candidateNameChars = Set(
             candidates.flatMap { [$0.name] + $0.aliases }
                 .flatMap { Array(normalizeName($0)) }
         )
+        let candidateProfileChars = Set(
+            candidates.flatMap { [$0.identity, $0.summary] }
+                .flatMap { Array(comparisonKey($0)) }
+        )
         return existing
             .sorted { lhs, rhs in
-                let lhsChars = Set(normalizeName(lhs.name))
-                let rhsChars = Set(normalizeName(rhs.name))
-                let lhsOverlap = lhsChars.intersection(candidateChars).count
-                let rhsOverlap = rhsChars.intersection(candidateChars).count
-                if lhsOverlap != rhsOverlap { return lhsOverlap > rhsOverlap }
+                let lhsNameOverlap = Set(normalizeName(lhs.name)).intersection(candidateNameChars).count
+                let rhsNameOverlap = Set(normalizeName(rhs.name)).intersection(candidateNameChars).count
+                let lhsProfileOverlap = Set(comparisonKey(lhs.identity)).intersection(candidateProfileChars).count
+                let rhsProfileOverlap = Set(comparisonKey(rhs.identity)).intersection(candidateProfileChars).count
+                let lhsScore = lhsNameOverlap * 3 + min(lhsProfileOverlap, 8)
+                let rhsScore = rhsNameOverlap * 3 + min(rhsProfileOverlap, 8)
+                if lhsScore != rhsScore { return lhsScore > rhsScore }
                 if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
                 return lhs.id < rhs.id
             }
@@ -728,30 +869,5 @@ enum EntityResolver {
         return clippedAnchor.isEmpty
             ? "\(page.name)\(aliasText)"
             : "\(page.name)\(aliasText)：\(clippedAnchor)"
-    }
-
-    private static func parseInt(_ raw: Any?) -> Int? {
-        if let n = raw as? Int { return n }
-        if let n = raw as? NSNumber { return n.intValue }
-        if let s = raw as? String {
-            return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return nil
-    }
-
-    private static func parseStringArray(_ value: Any?) -> [String] {
-        if let strings = value as? [String] {
-            return deduplicatedNonEmptyStrings(strings)
-        }
-        if let raw = value as? String {
-            let parts = raw
-                .replacingOccurrences(of: "，", with: "\n")
-                .replacingOccurrences(of: "、", with: "\n")
-                .replacingOccurrences(of: ",", with: "\n")
-                .split(whereSeparator: \.isNewline)
-                .map(String.init)
-            return deduplicatedNonEmptyStrings(parts)
-        }
-        return []
     }
 }

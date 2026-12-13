@@ -198,41 +198,24 @@ enum ProseStyleLinter {
 
         for rule in rules {
             guard let regex = rule.regex else { continue }
-            var matchedRanges: [NSRange] = []
-            for range in nRanges {
-                let matches = regex.matches(in: text, range: range)
-                for m in matches {
-                    matchedRanges.append(m.range)
-                }
-            }
-
+            let matchedRanges = nRanges.flatMap { regex.matches(in: text, range: $0).map(\.range) }
             let per1K = narrationCharCount > 0
                 ? Double(matchedRanges.count) * 1_000.0 / Double(narrationCharCount)
                 : 0.0
             metricsPer1K[rule.key] = per1K
 
-            if narrationCharCount >= thresholds.minimumNarrationChars,
-               per1K > rule.threshold(thresholds) {
-                for mRange in matchedRanges {
-                    let key = "\(mRange.location):\(mRange.length)"
-                    guard seenSpanKeys.insert(key).inserted else { continue }
-                    let quote = nsText.substring(with: mRange)
-                    let ctxStart = max(0, mRange.location - 16)
-                    let ctxEnd = min(nsText.length, mRange.location + mRange.length + 16)
-                    let context = nsText.substring(
-                        with: NSRange(location: ctxStart, length: max(0, ctxEnd - ctxStart))
-                    )
-                    collectedSpans.append(
-                        TextSpanAnchor.make(
-                            pageIndex: pageIndex,
-                            utf16Start: baseUTF16Offset + mRange.location,
-                            utf16Length: mRange.length,
-                            quote: quote,
-                            paragraphText: context
-                        )
-                    )
-                }
+            guard narrationCharCount >= thresholds.minimumNarrationChars,
+                  per1K > rule.threshold(thresholds) else {
+                continue
             }
+            appendFlaggedSpans(
+                matchedRanges,
+                nsText: nsText,
+                pageIndex: pageIndex,
+                baseUTF16Offset: baseUTF16Offset,
+                seenKeys: &seenSpanKeys,
+                into: &collectedSpans
+            )
         }
 
         let sortedSpans = collectedSpans.sorted { lhs, rhs in
@@ -242,8 +225,40 @@ enum ProseStyleLinter {
 
         return StyleLintReport(
             metricsPer1KChars: metricsPer1K,
-            flaggedSpans: Array(sortedSpans.prefix(50)),
+            flaggedSpans: Array(sortedSpans.prefix(maxFlaggedSpans)),
             checkedAt: now
         )
+    }
+
+    private static let maxFlaggedSpans = 50
+    private static let spanContextRadiusUTF16 = 16
+
+    private static func appendFlaggedSpans(
+        _ ranges: [NSRange],
+        nsText: NSString,
+        pageIndex: Int,
+        baseUTF16Offset: Int,
+        seenKeys: inout Set<String>,
+        into collected: inout [TextSpanAnchor]
+    ) {
+        for mRange in ranges {
+            let key = "\(mRange.location):\(mRange.length)"
+            guard seenKeys.insert(key).inserted else { continue }
+            let quote = nsText.substring(with: mRange)
+            let ctxStart = max(0, mRange.location - spanContextRadiusUTF16)
+            let ctxEnd = min(nsText.length, mRange.location + mRange.length + spanContextRadiusUTF16)
+            let context = nsText.substring(
+                with: NSRange(location: ctxStart, length: max(0, ctxEnd - ctxStart))
+            )
+            collected.append(
+                TextSpanAnchor.make(
+                    pageIndex: pageIndex,
+                    utf16Start: baseUTF16Offset + mRange.location,
+                    utf16Length: mRange.length,
+                    quote: quote,
+                    paragraphText: context
+                )
+            )
+        }
     }
 }

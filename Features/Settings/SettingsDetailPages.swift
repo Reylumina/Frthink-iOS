@@ -35,7 +35,7 @@ struct SettingsArchivePage: View {
         .fileExporter(
             isPresented: $isExporting,
             document: exportDocument,
-            contentType: .data,
+            contentType: .json,
             defaultFilename: exportFilename
         ) { result in
             handleExportResult(result)

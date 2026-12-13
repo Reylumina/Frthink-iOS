@@ -189,7 +189,7 @@ struct TokenUsageSection: View {
                 .frame(minHeight: 180)
                 .padding(.vertical, Theme.Spacing.xs)
             } else {
-                Text("暂无按日明细，发起一次写作、翻译或世界同步后即可展示每日趋势。")
+                Text("暂无按日明细；发起写作、翻译或世界同步后显示每日趋势。")
                     .font(Theme.metadata)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, Theme.Spacing.s)

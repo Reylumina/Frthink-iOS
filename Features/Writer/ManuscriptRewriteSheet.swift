@@ -219,7 +219,7 @@ struct ManuscriptRewriteSheet: View {
                     thinking: false
                 )
 
-                if provider.stream {
+                if store.settings.streamByDefault && provider.stream {
                     for try await event in client.stream(request) {
                         try Task.checkCancellation()
                         guard runID == thisRun else { return }
@@ -240,9 +240,8 @@ struct ManuscriptRewriteSheet: View {
                     result = complete
                     streamBuffer = complete
                 }
-            } catch is CancellationError {
-                // 用户停止，不需要错误提示。
             } catch {
+                if error.isLLMCancellation { return }
                 guard runID == thisRun else { return }
                 errorText = error.localizedDescription
             }
@@ -288,6 +287,15 @@ struct ManuscriptRewriteSheet: View {
         session.updateManuscript(updated)
         if var workspace = session.narrativeState {
             workspace.latestStyleLint = nil
+            let knownEntities = workspace.currentState().entityPages.values.sorted { $0.id < $1.id }
+            let pageIndex = max(0, range.location / max(1, FileStore.bodyPageSize))
+            AnchorExtractor.appendPage(
+                replacement,
+                pageIndex: pageIndex,
+                baseUTF16Offset: range.location,
+                knownEntities: knownEntities,
+                to: &workspace.anchorIndex
+            )
             session.noteNarrativeStateUpdated(workspace)
         }
         session.noteManuscriptEdited()

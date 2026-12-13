@@ -330,10 +330,8 @@ enum PromptComposer {
         cards.map(PromptLibrary.characterBlock(for:)).joined(separator: "\n\n")
     }
 
-    /// 事件卡渲染。规格只写「已有事件卡渲染文本」，没给字段标签；沿用字段名对应的中文标签。
-    ///
-    /// 字段值内部换行压缩为「；」：P53 与 P08 均按「字段：值」单行格式解析，
-    /// 合并操作（`WorldMerge.appended`）产生的无标签续行会被模型误识别为游离正文。
+    /// 事件卡渲染。字段值内部换行压缩为「；」：P53 与 P08 均按「字段：值」单行格式解析，
+    /// 避免多行字段值产生无标签续行而被模型误识别为游离正文。
     static func renderEvents(_ events: [EventCard], orders: [Int]? = nil) -> String {
         events.enumerated().map { idx, event in
             let order = (orders != nil && idx < (orders?.count ?? 0)) ? orders![idx] : (idx + 1)
@@ -402,7 +400,10 @@ enum PromptComposer {
         case .none:
             keptReasoningIndices = []
         case .recentTwo:
-            keptReasoningIndices = Set(assistantIndices.suffix(2))
+            // 按固定步长（4 轮）成批淘汰早期思维链，避免每轮就地修改 N-2 历史消息破坏 DeepSeek/Kimi/GLM KV 前缀缓存。
+            let stride = 4
+            let cutoff = (max(0, assistantIndices.count - 2) / stride) * stride
+            keptReasoningIndices = Set(assistantIndices[cutoff...])
         case .all:
             keptReasoningIndices = Set(assistantIndices)
         }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// 档案提取器：从正文末尾或指定片区增量提取、更新四类档案（人物、地点、物件、世界观），
-/// 与既有实体按 ID 或名称自动对齐合并，保留作者手工调整与冲突历史。
+/// 通过强校验实体解析与 `ExtractionSchema` DTO 对齐合并，并保留 `isLocked` 人工锁定档案。
 enum EntityExtractor {
 
     static func buildExtractionPayload(
@@ -20,15 +20,15 @@ enum EntityExtractor {
         }
 
         let scanText = leadingContext.isEmpty ? manuscriptTail : (leadingContext + "\n" + manuscriptTail)
-        let relevantPages = prioritizeExistingPages(
-            existingPages.filter { targetKind == nil || $0.kind == targetKind },
+        let relevantPages = EntityResolver.prioritizeEntitiesByKindQuota(
+            existingPages,
             in: scanText,
-            limit: 20
+            targetKind: targetKind
         )
         let relevantFacts = collectRelevantFacts(
             for: relevantPages,
             existingFactsByEntity: existingFactsByEntity,
-            perEntityLimit: 8
+            perEntityLimit: NarrativeConfig.EntityPromptQuota.factsPerEntity
         )
         let mapping = EntityResolver.ExtractionIDMapping.build(
             entities: relevantPages,
@@ -40,14 +40,14 @@ enum EntityExtractor {
         if includeFacts {
             schemaLine = #"{"entities":[{"id":"","changed":true,"kind":"character|location|artifact|lore","name":"","aliases":[""],"trigger_keywords":[""],"activation_mode":"mentioned|always","identity":"","summary":"","voice_profile":"","hard_boundaries":[""]}],"facts":[{"entity_id":"","attribute":"","value":"","quote":"","retracted":false}],"negated_fact_ids":[""]}"#
             factsInstruction = """
-            7. `facts` 专门记录「本段待提取正文」里明确发生的**持久化状态变化**，必须严格使用以下英文属性键名：
-               - `character`：`location`（当前位置）、`possession` 或 `possession:<物件>`（持有物）、`condition`（伤势/身体/情绪状态）、`goal`（当前目标）、`status`（当前处境/局势）、`relation:<对象名>`（对某人的关系态度）；
+            7. `facts` 仅记录「本段待提取正文」中明确发生的持久化状态变化，属性键 `attribute` 必须严格选用以下规范英文键：
+               - `character`：`location`（当前位置）、`possession` 或 `possession:<物件>`（持有物）、`condition`（伤势/身体/情绪）、`goal`（当前目标）、`status`（当前处境）、`relation:<对象名>`（对某人的关系态度）；
                - `location`：`layout`、`atmosphere`、`access`、`status`；
                - `artifact`：`owner`、`location`、`capability`、`cost`、`status`；
                - `lore`：`rule`、`faction`、`history`、`exception`、`status`。
-               严禁把推门、倒茶、质问、转身等**瞬时动作（action）**、修辞比喻或单句试探话术写入 `facts`（瞬时动作记入事件线）。
-            8. `facts.entity_id` 必须填现有档案短编号（如 `"E1"`）或本轮 `entities` 中新建条目的 `"NEW:实体名"`，并附上原文逐字短引用 `quote`；没有精确状态变化时 `facts` 返回 `[]`。
-            9. 若本段正文明确推翻、完成或使下方「当前近况」里的某条记录过时失效（如已离开旧地点、旧目标已完成、物件已交出），请将对应短编号填入 `negated_fact_ids`（如 `["F1"]`）。
+               严禁把推门、倒茶、质问、转身等瞬时动作、修辞比喻或单句试探话术写入 `facts`。
+            8. 每条 `facts` 的 `entity_id` 必须填已有实体短编号（如 `"E1"`）或本轮新建实体的 `"NEW:实体名"`，并附上本段正文逐字短引用 `quote`；无精确状态变化时返回 `[]`。
+            9. 若本段正文明确推翻、完成或使下方「当前近况」中的某条记录失效（如已离开旧地点、旧目标已完成、物件已交出），请将对应短编号填入 `negated_fact_ids`（如 `["F1"]`）。
             """
         } else {
             schemaLine = #"{"entities":[{"id":"","changed":true,"kind":"character|location|artifact|lore","name":"","aliases":[""],"trigger_keywords":[""],"activation_mode":"mentioned|always","identity":"","summary":"","voice_profile":"","hard_boundaries":[""]}]}"#
@@ -55,22 +55,26 @@ enum EntityExtractor {
         }
 
         let systemPrompt = """
-        从正文中提取并更新四类设定档案\(includeFacts ? "及精确动态事实" : "")。
-        \(kindScopeInstruction)
-        只返回一个 JSON 对象，不附加额外说明：
+        【任务】
+        从「本段待提取正文」中提取并更新四类设定档案\(includeFacts ? "及持久化动态事实" : "")。\(kindScopeInstruction)
+
+        【输出格式】
+        仅返回严格 JSON 对象（不输出解释文字或额外键名）：
         \(schemaLine)
-        分类与字段分工说明（各字段不得互相重复）：
-        - `character`（人物）：有自主行动或视角的角色。`identity` 写核心身份、职务与立场；`summary` 只写**稳定性格、价值观与长期背景**（**不要写入当前位置、瞬时动作或单场处境**，瞬时状态留给 `facts`）；`voice_profile` 只写说话口吻与用词习惯；`hard_boundaries` 写人物底线与不可违背的原则。
-        - `location`（地点）：具体的物理场所。`identity` 写位置与所属区域；`summary` 写相对稳定的空间布局与环境特色；`hard_boundaries` 写地形或准入限制；`voice_profile` 留空。
-        - `artifact`（物件）：可持有或使用的道具、信物与器物。`identity` 写核心归属或来历；`summary` 写外观特征与核心用途；`hard_boundaries` 写触发条件、代价或损耗限制；`voice_profile` 留空。
-        - `lore`（世界观）：世界内的力量体系、宗门势力、社会制度、历史事件或自然法则。不要把戏外作者的写作要求（如视角限制、行文节奏、字数要求、去 AI 味规范）归入 `lore`。`identity` 写所属类别；`summary` 写具体机制与词条内容；`hard_boundaries` 写世界内不可违背的规则与例外，`trigger_keywords` 填正文中提及即可带入该词条的关键词（不要重复填写名称本身）；只有作用于全局的基础铁律才将 `activation_mode` 设为 `"always"`，其余保持 `"mentioned"`。
-        整理要求：
-        1. 若条目已在下方「现有档案」中出现，请在 `id` 字段填写对应短编号（如 `"E1"`）。若其档案无需更改（或仅触发动态 `facts` 更新），请将 `"changed"` 设为 `false` 或省略；只有发生**持久性设定变化**或明确新信息时，才将 `"changed"` 设为 `true`，并对需要变更的字段输出**融合旧信息后的完整最新快照**，未变化的字段直接留空 `""`（严禁重复抄写旧文或同义叠加）。
-        2. 严禁跨分类复用同名档案（例如同名地点与势力必须分开建档）。
-        3. 禁止把无归属泛称或临时职务称谓（如「师父」「掌柜」「小二」「侍卫」「黑衣人」「少年」「老者」「路人」）单独建档或写入任何实体的 `aliases`。
-        4. 新出现的重要角色、地点、物件或世界观条目可新建档案（`id` 留空，`"changed": true`），内容必须依据「本段待提取正文」，不得把只读前情里已有但本段未再提及的对象重复新建，也不得臆造。
-        5. `summary` 控制在一至三句凝练概括（不超过 180 字）；非 `character` 分类禁止填写 `voice_profile`。
-        6. 若正文中没有新增或变化的条目，对应数组返回 `[]`。
+
+        【分类与字段定义（各字段分工独立，禁止互相抄写）】
+        - `character`（人物）：有自主行动或视角的角色。`identity` 写核心身份、职务与立场；`summary` 只写稳定性格、价值观与长期背景（不写当前位置、瞬时动作或单场处境）；`voice_profile` 写说话口吻与用词习惯；`hard_boundaries` 写人物底线与不可违背的原则。
+        - `location`（地点）：具体物理场所。`identity` 写位置与所属区域；`summary` 写相对稳定的空间布局与环境特色；`hard_boundaries` 写地形或准入限制；`voice_profile` 留空。
+        - `artifact`（物件）：可持有或使用的道具、信物与器物。`identity` 写归属或来历；`summary` 写外观特征与核心用途；`hard_boundaries` 写触发条件、代价或损耗限制；`voice_profile` 留空。
+        - `lore`（世界观）：世界内的力量体系、宗门势力、社会制度、历史事件或自然法则（不得将戏外作者写作规范归入 `lore`）。`identity` 写所属类别；`summary` 写机制与内容；`hard_boundaries` 写不可违背的规则与例外；`trigger_keywords` 填正文中能触发该词条的关键词（不重复名称本身）；仅作用于全局的基础铁律设 `activation_mode` 为 `"always"`，其余保持 `"mentioned"`。
+
+        【硬性约束】
+        1. 引用已有档案时，必须在 `id` 填写对应短编号（如 `"E1"`）并确认 `name` 与该档案一致，严禁把不同人物合并到同一短编号。若档案无需修改，设 `"changed": false` 或省略；仅在出现持久性设定变化或新信息时设 `"changed": true`，对有变化的字段输出融合旧信息后的完整精炼快照，未变化字段留空 `""`。
+        2. 严禁跨分类复用同名档案（如同名地点与势力须分别建档）。
+        3. 严禁把无归属泛称或临时称谓（如「师父」「掌柜」「小二」「侍卫」「黑衣人」「少年」「老者」「哥哥」「医生」「警官」「路人」）单独建档或写入任何实体的 `aliases`。
+        4. 本段新出现且有明确专名的重要实体可新建档案（`id` 留空，`"changed": true`），内容必须严格依据「本段待提取正文」，不得重复新建仅出现在只读前情中的实体，也不得臆造。
+        5. `summary` 控制在 1 至 3 句凝练概括（不超过 180 字）；非 `character` 分类禁止填写 `voice_profile`。
+        6. 若某类无新增或变化，对应数组返回 `[]`。
         \(factsInstruction)
         """
 
@@ -125,17 +129,17 @@ enum EntityExtractor {
         updated: Int,
         ungroundedFactCount: Int
     ) {
-        guard let jsonString = NarrativeJSONScanner.extractFirstJSONObject(from: raw) else {
-            throw DeltaParseError.noJSON
-        }
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            throw DeltaParseError.invalidStructure("无法解析为设定 JSON 字典")
+        let dto = try ExtractionSchema.decode(
+            ExtractionSchema.EntityExtractionResponseDTO.self,
+            from: raw,
+            invalidMessage: "无法解析为设定 JSON 字典"
+        )
+        guard dto.hasEntitiesKey else {
+            throw DeltaParseError.invalidStructure("缺少 entities 数组字段")
         }
 
-        let entityResult = try parseEntities(
-            from: raw,
+        let entityResult = applyEntityItems(
+            dto.entities,
             existingPages: existingPages,
             targetKind: targetKind,
             idMapping: idMapping,
@@ -163,8 +167,8 @@ enum EntityExtractor {
         }
         let shouldResolve = !mergedCatalog.isEmpty || !(idMapping?.isEmpty ?? true)
         var ungroundedFactCount = 0
-        var factEvents = DeltaExtractor.parseFactsArray(
-            from: object,
+        var factEvents = DeltaExtractor.parseFactItems(
+            dto.facts,
             excerpt: excerpt,
             nodeID: nodeID,
             pageIndex: pageIndex,
@@ -176,8 +180,8 @@ enum EntityExtractor {
             now: now,
             ungroundedCount: &ungroundedFactCount
         )
-        let negatedEvents = parseNegatedFacts(
-            from: object,
+        let negatedEvents = parseNegatedFactIDs(
+            dto.negatedFactIDs,
             nodeID: nodeID,
             existingFactsByEntity: existingFactsByEntity,
             idMapping: idMapping,
@@ -202,21 +206,32 @@ enum EntityExtractor {
         groundingText: String? = nil,
         now: Date = Date()
     ) throws -> (upserts: [EntityPage], added: Int, updated: Int) {
-        guard let jsonString = NarrativeJSONScanner.extractFirstJSONObject(from: raw) else {
-            throw DeltaParseError.noJSON
-        }
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            throw DeltaParseError.invalidStructure("无法解析为设定 JSON 字典")
-        }
-
-        guard let rawItems = (object["entities"] as? [[String: Any]])
-                ?? (object["items"] as? [[String: Any]])
-                ?? (object["pages"] as? [[String: Any]]) else {
+        let dto = try ExtractionSchema.decode(
+            ExtractionSchema.EntityExtractionResponseDTO.self,
+            from: raw,
+            invalidMessage: "无法解析为设定 JSON 字典"
+        )
+        guard dto.hasEntitiesKey else {
             throw DeltaParseError.invalidStructure("缺少 entities 数组字段")
         }
+        return applyEntityItems(
+            dto.entities,
+            existingPages: existingPages,
+            targetKind: targetKind,
+            idMapping: idMapping,
+            groundingText: groundingText,
+            now: now
+        )
+    }
 
+    private static func applyEntityItems(
+        _ rawItems: [ExtractionSchema.EntityItemDTO],
+        existingPages: [EntityPage],
+        targetKind: EntityKind?,
+        idMapping: EntityResolver.ExtractionIDMapping?,
+        groundingText: String?,
+        now: Date
+    ) -> (upserts: [EntityPage], added: Int, updated: Int) {
         let originalByID = Dictionary(uniqueKeysWithValues: existingPages.map { ($0.id, $0) })
         var lookupIndex = EntityResolver.EntityLookupIndex(pages: existingPages)
         var usedIDs = Set(originalByID.keys)
@@ -226,33 +241,20 @@ enum EntityExtractor {
         var updatedIDs = Set<String>()
 
         for item in rawItems {
-            let name = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["name", "title"])
+            let name = item.name
             guard !name.isEmpty else { continue }
 
-            let explicitChanged = parseBoolFlag(item["changed"])
-            let rawKind = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["kind", "type", "category"])
-            let resolvedKind = targetKind ?? parseKind(rawKind) ?? .character
-            let rawID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["id", "entity_id"])
-            let incomingAliases = EntityResolver.sanitizedAliases(
-                parseStringArray(item["aliases"]),
-                canonicalName: name
-            )
-            let incomingTriggerKeywords = parseStringArray(
-                item["trigger_keywords"] ?? item["triggerKeywords"] ?? item["keywords"]
-            )
-            let rawActivation = NarrativeJSONScanner.firstNonEmptyString(
-                item,
-                keys: ["activation_mode", "activationMode"]
-            ).lowercased()
+            let explicitChanged = item.changed
+            let resolvedKind = targetKind ?? parseKind(item.kind) ?? .character
+            let incomingAliases = EntityResolver.sanitizedAliases(item.aliases, canonicalName: name)
+            let incomingTriggerKeywords = item.triggerKeywords.filter {
+                EntityResolver.normalizeName($0) != EntityResolver.normalizeName(name)
+            }
             let parsedActivation: EntityActivationMode =
-                rawActivation == "always" ? .always : .mentioned
-            let incomingIdentity = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["identity", "role"])
-            let incomingSummary = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["summary", "description", "brief"])
-            let incomingVoice = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["voice_profile", "voiceProfile", "voice"])
-            let incomingBoundaries = parseStringArray(item["hard_boundaries"] ?? item["hardBoundaries"] ?? item["boundaries"])
+                item.activationMode == "always" ? .always : .mentioned
 
             let resolution = lookupIndex.resolve(
-                rawID: rawID,
+                rawID: item.id,
                 name: name,
                 aliases: incomingAliases,
                 expectedKind: resolvedKind,
@@ -262,13 +264,12 @@ enum EntityExtractor {
             switch resolution {
             case .matched(let matchedPage):
                 var merged = upsertsByID[matchedPage.id] ?? matchedPage
-                let nameKey = EntityResolver.normalizeName(name)
-                let baseNameKey = EntityResolver.normalizeName(merged.name)
-                let extraNames = (nameKey != baseNameKey && !EntityResolver.isGenericRoleTerm(name))
-                    ? [name]
-                    : []
+                if merged.isLocked {
+                    continue
+                }
+                // 严禁把不兼容的新真名自动塞进已有实体 aliases；仅采纳显式声明的非泛称 aliases。
                 let nextAliases = EntityResolver.sanitizedAliases(
-                    merged.aliases + incomingAliases + extraNames,
+                    merged.aliases + incomingAliases,
                     canonicalName: merged.name
                 )
                 let nextKeywords = EntityResolver.deduplicatedNonEmptyStrings(
@@ -285,42 +286,25 @@ enum EntityExtractor {
                 if merged.kind == .lore, parsedActivation == .always {
                     merged.activationMode = .always
                 }
-                if !incomingIdentity.isEmpty {
-                    merged.identity = mergeFieldText(
-                        existing: merged.identity,
-                        incoming: incomingIdentity,
-                        explicitChanged: explicitChanged,
-                        maxLength: 160,
-                        referenceTexts: []
-                    )
+                if !item.identity.isEmpty {
+                    let clean = cleanField(item.identity, maxLength: NarrativeConfig.EntityFieldLimit.identity, referenceTexts: [])
+                    if !clean.isEmpty { merged.identity = clean }
                 }
-                if !incomingSummary.isEmpty {
-                    let mergedSummary = mergeFieldText(
-                        existing: merged.summary,
-                        incoming: incomingSummary,
-                        explicitChanged: explicitChanged,
-                        maxLength: 240,
-                        referenceTexts: [merged.identity]
-                    )
-                    if !mergedSummary.isEmpty {
-                        merged.summary = mergedSummary
-                    }
+                if !item.summary.isEmpty {
+                    let clean = cleanField(item.summary, maxLength: NarrativeConfig.EntityFieldLimit.summary, referenceTexts: [merged.identity])
+                    if !clean.isEmpty { merged.summary = clean }
                 }
-                if !incomingVoice.isEmpty, merged.kind == .character {
-                    let mergedVoice = mergeFieldText(
-                        existing: merged.voiceProfile,
-                        incoming: incomingVoice,
-                        explicitChanged: explicitChanged,
-                        maxLength: 140,
+                if !item.voiceProfile.isEmpty, merged.kind == .character {
+                    let clean = cleanField(
+                        item.voiceProfile,
+                        maxLength: NarrativeConfig.EntityFieldLimit.voiceProfile,
                         referenceTexts: [merged.identity, merged.summary]
                     )
-                    if !mergedVoice.isEmpty {
-                        merged.voiceProfile = mergedVoice
-                    }
+                    if !clean.isEmpty { merged.voiceProfile = clean }
                 }
-                if !incomingBoundaries.isEmpty {
+                if !item.hardBoundaries.isEmpty {
                     merged.hardBoundaries = EntityResolver.deduplicatedNonEmptyStrings(
-                        merged.hardBoundaries + incomingBoundaries
+                        merged.hardBoundaries + item.hardBoundaries
                     )
                 }
 
@@ -356,52 +340,33 @@ enum EntityExtractor {
                     continue
                 }
 
-                var candidateID = rawID
-                if candidateID.isEmpty
-                    || idMapping?.entityShortToReal[candidateID.uppercased()] != nil
-                    || !usedIDs.insert(candidateID).inserted {
-                    var slugIndex = 0
-                    repeat {
-                        let seed = slugIndex == 0
-                            ? "\(resolvedKind.rawValue):\(name)"
-                            : "\(resolvedKind.rawValue):\(name):\(slugIndex)"
-                        candidateID = "\(resolvedKind.rawValue)_\(SummaryKey.sha256Hex(seed).prefix(12))"
-                        slugIndex += 1
-                    } while !usedIDs.insert(candidateID).inserted
-                }
+                // 新建实体 ID 由本地确定性哈希生成，不使用模型输出的 rawID。
+                let candidateID = makeDeterministicEntityID(kind: resolvedKind, name: name, usedIDs: &usedIDs)
 
-                let cleanIdentity = EntityResolver.trimToSentenceBoundary(
-                    EntityResolver.deduplicateCrossFieldText(primary: incomingIdentity, referenceTexts: []),
-                    maxLength: 160
-                )
+                let cleanIdentity = cleanField(item.identity, maxLength: NarrativeConfig.EntityFieldLimit.identity, referenceTexts: [])
                 let dedupedSummary = EntityResolver.deduplicateCrossFieldText(
-                    primary: incomingSummary,
+                    primary: item.summary,
                     referenceTexts: [cleanIdentity]
                 )
                 let cleanSummary = EntityResolver.trimToSentenceBoundary(
-                    dedupedSummary.isEmpty ? incomingSummary : dedupedSummary,
-                    maxLength: 240
+                    dedupedSummary.isEmpty ? item.summary : dedupedSummary,
+                    maxLength: NarrativeConfig.EntityFieldLimit.summary
                 )
-                let rawVoice = resolvedKind == .character ? incomingVoice : ""
-                let dedupedVoice = rawVoice.isEmpty
-                    ? ""
-                    : EntityResolver.deduplicateCrossFieldText(
-                        primary: rawVoice,
-                        referenceTexts: [cleanIdentity, cleanSummary]
-                    )
-                let cleanVoice = EntityResolver.trimToSentenceBoundary(dedupedVoice, maxLength: 140)
+                let cleanVoice = resolvedKind == .character
+                    ? cleanField(item.voiceProfile, maxLength: NarrativeConfig.EntityFieldLimit.voiceProfile, referenceTexts: [cleanIdentity, cleanSummary])
+                    : ""
 
                 let created = EntityPage(
                     id: candidateID,
                     kind: resolvedKind,
                     name: name,
                     aliases: incomingAliases,
-                    triggerKeywords: deduplicatedStrings(incomingTriggerKeywords),
+                    triggerKeywords: EntityResolver.deduplicatedNonEmptyStrings(incomingTriggerKeywords),
                     activationMode: resolvedKind == .lore ? parsedActivation : .mentioned,
                     summary: cleanSummary,
                     identity: cleanIdentity,
                     voiceProfile: cleanVoice,
-                    hardBoundaries: deduplicatedStrings(incomingBoundaries),
+                    hardBoundaries: EntityResolver.deduplicatedNonEmptyStrings(item.hardBoundaries),
                     updatedAt: now
                 )
                 lookupIndex.register(created)
@@ -414,23 +379,42 @@ enum EntityExtractor {
         return (upserts, addedIDs.count, updatedIDs.count)
     }
 
-    // MARK: - 终态实体整理 Pass（仅清理档案与近况，绝不触碰剧情线）
+    /// 统一生成新建实体的确定性持久化 ID，全管线共用同一格式。
+    static func makeDeterministicEntityID(
+        kind: EntityKind,
+        name: String,
+        usedIDs: inout Set<String>
+    ) -> String {
+        var slugIndex = 0
+        var candidateID = ""
+        repeat {
+            let seed = slugIndex == 0
+                ? "\(kind.rawValue):\(name)"
+                : "\(kind.rawValue):\(name):\(slugIndex)"
+            candidateID = "\(kind.rawValue)_\(SummaryKey.sha256Hex(seed).prefix(12))"
+            slugIndex += 1
+        } while !usedIDs.insert(candidateID).inserted
+        return candidateID
+    }
+
+    // MARK: - 终态实体整理 Pass（仅清理档案与近况，不修改剧情线）
 
     /// 筛选全书同步后需要执行终态整理的实体：多轮反复修改、活跃近况膨胀、摘要过长或存在跨字段重复。
     static func entitiesNeedingConsolidation(
         pages: [EntityPage],
         factsByEntity: [String: [WorldFactEvent]],
         touchCounts: [String: Int],
-        limit: Int = 12
+        limit: Int = NarrativeConfig.EntityPromptQuota.consolidationEntities
     ) -> [EntityPage] {
         guard !pages.isEmpty, limit > 0 else { return [] }
         return pages
             .filter { page in
+                guard !page.isLocked else { return false }
                 let touches = touchCounts[page.id, default: 0]
                 let factCount = factsByEntity[page.id]?.count ?? 0
-                return touches >= 2
-                    || factCount >= 4
-                    || page.summary.count > 220
+                return touches >= NarrativeConfig.Consolidation.minTouchCount
+                    || factCount >= NarrativeConfig.Consolidation.minFactCount
+                    || page.summary.count > NarrativeConfig.Consolidation.summaryTriggerLength
                     || EntityResolver.hasDuplicateSentencesAcrossFields(in: page)
             }
             .sorted { lhs, rhs in
@@ -459,14 +443,19 @@ enum EntityExtractor {
         )
 
         let systemPrompt = """
-        对本轮同步后的实体档案与活跃近况执行去重与规范化整理，只返回一个严格 JSON 对象（不输出额外说明）：
+        【任务】
+        对本轮同步后的实体档案与活跃近况执行去重、精简与失效清理。
+
+        【输出格式】
+        仅返回严格 JSON 对象（不输出解释文字或额外键名）：
         {"entities":[{"id":"","changed":true,"identity":"","summary":"","voice_profile":"","hard_boundaries":[""]}],"negated_fact_ids":[""]}
-        硬性规范：
-        1. 严禁虚构正文中不存在的新设定；必须使用现有短编号（如 `"E1"`、`"F1"`）。
-        2. 清除 `identity`、`summary`、`voice_profile` 之间的重复表达与同义复述，修整因拼接导致的断章取义残句；若某实体本就干净无需调整，将该条 `"changed"` 设为 `false` 或省略。
-        3. `character.summary` 仅保留稳定性格、价值观与长期背景，将过时的位置/目标/瞬时动作从文本中剔除；各字段若本次无需改动可输出当前干净版本或留空保留原值（但要确保整份字段不互抄）。
-        4. 检查每个实体下方带编号的「当前近况」（`F1/F2…`）：把已被后续事件推翻、早已完成、相互矛盾的旧近况，或误记为近况的瞬时动作编号填入 `negated_fact_ids`（例如 `["F1","F3"]`）。
-        5. 只处理档案与近况，不要生成或改动剧情线事件。
+
+        【硬性约束】
+        1. 严禁虚构正文中不存在的新设定；必须使用下方给定的短编号（如 `"E1"`、`"F1"`）。
+        2. 消除 `identity`、`summary`、`voice_profile` 之间的重复表达与同义复述，修整断句残片；若某实体已足够干净，设 `"changed": false` 或省略。
+        3. `character.summary` 仅保留稳定性格、价值观与长期背景，剔除过时的位置、短期目标或瞬时动作；无需改动的字段留空 `""` 即可保留原值。
+        4. 核查每个实体下方的「当前近况」（`F1/F2…`）：将已被后续剧情推翻、早已完成、彼此矛盾或误记为近况的瞬时动作编号填入 `negated_fact_ids`（如 `["F1","F3"]`）。
+        5. 仅整理档案与近况，不得生成或改动任何剧情线事件。
         """
 
         var userLines = ["【待整理实体与当前近况（引用请填短编号 E1/F1…）】"]
@@ -498,62 +487,54 @@ enum EntityExtractor {
         nodeID: String,
         now: Date = Date()
     ) throws -> PlotNodeDelta {
-        guard let jsonString = NarrativeJSONScanner.extractFirstJSONObject(from: raw) else {
-            throw DeltaParseError.noJSON
-        }
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            throw DeltaParseError.invalidStructure("无法解析为整理结果 JSON 字典")
-        }
+        let dto = try ExtractionSchema.decode(
+            ExtractionSchema.EntityExtractionResponseDTO.self,
+            from: raw,
+            invalidMessage: "无法解析为整理结果 JSON 字典"
+        )
 
         let targetByID = Dictionary(uniqueKeysWithValues: targetPages.map { ($0.id, $0) })
-        let rawEntities = (object["entities"] as? [[String: Any]]) ?? []
         var replacements: [EntityPage] = []
 
-        for item in rawEntities {
-            if parseBoolFlag(item["changed"]) == false {
+        for item in dto.entities {
+            if item.changed == false {
                 continue
             }
-            let rawID = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["id", "entity_id"])
-            guard let resolvedID = idMapping.entityShortToReal[rawID.uppercased()]
-                    ?? idMapping.entityShortToReal[rawID]
-                    ?? (targetByID[rawID] != nil ? rawID : nil),
-                  let baseline = targetByID[resolvedID] else {
+            let shortToken = EntityResolver.parseShortIDToken(item.id, prefix: "E")
+            guard let resolvedID = shortToken.flatMap({ idMapping.entityShortToReal[$0] })
+                    ?? (targetByID[item.id] != nil ? item.id : nil),
+                  let baseline = targetByID[resolvedID],
+                  !baseline.isLocked else {
                 continue
             }
-
-            let rawIdentity = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["identity", "role"])
-            let rawSummary = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["summary", "description", "brief"])
-            let rawVoice = NarrativeJSONScanner.firstNonEmptyString(item, keys: ["voice_profile", "voiceProfile", "voice"])
-            let rawBoundaries = parseStringArray(item["hard_boundaries"] ?? item["hardBoundaries"] ?? item["boundaries"])
 
             var updated = baseline
-            let candidateIdentity = rawIdentity.isEmpty ? baseline.identity : rawIdentity
-            updated.identity = EntityResolver.trimToSentenceBoundary(
-                EntityResolver.deduplicateCrossFieldText(primary: candidateIdentity, referenceTexts: []),
-                maxLength: 160
+            let candidateIdentity = item.identity.isEmpty ? baseline.identity : item.identity
+            updated.identity = cleanField(
+                candidateIdentity,
+                maxLength: NarrativeConfig.EntityFieldLimit.identity,
+                referenceTexts: []
             )
-            let candidateSummary = rawSummary.isEmpty ? baseline.summary : rawSummary
-            let dedupedSummary = EntityResolver.deduplicateCrossFieldText(
-                primary: candidateSummary,
+            let candidateSummary = item.summary.isEmpty ? baseline.summary : item.summary
+            updated.summary = cleanField(
+                candidateSummary,
+                maxLength: NarrativeConfig.EntityFieldLimit.summary,
                 referenceTexts: [updated.identity]
             )
-            updated.summary = EntityResolver.trimToSentenceBoundary(dedupedSummary, maxLength: 240)
 
             if updated.kind == .character {
-                let candidateVoice = rawVoice.isEmpty ? baseline.voiceProfile : rawVoice
-                let dedupedVoice = EntityResolver.deduplicateCrossFieldText(
-                    primary: candidateVoice,
+                let candidateVoice = item.voiceProfile.isEmpty ? baseline.voiceProfile : item.voiceProfile
+                updated.voiceProfile = cleanField(
+                    candidateVoice,
+                    maxLength: NarrativeConfig.EntityFieldLimit.voiceProfile,
                     referenceTexts: [updated.identity, updated.summary]
                 )
-                updated.voiceProfile = EntityResolver.trimToSentenceBoundary(dedupedVoice, maxLength: 140)
             } else {
                 updated.voiceProfile = ""
             }
 
-            if !rawBoundaries.isEmpty {
-                updated.hardBoundaries = EntityResolver.deduplicatedNonEmptyStrings(rawBoundaries)
+            if !item.hardBoundaries.isEmpty {
+                updated.hardBoundaries = EntityResolver.deduplicatedNonEmptyStrings(item.hardBoundaries)
             }
 
             let changed = updated.identity != baseline.identity
@@ -566,8 +547,8 @@ enum EntityExtractor {
             }
         }
 
-        let retractedFacts = parseNegatedFacts(
-            from: object,
+        let retractedFacts = parseNegatedFactIDs(
+            dto.negatedFactIDs,
             nodeID: nodeID,
             existingFactsByEntity: factsByEntity,
             idMapping: idMapping,
@@ -580,16 +561,13 @@ enum EntityExtractor {
         )
     }
 
-    static func parseNegatedFacts(
-        from object: [String: Any],
+    static func parseNegatedFactIDs(
+        _ rawNegated: [String],
         nodeID: String,
         existingFactsByEntity: [String: [WorldFactEvent]],
         idMapping: EntityResolver.ExtractionIDMapping?,
         now: Date = Date()
     ) -> [WorldFactEvent] {
-        let rawNegated = parseStringArray(
-            object["negated_fact_ids"] ?? object["negatedFactIDs"] ?? object["retracted_fact_ids"]
-        )
         guard !rawNegated.isEmpty else { return [] }
 
         var factByID: [String: WorldFactEvent] = [:]
@@ -603,9 +581,16 @@ enum EntityExtractor {
         var seenIDs = Set<String>()
         var events: [WorldFactEvent] = []
         for (idx, token) in rawNegated.enumerated() {
-            let resolvedID = idMapping?.factShortToReal[token.uppercased()]
-                ?? idMapping?.factShortToReal[token]
-                ?? token
+            let shortToken = EntityResolver.parseShortIDToken(token, prefix: "F")
+            let resolvedID: String
+            if let shortToken, let mapped = idMapping?.factShortToReal[shortToken] {
+                resolvedID = mapped
+            } else if idMapping == nil || (idMapping?.factShortToReal.isEmpty ?? true) {
+                resolvedID = token
+            } else {
+                // 请求已下发短编号表时，拒绝模型凭空编造的未映射 ID。
+                continue
+            }
             guard seenIDs.insert(resolvedID).inserted,
                   let target = factByID[resolvedID] else {
                 continue
@@ -690,55 +675,18 @@ enum EntityExtractor {
         return lines
     }
 
-    private static func mergeFieldText(
-        existing: String,
-        incoming: String,
-        explicitChanged: Bool?,
+    private static func cleanField(
+        _ text: String,
         maxLength: Int,
         referenceTexts: [String]
     ) -> String {
-        let cleanExisting = existing.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanIncoming = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanIncoming.isEmpty else { return cleanExisting }
-
-        let combined: String
-        if cleanExisting.isEmpty {
-            combined = cleanIncoming
-        } else if explicitChanged == true {
-            // ACTOR changed=true：正常替换为融合后的最新快照；仅当旧档较长而新输入为极短增量补丁时才去重追加。
-            if cleanExisting.count >= 24 && cleanIncoming.count < 12 {
-                combined = EntityResolver.appendUniqueSentences(cleanExisting, cleanIncoming)
-            } else {
-                combined = cleanIncoming
-            }
-        } else {
-            let overlaps = cleanIncoming.localizedCaseInsensitiveContains(cleanExisting)
-                || cleanExisting.localizedCaseInsensitiveContains(cleanIncoming)
-            if cleanIncoming.count >= 18 || overlaps {
-                combined = cleanIncoming
-            } else {
-                combined = EntityResolver.appendUniqueSentences(cleanExisting, cleanIncoming)
-            }
-        }
-
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
         let deduped = EntityResolver.deduplicateCrossFieldText(
-            primary: combined,
+            primary: trimmed,
             referenceTexts: referenceTexts
         )
         return EntityResolver.trimToSentenceBoundary(deduped, maxLength: maxLength)
-    }
-
-    private static func parseBoolFlag(_ raw: Any?) -> Bool? {
-        if let b = raw as? Bool { return b }
-        if let n = raw as? NSNumber { return n.boolValue }
-        if let s = raw as? String {
-            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "true", "1", "yes": return true
-            case "false", "0", "no": return false
-            default: return nil
-            }
-        }
-        return nil
     }
 
     private static func isEntityMentionedInGrounding(
@@ -760,47 +708,15 @@ enum EntityExtractor {
         }
     }
 
-    private static func prioritizeExistingPages(
-        _ pages: [EntityPage],
-        in manuscriptTail: String,
-        limit: Int
-    ) -> [EntityPage] {
-        guard !pages.isEmpty, limit > 0 else { return [] }
-        return pages
-            .sorted { lhs, rhs in
-                let lhsMentioned = isPageMentioned(lhs, in: manuscriptTail)
-                let rhsMentioned = isPageMentioned(rhs, in: manuscriptTail)
-                if lhsMentioned != rhsMentioned { return lhsMentioned && !rhsMentioned }
-                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-                return lhs.name < rhs.name
-            }
-            .prefix(limit)
-            .map { $0 }
-    }
-
-    private static func isPageMentioned(_ page: EntityPage, in text: String) -> Bool {
-        guard !text.isEmpty else { return false }
-        let name = page.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty, text.localizedCaseInsensitiveContains(name) {
-            return true
-        }
-        return page.aliases.contains { alias in
-            let clean = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !clean.isEmpty
-                && !EntityResolver.isGenericRoleTerm(clean)
-                && text.localizedCaseInsensitiveContains(clean)
-        }
-    }
-
     static func parseKind(_ raw: String) -> EntityKind? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "character", "人物", "角色":
+        case "character", "人物":
             return .character
-        case "location", "地点", "场景":
+        case "location", "地点":
             return .location
-        case "artifact", "物件", "物品", "道具":
+        case "artifact", "物件":
             return .artifact
-        case "lore", "设定", "规则", "世界观", "体系", "势力", "概念":
+        case "lore", "世界观":
             return .lore
         default:
             return nil
@@ -809,7 +725,7 @@ enum EntityExtractor {
 
     static func parseStringArray(_ value: Any?) -> [String] {
         if let strings = value as? [String] {
-            return deduplicatedStrings(strings)
+            return EntityResolver.deduplicatedNonEmptyStrings(strings)
         }
         if let raw = value as? String {
             let parts = raw
@@ -818,21 +734,8 @@ enum EntityExtractor {
                 .replacingOccurrences(of: ",", with: "\n")
                 .split(whereSeparator: \.isNewline)
                 .map(String.init)
-            return deduplicatedStrings(parts)
+            return EntityResolver.deduplicatedNonEmptyStrings(parts)
         }
         return []
-    }
-
-    private static func deduplicatedStrings(_ items: [String]) -> [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for raw in items {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if seen.insert(trimmed).inserted {
-                out.append(trimmed)
-            }
-        }
-        return out
     }
 }

@@ -470,6 +470,7 @@ extension WriterPane {
     func performBodyImport(_ pending: PendingBodyImport) {
         dismissKeyboard()
         session.replaceManuscript(pending.text)
+        session.resetNarrativeSyncAfterBodyReplace()
         cursorOffset = 0
         cursorPlaced = false
         store.toast = "已导入正文，共 \(pending.text.count.formatted()) 字"

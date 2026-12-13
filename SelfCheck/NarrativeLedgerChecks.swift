@@ -182,7 +182,6 @@ extension SelfCheck {
                 manuscript: longBody,
                 messages: [],
                 world: WorldBook(),
-                assistantSupplement: "",
                 settings: settings,
                 projectID: "trim-book",
                 enabledUniverseEntryIDs: [],
@@ -480,40 +479,10 @@ extension SelfCheck {
             )
             _ = syncSession.ensureNarrativeState()
             syncSession.payload.world.styleTemplate = "短句白描，重动作少形容。"
-            syncSession.payload.world.summaryEnabled = true
-            syncSession.payload.world.longTermRules = "全书禁止出现现代热兵器。"
-            syncSession.payload.world.characters = [
-                CharacterCard(id: "c_shen", name: "沈夜", identity: "守夜人")
-            ]
-            syncSession.syncWorldChangesIntoNarrativeState(
-                syncLegacyCharacters: true,
-                syncLongTermRules: true
-            )
-
-            let syncedState = syncSession.ensureNarrativeState().currentState()
+            syncSession.syncCorpusLibrariesIntoNarrativeState([])
             try expect(
-                syncSession.narrativeState?.preservedStyle.styleTemplate == "短句白描，重动作少形容。"
-                    && syncedState.entityPages["c_shen"]?.identity == "守夜人"
-                    && syncedState.directiveLedger.activeDirectives().contains {
-                        $0.verbatimRule == "全书禁止出现现代热兵器。"
-                    },
-                "世界书流程写回的人物、仿写模板与长期规则应同步进叙事状态"
-            )
-
-            syncSession.payload.world.longTermRules = "全书保持冷峻克制笔调。"
-            syncSession.syncWorldChangesIntoNarrativeState(
-                syncLegacyCharacters: true,
-                syncLongTermRules: true
-            )
-            let updatedRules = syncSession.ensureNarrativeState()
-                .currentState()
-                .directiveLedger
-                .activeDirectives()
-                .map(\.verbatimRule)
-            try expect(
-                updatedRules.contains("全书保持冷峻克制笔调。")
-                    && !updatedRules.contains("全书禁止出现现代热兵器。"),
-                "更新长期规则后应替换旧导入规则，避免新旧条目并存冲突"
+                syncSession.narrativeState?.preservedStyle.styleTemplate == "短句白描，重动作少形容。",
+                "仿写模板变更应同步进叙事状态"
             )
 
             return "实时账本 + 纯因果图谱 + 多端工具请求 + BM25 回退 + 规划目标 + 同步联动 ok"

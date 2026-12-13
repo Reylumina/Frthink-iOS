@@ -152,30 +152,28 @@ struct EntityPageDetailView: View {
         return Section {
             HStack(spacing: Theme.Spacing.m) {
                 EntityAvatarBadge(kind: page.kind)
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    HStack(spacing: Theme.Spacing.s) {
-                        Text(page.name)
-                            .font(Theme.heading)
-                            .foregroundStyle(.primary)
-                        if !page.enabled {
-                            StatusPill(text: "已停用", tone: .neutral)
-                        } else if page.kind == .lore, page.activationMode == .always {
-                            StatusPill(text: "常驻", tone: .accent)
-                        }
-                    }
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(Theme.labelSmall)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    } else {
-                        Text(NarrativeViewSupport.entityKindLabel(page.kind))
-                            .font(Theme.labelSmall)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                heroHeaderLabels(for: page, subtitle: subtitle)
             }
             .padding(.vertical, Theme.Spacing.xs)
+        }
+    }
+
+    private func heroHeaderLabels(for page: EntityPage, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HStack(spacing: Theme.Spacing.s) {
+                Text(page.name)
+                    .font(Theme.heading)
+                    .foregroundStyle(.primary)
+                if !page.enabled {
+                    StatusPill(text: "已停用", tone: .neutral)
+                } else if page.kind == .lore, page.activationMode == .always {
+                    StatusPill(text: "常驻", tone: .accent)
+                }
+            }
+            Text(subtitle.isEmpty ? NarrativeViewSupport.entityKindLabel(page.kind) : subtitle)
+                .font(Theme.labelSmall)
+                .foregroundStyle(.secondary)
+                .lineLimit(subtitle.isEmpty ? nil : 2)
         }
     }
 
@@ -396,7 +394,10 @@ struct EntityPageDetailView: View {
     }
 
     private func commitPageReplacement(_ updated: EntityPage, summary: String) {
-        let delta = PlotNodeDelta(entityPageReplacements: [updated])
+        let delta = PlotNodeDelta(
+            entityPageReplacements: [updated],
+            allowLockedEntityOverwrite: true
+        )
         do {
             _ = try session.commitNarrativeDelta(
                 delta,

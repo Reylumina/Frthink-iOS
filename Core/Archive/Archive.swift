@@ -1,8 +1,19 @@
 import Foundation
 
-/// JSON 存档：信封 + gzip/base64 载荷，以及导入导出用的数据结构。
+/// JSON 存档：导出为纯明文 JSON（`compression: "none"`），导入同时兼容 Android 原版 `gzip+base64` JSON 备份。
 ///
-/// 外层格式必须和 Android 互认（`ArchiveEnvelope`，`I1\M` / `I1\O`）：
+/// 新版 Trama 导出信封：
+/// ```
+/// {
+///   "format": "trama-project-backup" | "trama-full-backup",
+///   "version": 1,
+///   "compression": "none",
+///   "createdAt": <epoch 毫秒>,
+///   "payload": { ... }
+/// }
+/// ```
+///
+/// 历史 Android 原版信封（只读导入兼容，参见 `docs/spec/03-data-model.md` §9）：
 /// ```
 /// {
 ///   "format": "writing-workspace-backup" | "frthink-full-backup",
@@ -12,14 +23,7 @@ import Foundation
 ///   "payload": "<base64(gzip(utf8(json)))>"
 /// }
 /// ```
-/// gzip 容器由 `Gzip` 自行实现：`Compression` 框架的 `COMPRESSION_ZLIB` 仅
-/// 输出裸 DEFLATE 流（RFC 1951），`NSData.compressed(using: .zlib)` 输出的是 zlib 格式
-/// （RFC 1950），两者均不可直接作为 gzip（RFC 1952）使用。Android 端导入依赖
-/// `GZIPInputStream`、导出依赖 `GZIPOutputStream`，因此头部与尾部必须按 RFC 1952 规范补齐。
-///
-/// 内层载荷为 iOS 本地数据结构：Android 的 `ProjectSnapshot` 为包含 56 个字段的内部
-/// 结构，与 `ProjectPayload` 并非一一对应（参见 spec 03 §5.1），此处针对可对应的数据
-/// 字段进行映射（`ArchivedSnapshot`），跨端兼容仅保证「信封 + gzip + 正文」可完整读回。
+/// `Gzip` 遵循 RFC 1952（而非 Foundation `.zlib` 的 RFC 1950），仅用于解压 Android 原版备份。
 enum Archive {
 
     // MARK: - 常量
@@ -32,12 +36,18 @@ enum Archive {
     static let envelopeVersion = 1
     /// 内层载荷的结构版本。
     static let payloadVersion = 1
-    /// 唯一接受的压缩标记。
+/// 唯一接受的旧版压缩标记（仅用于兼容导入历史备份）。
     static let compressionName = "gzip+base64"
-    /// 书项目存档的 `format`。
-    static let projectFormat = "writing-workspace-backup"
-    /// 全量存档的 `format`。线缆标识，与原版 Android 互通，不要改名。
-    static let fullFormat = "frthink-full-backup"
+    /// 新版明文 JSON 存档的无压缩标记。
+    static let plainCompressionName = "none"
+    /// 新版书项目存档的 `format`。
+    static let projectFormat = "trama-project-backup"
+    /// 历史书项目存档的 `format`（导入兼容）。
+    static let legacyProjectFormat = "writing-workspace-backup"
+    /// 新版全量存档的 `format`。
+    static let fullFormat = "trama-full-backup"
+    /// 历史全量存档的 `format`（导入兼容）。
+    static let legacyFullFormat = "frthink-full-backup"
     /// 导出的文件后缀。
     static let fileExtension = "json"
 
@@ -61,7 +71,32 @@ enum Archive {
 
     // MARK: - 信封
 
-    /// 最外层信封，字段命名严格对齐原版（`I1\M`）。
+    /// 轻量信封头：用于在不提前解析载荷的前提下识别新版明文 JSON 与历史 gzip+base64 备份。
+    struct EnvelopeHeader: Decodable {
+        var format: String
+        var version: Int
+        var compression: String
+        var createdAt: Int64
+    }
+
+    /// 新版明文 JSON 信封：`payload` 直接内联结构化 JSON 对象，便于阅读、检索与排查。
+    struct PlainEnvelope<Payload: Codable>: Codable {
+        var format: String
+        var version: Int
+        var compression: String
+        var createdAt: Int64
+        var payload: Payload
+
+        init(format: String, createdAt: Int64, payload: Payload) {
+            self.format = format
+            self.version = Archive.envelopeVersion
+            self.compression = Archive.plainCompressionName
+            self.createdAt = createdAt
+            self.payload = payload
+        }
+    }
+
+    /// 历史 gzip+base64 信封（仅保留用于兼容导入老备份）。
     struct Envelope: Codable {
         var format: String
         var version: Int
@@ -262,7 +297,7 @@ enum Archive {
             branchRootId = (try? c.decode(String.self, forKey: .branchRootId)) ?? ""
             branchOrder = (try? c.decode(Int.self, forKey: .branchOrder)) ?? 0
             trashedAt = (try? c.decode(Int64.self, forKey: .trashedAt)) ?? 0
-            tramaNarrative = try? c.decodeIfPresent(NarrativeState.self, forKey: .tramaNarrative)
+            tramaNarrative = try c.decodeIfPresent(NarrativeState.self, forKey: .tramaNarrative)
         }
 
         func encode(to encoder: Encoder) throws {
@@ -274,26 +309,8 @@ enum Archive {
             try c.encode(synopsis, forKey: .synopsis)
             try c.encode(snapshot, forKey: .snapshot)
             try c.encode(sourceText, forKey: .sourceText)
-            try c.encode(
-                translations.map(ArchivedTranslationEntry.init),
-                forKey: .translations
-            )
-            // 同时写 iOS 的 body/kind 和 Android 的 content：两端各取所需。
-            try c.encode(
-                universeEntries.map { entry in
-                    ArchivedUniverseEntry(
-                        id: entry.id,
-                        title: entry.title,
-                        body: entry.body,
-                        kind: entry.kind.rawValue,
-                        content: entry.body,
-                        keywords: "",
-                        enabled: entry.enabled,
-                        updatedAt: Archive.iso8601.string(from: entry.updatedAt)
-                    )
-                },
-                forKey: .universeEntries
-            )
+            try c.encode(translations, forKey: .translations)
+            try c.encode(universeEntries, forKey: .universeEntries)
             try c.encode(coverImageBase64, forKey: .coverImageBase64)
             try c.encode(branchRootId, forKey: .branchRootId)
             try c.encode(branchOrder, forKey: .branchOrder)
@@ -303,6 +320,7 @@ enum Archive {
     }
 
 
+    /// Android 存档里的世界书条目（仅用于导入兼容 Android 备份）。
     private struct ArchivedUniverseJSON: Decodable {
         var id: String?
         var title: String?
@@ -312,19 +330,7 @@ enum Archive {
         var dynamic: Bool?
     }
 
-    /// 导出时的共享世界书：iOS 与 Android 字段同时存在。
-    private struct ArchivedUniverseEntry: Encodable {
-        var id: String
-        var title: String
-        var body: String
-        var kind: String
-        var content: String
-        var keywords: String
-        var enabled: Bool
-        var updatedAt: String
-    }
-
-    /// Android 存档里的 `TranslationRecord`（12 字段里只映射 iOS 用得上的）。
+    /// Android 存档里的 `TranslationRecord`（仅用于导入兼容 Android 备份）。
     private struct ArchivedTranslationJSON: Decodable {
         var target: String?
         var sourceHash: String?
@@ -332,38 +338,6 @@ enum Archive {
         var chunkHash: String?
         var text: String?
         var model: String?
-    }
-
-    /// 导出时的译文条目：同时写 iOS 的 `segment`/`payload` 与 Android 的
-    /// `index`/`text`，两端都能直接读回，不会把译文丢在跨端迁移路上。
-    private struct ArchivedTranslationEntry: Encodable {
-        var id: String
-        var owner: String
-        var project: String
-        var target: String
-        var sourceHash: String
-        var segment: Int
-        var payload: String
-        var updatedAt: Date
-        var index: Int
-        var chunkHash: String
-        var text: String
-        var model: String
-
-        init(_ segment: TranslationSegment) {
-            self.id = segment.id
-            self.owner = segment.owner
-            self.project = segment.project
-            self.target = segment.target
-            self.sourceHash = segment.sourceHash
-            self.segment = segment.segment
-            self.payload = segment.payload
-            self.updatedAt = segment.updatedAt
-            self.index = segment.segment
-            self.chunkHash = ContentHash.of(segment.payload)
-            self.text = segment.payload
-            self.model = ""
-        }
     }
 
 

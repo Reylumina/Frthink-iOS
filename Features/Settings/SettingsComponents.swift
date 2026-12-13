@@ -186,10 +186,10 @@ func settingsIsUserCancelled(_ error: Error) -> Bool {
     return cocoa.code == .userCancelled
 }
 
-/// 存档文件的 FileDocument 包装类型，用于系统保存面板。
+/// 存档文件的 FileDocument 包装类型，用于系统保存面板（导出纯明文 JSON）。
 struct ArchiveFileDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.data] }
-    static var writableContentTypes: [UTType] { [.data] }
+    static var readableContentTypes: [UTType] { [.json] }
+    static var writableContentTypes: [UTType] { [.json] }
 
     var data: Data
 

@@ -267,16 +267,42 @@ struct NarrativeState: Codable, Hashable {
         return try storyGraph.replay(to: nodeID ?? storyGraph.headNodeID)
     }
 
-    /// 直接对现状三账本执行确定性单步归约，不向情节因果图写入设定管理节点。
+    /// 对现状三账本执行确定性单步归约，并将已接受的实体合并同步至辅助索引与视角状态。
     @discardableResult
     mutating func applyLedgerDelta(
         _ delta: PlotNodeDelta,
-        sourceNodeID: String = "direct"
+        sourceNodeID: String = "direct",
+        timestamp: Date = Date()
     ) -> NarrativeSnapshot {
         var state = currentState()
-        StateReducer.apply(delta: delta, nodeID: sourceNodeID, to: &state)
+        let acceptedMerges = StateReducer.apply(
+            delta: delta,
+            nodeID: sourceNodeID,
+            timestamp: timestamp,
+            to: &state
+        )
         applyMaterializedState(state)
+        if !acceptedMerges.isEmpty {
+            applyEntityMergesToAuxiliaryState(acceptedMerges)
+        }
         return state
+    }
+
+    private mutating func applyEntityMergesToAuxiliaryState(_ merges: [EntityMergeDirective]) {
+        var anchorChanged = false
+        for merge in merges where merge.sourceID != merge.targetID {
+            if activePOVCharacterID == merge.sourceID {
+                activePOVCharacterID = merge.targetID
+            }
+            for idx in anchorIndex.anchors.indices
+            where anchorIndex.anchors[idx].canonicalEntityID == merge.sourceID {
+                anchorIndex.anchors[idx].canonicalEntityID = merge.targetID
+                anchorChanged = true
+            }
+        }
+        if anchorChanged {
+            anchorIndex.version += 1
+        }
     }
 
     /// 还原此前保存的三账本现状快照（用于撤销正文采纳时无损恢复状态）。
@@ -316,7 +342,8 @@ struct NarrativeState: Codable, Hashable {
         _ = applyBranchScopedState(replayed, preservingGlobalFrom: live)
     }
 
-    /// 安全切换分支节点：保存旧头节点实时快照供回切恢复，按目标节点重放隔离支线三账本，并保留全书设定真源。
+    /// 安全切换分支节点：按目标节点重放隔离支线三账本，并保留全书实体档案与全局规则。
+    /// `storyGraph.checkpoints` 仅缓存纯 `StateReducer` 重放结果，严禁直接写入含全局状态偏移的实时快照。
     @discardableResult
     mutating func checkoutBranch(
         to targetNodeID: String,
@@ -331,17 +358,7 @@ struct NarrativeState: Codable, Hashable {
         }
 
         let liveBeforeCheckout = currentState()
-        if storyGraph.nodes[oldHeadID] != nil {
-            var oldSnapshot = liveBeforeCheckout
-            oldSnapshot.atNodeID = oldHeadID
-            oldSnapshot.pathNodeIDs = (try? storyGraph.lineage(to: oldHeadID).map(\.id)) ?? [oldHeadID]
-            storyGraph.checkpoints[oldHeadID] = ReplayCheckpoint(
-                nodeID: oldHeadID,
-                state: oldSnapshot,
-                createdAt: now
-            )
-            storyGraph.pruneCheckpoints()
-        }
+        storyGraph.pruneCheckpoints()
 
         try storyGraph.checkout(nodeID: targetNodeID)
         let branchState = try storyGraph.replay(to: targetNodeID)

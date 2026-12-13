@@ -1,6 +1,6 @@
 // 回收站页面：恢复为主操作，彻底删除仅通过滑动与二次确认触发以防误触。
 //
-// 彻底删除操作不可逆，通过 `confirmationDialog` 进行二次确认。
+// 彻底删除不可逆，经 `confirmationDialog` 二次确认。
 
 import SwiftUI
 

@@ -234,7 +234,7 @@ struct AuthorDirectiveLedger: Codable, Hashable {
         return true
     }
 
-    /// 拼装权威指令提示词片段，直接陈述约束而不附加弱化指令遵守率的免责措辞。
+    /// 拼装权威指令提示词片段，直接输出强制规则正文。
     func renderedAuthorityBlock(
         volumeID: String? = nil,
         branchID: String? = nil,

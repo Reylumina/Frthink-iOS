@@ -772,12 +772,12 @@ extension SelfCheck {
             session.noteNarrativeStateUpdated(ws)
 
             session.payload.world.styleTemplate = ""
-            session.syncWorldChangesIntoNarrativeState()
+            session.syncCorpusLibrariesIntoNarrativeState([])
             let afterDefaultSync = session.ensureNarrativeState()
             try expect(
                 afterDefaultSync.currentState().entityPages["c_ghost"] == nil
                     && afterDefaultSync.preservedStyle.styleTemplate.isEmpty,
-                "默认世界同步不得复活已删实体，且清空 styleTemplate 时应清空工作区保留模板"
+                "语料同步不得复活已删实体，且清空 styleTemplate 时应清空工作区保留模板"
             )
 
             // 2. 无工具模式下 ReFold 不得泄露 restore_turn，且撤回消息应清理受影响区间的折叠边界与存根。

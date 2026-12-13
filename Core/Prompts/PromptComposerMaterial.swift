@@ -144,7 +144,7 @@ extension PromptComposer {
     ) -> [LLMMessage] {
         // 已有事件可能因输入预算限制被裁剪，但协议契约仍需遵循增量模式（P49/P51）：
         // 当前正文非作品起始段落，模型不应按「初次归纳」重写历史事件。
-        // 调用方未显式传递时依据「是否存在已有事件」进行推断。
+        // 调用方未显式传递时，按是否存在已有事件推断。
         let usesIncremental = incremental ?? !existingEvents.isEmpty
         let taskKey = "task:world-plot-outline:" + shortHash(digest)
 

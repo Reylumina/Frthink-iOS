@@ -11,7 +11,7 @@ final class AnthropicClient: LLMClient {
     private let baseURL: String
     private let apiKey: String
     private let provider: ProviderSetting
-    private let onUsage: (@Sendable (Int) -> Void)?
+    private let onUsage: (@Sendable (LLMUsageRecord) -> Void)?
 
     private var session: URLSession { OpenAICompatibleClient.sharedSession }
 
@@ -19,7 +19,7 @@ final class AnthropicClient: LLMClient {
         baseURL: String,
         apiKey: String,
         provider: ProviderSetting,
-        onUsage: (@Sendable (Int) -> Void)? = nil
+        onUsage: (@Sendable (LLMUsageRecord) -> Void)? = nil
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
@@ -180,9 +180,10 @@ final class AnthropicClient: LLMClient {
             "messages": chatMessages,
             "stream": request.stream,
         ]
+        let systemTokens = systemText.isEmpty ? 0 : TokenEstimator.estimate(systemText)
         if !systemText.isEmpty {
             // Anthropic 默认不自动缓存；system 达到 1024 tokens 门槛时显式挂 ephemeral 断点。
-            if TokenEstimator.estimate(systemText) >= 1024 {
+            if systemTokens >= 1024 {
                 body["system"] = [[
                     "type": "text",
                     "text": systemText,
@@ -204,45 +205,56 @@ final class AnthropicClient: LLMClient {
                 "input_schema": params,
             ]
         }
-        if !mappedTools.isEmpty, TokenEstimator.estimate(systemText) >= 1024 {
+        let toolsTokens = estimateToolsTokens(mappedTools)
+        if !mappedTools.isEmpty, (systemTokens + toolsTokens) >= 1024 {
             mappedTools[mappedTools.count - 1]["cache_control"] = ["type": "ephemeral"]
         }
-        // 第二缓存断点挂在动态尾部工作区之前最后一条稳定的 assistant 历史消息上，
-        // 避免开启工具时落在每轮变化的尾部工作区上导致前缀缓存失效。
-        if chatMessages.count >= 2,
-           let stableBreakpointIdx = chatMessages.dropLast().lastIndex(where: {
-               ($0["role"] as? String) == "assistant" && ($0["content"] as? String) != nil
+        // 第二缓存断点挂在动态尾部工作区之前最后一条稳定的 assistant 历史消息上：
+        // 若尾部存在断流续写对 [user(Tier2), assistant(fragment), user(continueLastFragment)]，
+        // 必须跳过整个尾部三元组，避免把缓存断点错挂在动态 Tier 2 之后导致每轮失效。
+        let stableSearchEnd: Int
+        if chatMessages.count >= 3,
+           (chatMessages[chatMessages.count - 1]["role"] as? String) == "user",
+           (chatMessages[chatMessages.count - 1]["content"] as? String) == PromptLibrary.continueLastFragmentInstruction,
+           (chatMessages[chatMessages.count - 2]["role"] as? String) == "assistant",
+           (chatMessages[chatMessages.count - 3]["role"] as? String) == "user" {
+            stableSearchEnd = chatMessages.count - 3
+        } else {
+            stableSearchEnd = max(0, chatMessages.count - 1)
+        }
+        if stableSearchEnd > 0,
+           let stableBreakpointIdx = chatMessages[..<stableSearchEnd].lastIndex(where: {
+               ($0["role"] as? String) == "assistant"
            }) {
-            let prefixTokens = chatMessages[...stableBreakpointIdx].reduce(0) { sum, msg in
-                sum + TokenEstimator.estimate(msg["content"] as? String ?? "")
+            let historyPrefixTokens = chatMessages[...stableBreakpointIdx].reduce(0) { sum, msg in
+                sum + estimateMessageContentTokens(msg["content"])
             }
-            if prefixTokens >= 1024,
-               let text = chatMessages[stableBreakpointIdx]["content"] as? String {
-                chatMessages[stableBreakpointIdx]["content"] = [[
-                    "type": "text",
-                    "text": text,
-                    "cache_control": ["type": "ephemeral"],
-                ]]
-                body["messages"] = chatMessages
+            let prefixTokens = systemTokens + toolsTokens + historyPrefixTokens
+            if prefixTokens >= 1024 {
+                if let text = chatMessages[stableBreakpointIdx]["content"] as? String {
+                    chatMessages[stableBreakpointIdx]["content"] = [[
+                        "type": "text",
+                        "text": text,
+                        "cache_control": ["type": "ephemeral"],
+                    ]]
+                    body["messages"] = chatMessages
+                } else if var blocks = chatMessages[stableBreakpointIdx]["content"] as? [[String: Any]],
+                          !blocks.isEmpty {
+                    blocks[blocks.count - 1]["cache_control"] = ["type": "ephemeral"]
+                    chatMessages[stableBreakpointIdx]["content"] = blocks
+                    body["messages"] = chatMessages
+                }
             }
         }
         let forcesTool = !mappedTools.isEmpty
             && !(request.toolChoiceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         // Anthropic 不允许在强制 tool_choice 时开启 thinking。
+        // 新版 Messages API 统一采用 Adaptive Thinking + 顶层 output_config.effort。
         let level = forcesTool ? .off : effectiveThinkingLevel(request: request, providerLevel: providerLevel)
-        if level != .off, request.maxTokens > 1024 {
-            let rawBudget: Int
-            switch level {
-            case .off: rawBudget = 0
-            case .low: rawBudget = 2048
-            case .high: rawBudget = 8192
-            case .max: rawBudget = 16384
-            }
-            let budget = min(rawBudget, request.maxTokens - 1)
-            if budget >= 1024 {
-                body["thinking"] = ["type": "enabled", "budget_tokens": budget]
-            }
+        if level != .off {
+            body["thinking"] = ["type": "adaptive"]
+            body["output_config"] = ["effort": level.rawValue]
         }
         // anthropic-version 2026-10-21 起移除 temperature / top_p / top_k，不再发送。
 
@@ -260,6 +272,43 @@ final class AnthropicClient: LLMClient {
         }
 
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
+    }
+
+    private static func estimateToolsTokens(_ mappedTools: [[String: Any]]) -> Int {
+        guard !mappedTools.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: mappedTools, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return 0
+        }
+        return TokenEstimator.estimate(json)
+    }
+
+    private static func estimateMessageContentTokens(_ content: Any?) -> Int {
+        if let text = content as? String {
+            return text.isEmpty ? 0 : TokenEstimator.estimate(text)
+        }
+        if let blocks = content as? [[String: Any]] {
+            return blocks.reduce(0) { sum, block in
+                var blockTokens = 0
+                if let text = block["text"] as? String, !text.isEmpty {
+                    blockTokens += TokenEstimator.estimate(text)
+                }
+                if let toolResult = block["content"] as? String, !toolResult.isEmpty {
+                    blockTokens += TokenEstimator.estimate(toolResult)
+                }
+                if let name = block["name"] as? String, !name.isEmpty {
+                    blockTokens += TokenEstimator.estimate(name)
+                }
+                if let input = block["input"],
+                   JSONSerialization.isValidJSONObject(input),
+                   let data = try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys]),
+                   let json = String(data: data, encoding: .utf8) {
+                    blockTokens += TokenEstimator.estimate(json)
+                }
+                return sum + blockTokens
+            }
+        }
+        return 0
     }
 
     private static func effectiveThinkingLevel(
@@ -338,18 +387,19 @@ final class AnthropicClient: LLMClient {
                     cachedTokens: cachedReadTokens
                 )
             }
-            let tokens = LLMTokenUsage.resolveTotal(
+            let record = LLMTokenUsage.resolveRecord(
                 reportedPrompt: inputTokens,
                 reportedCompletion: outputTokens,
                 reportedTotal: nil,
+                reportedCached: cachedReadTokens,
                 request: request,
                 outputText: accumulatedOutput,
                 reasoningText: accumulatedReasoning,
                 toolCalls: emittedToolCalls,
                 emittedAnything: emittedAnything || inputTokens > 0 || outputTokens > 0
             )
-            if tokens > 0 {
-                onUsage?(tokens)
+            if record.totalTokens > 0 {
+                onUsage?(record)
             }
         }
         var rawLog: [String] = []
@@ -368,6 +418,10 @@ final class AnthropicClient: LLMClient {
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst("data:".count).trimmingCharacters(in: .whitespaces)
             if payload.isEmpty { continue }
+            if payload == "[DONE]" {
+                sawStop = true
+                break
+            }
             guard let data = payload.data(using: .utf8),
                   let event = autoreleasepool(invoking: { try? decoder.decode(StreamEvent.self, from: data) }) else {
                 undecodableLines += 1
@@ -407,18 +461,13 @@ final class AnthropicClient: LLMClient {
                     continuation.yield(.reasoning(thinking))
                 }
                 if let text = event.delta?.text, !text.isEmpty {
-                    emittedAnything = true
-                    for splitEvent in splitter.push(text) {
-                        switch splitEvent {
-                        case .delta(let delta):
-                            accumulatedOutput += delta
-                        case .reasoning(let delta):
-                            accumulatedReasoning += delta
-                        case .toolCalls, .finished:
-                            break
-                        }
-                        continuation.yield(splitEvent)
-                    }
+                    LLMHTTPTransport.emitSplitEvents(
+                        splitter.push(text),
+                        output: &accumulatedOutput,
+                        reasoning: &accumulatedReasoning,
+                        emitted: &emittedAnything,
+                        continuation: continuation
+                    )
                 }
                 if let partial = event.delta?.partial_json, !partial.isEmpty {
                     let idx = event.index ?? 0
@@ -587,10 +636,12 @@ final class AnthropicClient: LLMClient {
             || !toolCalls.isEmpty
             || promptTokens > 0
             || completionTokens > 0
-        let tokens = LLMTokenUsage.resolveTotal(
+        let cachedReadTokens = u?.cache_read_input_tokens ?? 0
+        let record = LLMTokenUsage.resolveRecord(
             reportedPrompt: promptTokens,
             reportedCompletion: completionTokens,
             reportedTotal: nil,
+            reportedCached: cachedReadTokens,
             request: req,
             outputText: outputText,
             reasoningText: reasoningText,
@@ -601,11 +652,11 @@ final class AnthropicClient: LLMClient {
             LLMTokenUsage.recordCacheObservation(
                 provider: provider.kind.rawValue,
                 promptTokens: promptTokens,
-                cachedTokens: u?.cache_read_input_tokens ?? 0
+                cachedTokens: cachedReadTokens
             )
         }
-        if tokens > 0 {
-            onUsage?(tokens)
+        if record.totalTokens > 0 {
+            onUsage?(record)
         }
         return decoded
     }

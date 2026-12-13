@@ -307,41 +307,18 @@ enum ManuscriptIndex {
                         ))
                     }
                 } else {
-                    for (localIdx, window) in page.windows.enumerated() {
-                        let globalWindowStart = page.utf16Start + window.utf16Start
-                        let globalWindowEnd = globalWindowStart + window.utf16Length
-                        if minUTF16Offset > 0, globalWindowStart < minUTF16Offset { continue }
-                        if let limit = effectiveLimit, globalWindowEnd > limit { continue }
-                        let globalIndex = totalDocCount
-                        totalDocCount += 1
-                        let bodyTokens = page.windowBodyTokens[localIdx]
-                        let entityTokens = page.windowEntityTokens[localIdx]
-                        totalBodyTokens += bodyTokens.count
-                        totalEntityTokens += entityTokens.count
-                        if !entityTokens.isEmpty { nonEmptyEntityDocs += 1 }
-
-                        var windowHit = false
-                        var seen = Set<String>()
-                        for token in bodyTokens where queryTokenSet.contains(token) {
-                            seen.insert(token)
-                            windowHit = true
-                        }
-                        for token in entityTokens where queryTokenSet.contains(token) {
-                            seen.insert(token)
-                            windowHit = true
-                        }
-                        if windowHit {
-                            for token in seen {
-                                globalDF[token, default: 0] += 1
-                            }
-                            matchedCandidates.append((
-                                globalIndex: globalIndex,
-                                text: window.text,
-                                bodyTokens: bodyTokens,
-                                entityTokens: entityTokens
-                            ))
-                        }
-                    }
+                    collectPartialPageCandidates(
+                        page: page,
+                        minUTF16Offset: minUTF16Offset,
+                        effectiveLimit: effectiveLimit,
+                        queryTokenSet: queryTokenSet,
+                        totalDocCount: &totalDocCount,
+                        totalBodyTokens: &totalBodyTokens,
+                        totalEntityTokens: &totalEntityTokens,
+                        nonEmptyEntityDocs: &nonEmptyEntityDocs,
+                        globalDF: &globalDF,
+                        matchedCandidates: &matchedCandidates
+                    )
                 }
             }
 
@@ -349,49 +326,21 @@ enum ManuscriptIndex {
             let docCount = Double(totalDocCount)
             let avgBodyLen = max(1.0, Double(totalBodyTokens) / docCount)
             let avgEntityLen = max(1.0, Double(totalEntityTokens) / Double(max(1, nonEmptyEntityDocs)))
-            let k1 = 1.5
             let entitySpec = ManuscriptIndex.windowFieldSpecs[0]
             let bodySpec = ManuscriptIndex.windowFieldSpecs[1]
 
-            var scored: [Excerpt] = []
-            for item in matchedCandidates {
-                var bodyTF: [String: Int] = [:]
-                for t in item.bodyTokens where queryTokenSet.contains(t) {
-                    bodyTF[t, default: 0] += 1
-                }
-                var entityTF: [String: Int] = [:]
-                for t in item.entityTokens where queryTokenSet.contains(t) {
-                    entityTF[t, default: 0] += 1
-                }
-                guard !bodyTF.isEmpty || !entityTF.isEmpty else { continue }
-
-                let bodyNorm = max(0.1, (1.0 - bodySpec.b) + bodySpec.b * (Double(item.bodyTokens.count) / avgBodyLen))
-                let entityNorm = max(0.1, (1.0 - entitySpec.b) + entitySpec.b * (Double(item.entityTokens.count) / avgEntityLen))
-
-                var score = 0.0
-                for q in weightedQuery {
-                    let df = Double(globalDF[q.token, default: 0])
-                    guard df > 0 else { continue }
-                    var pseudoTF = 0.0
-                    if let ef = entityTF[q.token], ef > 0 {
-                        pseudoTF += entitySpec.weight * (Double(ef) / entityNorm)
-                    }
-                    if let bf = bodyTF[q.token], bf > 0 {
-                        pseudoTF += bodySpec.weight * (Double(bf) / bodyNorm)
-                    }
-                    guard pseudoTF > 0 else { continue }
-
-                    let idf = log((docCount - df + 0.5) / (df + 0.5) + 1.0)
-                    let saturated = (pseudoTF * (k1 + 1.0)) / (pseudoTF + k1)
-                    score += q.weight * idf * saturated
-                }
-
-                if score >= 0.35 {
-                    if totalDocCount > 1 {
-                        score += 0.05 * (Double(item.globalIndex) / Double(totalDocCount - 1))
-                    }
-                    scored.append(Excerpt(index: item.globalIndex, text: item.text, score: score))
-                }
+            let scored: [Excerpt] = matchedCandidates.compactMap { item in
+                scoreCandidateWindow(
+                    item: item,
+                    queryTokenSet: queryTokenSet,
+                    weightedQuery: weightedQuery,
+                    globalDF: globalDF,
+                    totalDocCount: totalDocCount,
+                    avgBodyLen: avgBodyLen,
+                    avgEntityLen: avgEntityLen,
+                    entitySpec: entitySpec,
+                    bodySpec: bodySpec
+                )
             }
 
             return ManuscriptIndex.selectExcerptsWithNMS(
@@ -399,6 +348,96 @@ enum ManuscriptIndex {
                 maxResults: maxResults,
                 maxTokens: maxTokens
             )
+        }
+
+        private static let bm25K1 = 1.5
+        private static let minScoreThreshold = 0.35
+        private static let recencyBiasWeight = 0.05
+
+        private func collectPartialPageCandidates(
+            page: CachedPage,
+            minUTF16Offset: Int,
+            effectiveLimit: Int?,
+            queryTokenSet: Set<String>,
+            totalDocCount: inout Int,
+            totalBodyTokens: inout Int,
+            totalEntityTokens: inout Int,
+            nonEmptyEntityDocs: inout Int,
+            globalDF: inout [String: Int],
+            matchedCandidates: inout [(globalIndex: Int, text: String, bodyTokens: [String], entityTokens: [String])]
+        ) {
+            for (localIdx, window) in page.windows.enumerated() {
+                let globalWindowStart = page.utf16Start + window.utf16Start
+                let globalWindowEnd = globalWindowStart + window.utf16Length
+                if minUTF16Offset > 0, globalWindowStart < minUTF16Offset { continue }
+                if let limit = effectiveLimit, globalWindowEnd > limit { continue }
+
+                let globalIndex = totalDocCount
+                totalDocCount += 1
+                let bodyTokens = page.windowBodyTokens[localIdx]
+                let entityTokens = page.windowEntityTokens[localIdx]
+                totalBodyTokens += bodyTokens.count
+                totalEntityTokens += entityTokens.count
+                if !entityTokens.isEmpty { nonEmptyEntityDocs += 1 }
+
+                let matchedTokens = Set(bodyTokens.filter { queryTokenSet.contains($0) })
+                    .union(entityTokens.filter { queryTokenSet.contains($0) })
+                guard !matchedTokens.isEmpty else { continue }
+                for token in matchedTokens {
+                    globalDF[token, default: 0] += 1
+                }
+                matchedCandidates.append((
+                    globalIndex: globalIndex,
+                    text: window.text,
+                    bodyTokens: bodyTokens,
+                    entityTokens: entityTokens
+                ))
+            }
+        }
+
+        private func scoreCandidateWindow(
+            item: (globalIndex: Int, text: String, bodyTokens: [String], entityTokens: [String]),
+            queryTokenSet: Set<String>,
+            weightedQuery: [BM25FEngine.QueryTerm],
+            globalDF: [String: Int],
+            totalDocCount: Int,
+            avgBodyLen: Double,
+            avgEntityLen: Double,
+            entitySpec: BM25FEngine.FieldSpec,
+            bodySpec: BM25FEngine.FieldSpec
+        ) -> Excerpt? {
+            var bodyTF: [String: Int] = [:]
+            for t in item.bodyTokens where queryTokenSet.contains(t) { bodyTF[t, default: 0] += 1 }
+            var entityTF: [String: Int] = [:]
+            for t in item.entityTokens where queryTokenSet.contains(t) { entityTF[t, default: 0] += 1 }
+            guard !bodyTF.isEmpty || !entityTF.isEmpty else { return nil }
+
+            let docCount = Double(totalDocCount)
+            let bodyNorm = max(0.1, (1.0 - bodySpec.b) + bodySpec.b * (Double(item.bodyTokens.count) / avgBodyLen))
+            let entityNorm = max(0.1, (1.0 - entitySpec.b) + entitySpec.b * (Double(item.entityTokens.count) / avgEntityLen))
+
+            var score = 0.0
+            for q in weightedQuery {
+                let df = Double(globalDF[q.token, default: 0])
+                guard df > 0 else { continue }
+                var pseudoTF = 0.0
+                if let ef = entityTF[q.token], ef > 0 {
+                    pseudoTF += entitySpec.weight * (Double(ef) / entityNorm)
+                }
+                if let bf = bodyTF[q.token], bf > 0 {
+                    pseudoTF += bodySpec.weight * (Double(bf) / bodyNorm)
+                }
+                guard pseudoTF > 0 else { continue }
+                let idf = log((docCount - df + 0.5) / (df + 0.5) + 1.0)
+                let saturated = (pseudoTF * (Self.bm25K1 + 1.0)) / (pseudoTF + Self.bm25K1)
+                score += q.weight * idf * saturated
+            }
+
+            guard score >= Self.minScoreThreshold else { return nil }
+            if totalDocCount > 1 {
+                score += Self.recencyBiasWeight * (Double(item.globalIndex) / Double(totalDocCount - 1))
+            }
+            return Excerpt(index: item.globalIndex, text: item.text, score: score)
         }
     }
 
@@ -591,345 +630,6 @@ enum ManuscriptIndex {
         ).matches
     }
 
-    /// 详细正文检索：保留全量命中计数、显式正则错误、实体别名展开、多词共现、时间分桶均衡取样与页段分布统计。
-    static func grepManuscriptDetailed(
-        pages: [String],
-        pattern: String,
-        contextLines: Int = 1,
-        regex: Bool = false,
-        causalLimit: Int? = nil,
-        maxMatches: Int = 12,
-        aliasGroups: [[String]] = []
-    ) -> GrepSearchResult {
-        let query = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, maxMatches > 0 else {
-            return GrepSearchResult(matches: [], totalMatchCount: 0, regexError: nil)
-        }
-
-        let compiledRegex: NSRegularExpression?
-        if regex {
-            do {
-                compiledRegex = try NSRegularExpression(pattern: query)
-            } catch {
-                return GrepSearchResult(
-                    matches: [],
-                    totalMatchCount: 0,
-                    regexError: error.localizedDescription
-                )
-            }
-        } else {
-            compiledRegex = nil
-        }
-
-        // 非正则模式支持空格分隔多词共现（最多 4 组），并对命中 aliasGroups 的词自动展开同组全部别名。
-        let literalGroups: [[String]] = {
-            guard compiledRegex == nil else { return [] }
-            let normalizedAliasGroups: [[String]] = aliasGroups.compactMap { group in
-                let cleaned = group
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                return cleaned.count >= 2 ? cleaned : nil
-            }
-            var aliasLookup: [String: [String]] = [:]
-            for group in normalizedAliasGroups {
-                for term in group {
-                    let key = term.lowercased()
-                    var merged = aliasLookup[key] ?? []
-                    for candidate in group where !merged.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
-                        merged.append(candidate)
-                    }
-                    aliasLookup[key] = merged
-                }
-            }
-            let rawTokens = query
-                .components(separatedBy: .whitespacesAndNewlines)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            let queryTerms = rawTokens.count > 1 ? Array(rawTokens.prefix(4)) : [query]
-            return queryTerms.map { term in
-                if let expanded = aliasLookup[term.lowercased()], !expanded.isEmpty {
-                    return expanded
-                }
-                return [term]
-            }
-        }()
-
-        var allCandidates: [GrepMatch] = []
-        var pageHitCounts: [Int: Int] = [:]
-        var totalMatchCount = 0
-        var pageStartUTF16 = 0
-        let safeContext = max(0, contextLines)
-
-        for (pageIdx, rawPage) in pages.enumerated() {
-            let rawLength = (rawPage as NSString).length
-            defer {
-                pageStartUTF16 += rawLength
-            }
-
-            if let limit = causalLimit, pageStartUTF16 >= limit {
-                break
-            }
-
-            let visiblePage: String
-            if let limit = causalLimit, pageStartUTF16 + rawLength > limit {
-                let rawNS = rawPage as NSString
-                let rawCutoff = max(0, min(limit - pageStartUTF16, rawNS.length))
-                let safeCutoff = rawCutoff < rawNS.length
-                    ? rawNS.rangeOfComposedCharacterSequence(at: rawCutoff).location
-                    : rawCutoff
-                visiblePage = rawNS.substring(to: safeCutoff)
-            } else {
-                visiblePage = rawPage
-            }
-
-            guard !visiblePage.isEmpty else { continue }
-            let lines = splitLinesWithUTF16Offsets(visiblePage)
-            var pageKeptHead: [GrepMatch] = []
-            var pageKeptLast: GrepMatch?
-
-            for (lineArrayIdx, lineInfo) in lines.enumerated() {
-                let nsLine = lineInfo.text as NSString
-                var matchRange = NSRange(location: NSNotFound, length: 0)
-
-                if let compiledRegex {
-                    if let first = compiledRegex.firstMatch(
-                        in: lineInfo.text,
-                        range: NSRange(location: 0, length: nsLine.length)
-                    ) {
-                        matchRange = first.range
-                    }
-                } else {
-                    var earliestMatch = NSRange(location: NSNotFound, length: 0)
-                    var allGroupsHit = true
-                    for group in literalGroups {
-                        var groupMatch = NSRange(location: NSNotFound, length: 0)
-                        for candidate in group {
-                            let found = nsLine.range(of: candidate, options: [.caseInsensitive])
-                            if found.location != NSNotFound {
-                                groupMatch = found
-                                break
-                            }
-                        }
-                        if groupMatch.location == NSNotFound {
-                            allGroupsHit = false
-                            break
-                        }
-                        if earliestMatch.location == NSNotFound || groupMatch.location < earliestMatch.location {
-                            earliestMatch = groupMatch
-                        }
-                    }
-                    if allGroupsHit {
-                        matchRange = earliestMatch
-                    }
-                }
-
-                guard matchRange.location != NSNotFound else { continue }
-                totalMatchCount += 1
-                pageHitCounts[pageIdx, default: 0] += 1
-
-                let buildMatch = { () -> GrepMatch in
-                    let matchedText = nsLine.substring(with: matchRange)
-                    let ctxStart = max(0, lineArrayIdx - safeContext)
-                    let ctxEnd = min(lines.count - 1, lineArrayIdx + safeContext)
-                    let renderedLines = (ctxStart...ctxEnd).map { idx -> String in
-                        let lineText = lines[idx].text
-                        if idx == lineArrayIdx {
-                            return clippedLineAroundMatch(lineText, matchRange: matchRange, maxLength: 220)
-                        }
-                        if lineText.count > 90 {
-                            return idx < lineArrayIdx
-                                ? "…" + String(lineText.suffix(80))
-                                : String(lineText.prefix(80)) + "…"
-                        }
-                        return lineText
-                    }
-                    let contextSnippet = renderedLines.joined(separator: "\n")
-                    return GrepMatch(
-                        pageIndex: pageIdx,
-                        lineNumber: lineArrayIdx + 1,
-                        utf16Start: pageStartUTF16 + lineInfo.utf16Start + matchRange.location,
-                        utf16Length: matchRange.length,
-                        matchedText: matchedText,
-                        contextSnippet: contextSnippet
-                    )
-                }
-
-                // 少页模式提高单页候选上限，确保时间分桶抽样能覆盖中段命中；多页模式保持低内存上限。
-                let perPageCap = pages.count <= 2 ? max(maxMatches * 4, 32) : max(2, min(4, maxMatches))
-                if pageKeptHead.count < perPageCap {
-                    pageKeptHead.append(buildMatch())
-                } else {
-                    pageKeptLast = buildMatch()
-                }
-            }
-
-            allCandidates.append(contentsOf: pageKeptHead)
-            if let last = pageKeptLast {
-                allCandidates.append(last)
-            }
-        }
-
-        let sampledMatches: [GrepMatch]
-        if allCandidates.count <= maxMatches {
-            sampledMatches = allCandidates
-        } else {
-            sampledMatches = sampleTimeBucketMatches(from: allCandidates, limit: maxMatches)
-        }
-
-        let distributionSummary = formatPageDistributionSummary(
-            pageHitCounts: pageHitCounts,
-            totalPageCount: pages.count
-        )
-
-        return GrepSearchResult(
-            matches: sampledMatches,
-            totalMatchCount: totalMatchCount,
-            regexError: nil,
-            pageDistributionSummary: distributionSummary
-        )
-    }
-
-    /// 按文本位置将候选命中均分为多个时间桶并轮询抽样，确保早、中、后期均保留代表性结果。
-    private static func sampleTimeBucketMatches(
-        from candidates: [GrepMatch],
-        limit: Int
-    ) -> [GrepMatch] {
-        guard candidates.count > limit, limit > 0 else { return Array(candidates.prefix(limit)) }
-        guard let minOffset = candidates.first?.utf16Start,
-              let maxOffset = candidates.last?.utf16Start,
-              maxOffset > minOffset else {
-            return Array(candidates.prefix(limit))
-        }
-
-        let bucketCount = min(limit, max(3, min(5, limit)))
-        let span = Double(maxOffset - minOffset + 1)
-        var buckets: [[GrepMatch]] = Array(repeating: [], count: bucketCount)
-        for item in candidates {
-            let ratio = Double(item.utf16Start - minOffset) / span
-            let idx = min(bucketCount - 1, max(0, Int(ratio * Double(bucketCount))))
-            buckets[idx].append(item)
-        }
-
-        var picked: [GrepMatch] = []
-        var round = 0
-        while picked.count < limit {
-            var addedThisRound = false
-            for bIdx in 0..<bucketCount {
-                guard round < buckets[bIdx].count else { continue }
-                picked.append(buckets[bIdx][round])
-                addedThisRound = true
-                if picked.count >= limit { break }
-            }
-            if !addedThisRound { break }
-            round += 1
-        }
-        return picked.sorted { $0.utf16Start < $1.utf16Start }
-    }
-
-    private static func formatPageDistributionSummary(
-        pageHitCounts: [Int: Int],
-        totalPageCount: Int
-    ) -> String {
-        guard !pageHitCounts.isEmpty, totalPageCount > 1 else { return "" }
-        let sortedPages = pageHitCounts.keys.sorted()
-        guard let firstPage = sortedPages.first, let lastPage = sortedPages.last else { return "" }
-        let span = lastPage - firstPage + 1
-        if span <= 4 {
-            return sortedPages
-                .map { "第\($0 + 1)页(\(pageHitCounts[$0] ?? 0))" }
-                .joined(separator: "｜")
-        }
-        let segmentCount = min(4, span)
-        var parts: [String] = []
-        for seg in 0..<segmentCount {
-            let segStart = firstPage + (seg * span) / segmentCount
-            let segEnd = seg == segmentCount - 1
-                ? lastPage
-                : max(segStart, firstPage + ((seg + 1) * span) / segmentCount - 1)
-            let count = (segStart...segEnd).reduce(0) { $0 + (pageHitCounts[$1] ?? 0) }
-            guard count > 0 else { continue }
-            if segStart == segEnd {
-                parts.append("第\(segStart + 1)页(\(count))")
-            } else {
-                parts.append("第\(segStart + 1)–\(segEnd + 1)页(\(count))")
-            }
-        }
-        return parts.joined(separator: "｜")
-    }
-
-    private static func clippedLineAroundMatch(
-        _ line: String,
-        matchRange: NSRange,
-        maxLength: Int
-    ) -> String {
-        let nsLine = line as NSString
-        guard nsLine.length > maxLength,
-              matchRange.location != NSNotFound,
-              matchRange.location < nsLine.length else {
-            return line
-        }
-        let sideContext = max(20, (maxLength - matchRange.length) / 2)
-        var start = max(0, matchRange.location - sideContext)
-        if start > 0 && start < nsLine.length {
-            let ch = nsLine.character(at: start)
-            if ch >= 0xDC00 && ch <= 0xDFFF { start -= 1 }
-        }
-        var end = min(nsLine.length, matchRange.location + matchRange.length + sideContext)
-        if end > start && end < nsLine.length {
-            let ch = nsLine.character(at: end - 1)
-            if ch >= 0xD800 && ch <= 0xDBFF { end -= 1 }
-        }
-        let slice = nsLine.substring(with: NSRange(location: start, length: max(0, end - start)))
-        let prefix = start > 0 ? "…" : ""
-        let suffix = end < nsLine.length ? "…" : ""
-        return prefix + slice + suffix
-    }
-
-    static func grepManuscript(
-        fullManuscript: String,
-        pattern: String,
-        contextLines: Int = 1,
-        regex: Bool = false,
-        causalLimit: Int? = nil,
-        maxMatches: Int = 12
-    ) -> [GrepMatch] {
-        grepManuscript(
-            pages: [fullManuscript],
-            pattern: pattern,
-            contextLines: contextLines,
-            regex: regex,
-            causalLimit: causalLimit,
-            maxMatches: maxMatches
-        )
-    }
-
-    private static func splitLinesWithUTF16Offsets(
-        _ text: String
-    ) -> [(text: String, utf16Start: Int)] {
-        let nsText = text as NSString
-        guard nsText.length > 0 else { return [] }
-        var lines: [(text: String, utf16Start: Int)] = []
-        var lineStart = 0
-        var idx = 0
-
-        while idx < nsText.length {
-            if nsText.character(at: idx) == 0x000A {
-                let len = idx - lineStart
-                let line = nsText.substring(with: NSRange(location: lineStart, length: len))
-                lines.append((text: line, utf16Start: lineStart))
-                lineStart = idx + 1
-            }
-            idx += 1
-        }
-        if lineStart <= nsText.length {
-            let len = nsText.length - lineStart
-            if len > 0 || lines.isEmpty {
-                let line = nsText.substring(with: NSRange(location: lineStart, length: len))
-                lines.append((text: line, utf16Start: lineStart))
-            }
-        }
-        return lines
-    }
 
     // MARK: - 内部切分与分词
 

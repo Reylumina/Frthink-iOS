@@ -386,9 +386,7 @@ private struct StyleTemplateEditorPage: View {
         guard draft != baseline else { return }
         session.payload.world.styleTemplate = draft
         baseline = draft
-        session.syncWorldChangesIntoNarrativeState(
-            settingsCorpusLibraries: store.settings.corpusLibraries
-        )
+        session.syncCorpusLibrariesIntoNarrativeState(store.settings.corpusLibraries)
         session.scheduleSave()
     }
 }

@@ -333,7 +333,7 @@ struct WorldPane: View {
             presentedRawResponse = RawResponsePayload(text: raw)
         } label: {
             HStack(spacing: Theme.Spacing.s) {
-                Text("查看上一次原始响应")
+                Text("查看上次原始响应")
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
@@ -495,13 +495,6 @@ struct WorldPane: View {
                 session: self.session,
                 store: self.store
             )
-            let added = NarrativeViewSupport.syncLongTermRulesToDirectives(
-                session: self.session,
-                store: self.store
-            )
-            if added > 0 {
-                return "已归纳并添加 \(added) 条写作规则。"
-            }
             return outcome.updated ? "写作规则已同步。" : "未发现新的写作规则。"
         }
     }

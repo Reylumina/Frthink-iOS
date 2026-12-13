@@ -3,7 +3,18 @@ import UIKit
 
 @main
 struct TramaApp: App {
-    @State private var store = AppStore()
+    @State private var store: AppStore = {
+        #if DEBUG
+        let mockStream = LaunchArguments.mockStream
+        #else
+        let mockStream = false
+        #endif
+        let appStore = AppStore(installMockProvider: mockStream)
+        appStore.onCancelProjectSync = { projectID in
+            CommitCoordinator.cancelPendingSync(projectID: projectID)
+        }
+        return appStore
+    }()
 
     var body: some Scene {
         WindowGroup {

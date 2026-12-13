@@ -1,21 +1,17 @@
 import SwiftUI
 
-/// 根容器：五个一级 Tab，共享「当前书稿」这一个选择。
+/// 根容器：五个一级 Tab，共享「当前书稿」选择。
 ///
-/// 原版把书架做成一层的弹层（`projectPickerVisible`），而不是根页面——
-/// 所以这里也把 `LibraryView` 当 sheet 用，Tab 上只显示当前书稿和切换入口。
+/// 书架作为弹层（`LibraryView` sheet）呈现，Tab 栏仅展示当前书稿标题与切换入口。
 struct RootView: View {
-    /// 上次打开的书。冷启动直接回到它，不再先给一屏「请选择书稿」。
-    /// 当前书稿 id 的 AppStorage 键。创作页离开时要靠它判断「是不是换了书」。
+    /// 上次打开的书。冷启动直接回到上次书稿。
     static let activeProjectKey = "root.activeProjectID"
 
     static var launchDestination: AppDestination {
         AppDestination(rawValue: LaunchArguments.initialTab ?? "") ?? .compose
     }
 
-    /// 启动时先按上次打开的书落位；演示数据要另选主书，留给 onAppear。
     static var launchProjectID: String? {
-        guard !DemoSeed.isRequested else { return nil }
         let id = UserDefaults.standard.string(forKey: activeProjectKey) ?? ""
         return id.isEmpty ? nil : id
     }
@@ -29,6 +25,7 @@ struct RootView: View {
     @State private var session: ProjectSession?
     @State private var libraryVisible = false
     @State private var translationVisible = false
+    @State private var resetNarrativeAlertVisible = false
 
     /// 书稿已选中但会话尚未解码完成。此时不显示空状态，避免切换书稿时产生界面闪烁。
     private var openingBook: Bool {
@@ -88,32 +85,18 @@ struct RootView: View {
         }
         .minimizeTabBarOnScroll()
         .onAppear {
-            // 截图流水线传入 -seedDemo 参数以填充演示数据，避免呈现空状态。
-            if DemoSeed.isRequested {
-                DemoSeed.seedIfNeeded(store: store)
-                if activeProjectID == nil {
-                    // 演示数据里还有分支和回收站项目，按更新时间排序时不一定是正文那本；
-                    // 截图统一落到主书，保证写作/阅读/世界各页都有内容。
-                    activeProjectID = store.projects
-                        .first(where: { $0.title == DemoSeed.primaryTitle && !$0.isTrashed })?
-                        .id
-                        ?? store.activeProjects.first?.id
-                }
-                #if DEBUG
-                // 书架截图：直接打开书稿选择器（可再带 -openTrash 进回收站）。
-                if LaunchArguments.opensLibrary {
-                    libraryVisible = true
-                }
-                #endif
-                return
-            }
-            // 没有上次记录（首次安装）或那本书已被删除：落到最近编辑的一本。
             if activeProjectID == nil {
                 activeProjectID = store.activeProjects.first?.id
             }
+            #if DEBUG
+            if LaunchArguments.opensLibrary {
+                libraryVisible = true
+            }
+            #endif
         }
         .task(id: activeProjectID) {
             guard let project = activeProject else {
+                store.activeProjectID = nil
                 session = nil
                 // 没有当前书稿时清除该键：创作页依赖此键判断书稿切换，
                 // 保留旧 id 会导致原面板误判为同一书稿而未能停止后台任务。
@@ -125,6 +108,7 @@ struct RootView: View {
                 }
                 return
             }
+            store.activeProjectID = project.id
             UserDefaults.standard.set(project.id, forKey: Self.activeProjectKey)
             if let cached = store.cachedSession(for: project.id) {
                 session = cached
@@ -138,6 +122,7 @@ struct RootView: View {
             await store.trimSessionCache(keeping: [project.id])
         }
         .onChange(of: activeProjectID) { oldValue, newValue in
+            store.activeProjectID = activeProject?.id
             // 切换书稿：必须终止旧书稿正在执行的世界任务，防止其向已驱逐的会话写盘。
             if let oldValue, oldValue != newValue {
                 store.cancelWorldTask(for: oldValue)
@@ -146,15 +131,15 @@ struct RootView: View {
         .onChange(of: activeProject?.id) { _, newValue in
             // 当前书被移进回收站/彻底删除时，task(id:) 不会因为同一 id 重跑。
             guard newValue == nil, activeProjectID != nil else { return }
+            store.activeProjectID = nil
             session = nil
             activeProjectID = store.activeProjects.first?.id
         }
         .preferredColorScheme(store.settings.theme.colorScheme)
         .onChange(of: scenePhase) { _, phase in
-            // 应用进入非活跃状态（切换后台、下拉控制中心、来电等）时，先将挂起的编辑内容写盘，
-            // 并向系统申请后台执行时间，避免写盘过程中被挂起。
-            if phase != .active {
-                Task { await store.flushDirtySessionsInBackground() }
+            // 应用进入后台时立即同步向系统申请后台执行时间，再将挂起的编辑内容落盘。
+            if phase == .background {
+                store.beginBackgroundFlush()
             }
         }
         // 「界面动画帧率」设置：关闭后该事务中的所有动画均不执行，
@@ -197,6 +182,16 @@ struct RootView: View {
                     .glassStack()
             }
         }
+        .alert("重建叙事状态？", isPresented: $resetNarrativeAlertVisible) {
+            Button("取消", role: .cancel) {}
+            Button("重建", role: .destructive) {
+                session?.resetCorruptedNarrativeState(
+                    settingsCorpusLibraries: store.settings.corpusLibraries
+                )
+            }
+        } message: {
+            Text("将丢弃损坏的叙事文件并从当前书稿的世界书重新构建叙事状态。正文与对话记录不受影响。")
+        }
         // 「正在打开书稿…」只留各 Tab 里的占位（openingPlaceholder），不在此处另加全屏浮层。
         .themeAnimation(Theme.motionLayout, value: store.toast)
     }
@@ -211,6 +206,9 @@ struct RootView: View {
     ) -> some View {
         NavigationStack {
             content()
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    narrativeCorruptionBanner
+                }
                 .pageBackground()
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -225,9 +223,43 @@ struct RootView: View {
     ) -> some View {
         NavigationStack {
             content()
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    narrativeCorruptionBanner
+                }
                 .pageBackground()
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    @ViewBuilder
+    private var narrativeCorruptionBanner: some View {
+        if let session, session.isNarrativeCorrupted {
+            HStack(alignment: .center, spacing: Theme.Spacing.s) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(Theme.labelSmall)
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text("叙事数据损坏，当前修改不会自动保存")
+                        .font(Theme.labelSmall.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("请从备份恢复，或重建叙事状态以恢复保存。")
+                        .font(Theme.metadata)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("重建") {
+                    resetNarrativeAlertVisible = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, Theme.Spacing.m)
+            .padding(.vertical, Theme.Spacing.s)
+            .background(.regularMaterial)
+            .overlay(alignment: .bottom) {
+                Divider()
+            }
         }
     }
 

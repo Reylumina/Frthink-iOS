@@ -112,7 +112,7 @@ struct AppTextArea: View {
     }
 }
 
-/// 密码/Key 字段：默认不回显，带一个可切换的显示按钮。
+/// 密码/Key 输入框：默认掩码显示，附显隐切换按钮。
 struct AppSecureField: View {
     let title: String
     @Binding var text: String
@@ -166,7 +166,7 @@ struct AppSecureField: View {
     }
 }
 
-/// 长正文编辑器。用于整页只有一个正文输入的三级页（世界书、技能、世界建立）。
+/// 长正文编辑器，用于单输入区的三级编辑页（世界书、技能、世界建立）。
 ///
 /// 外层不要再包 ScrollView：让它自己滚动，避免键盘与滚动互相抢。
 struct AppTextEditor: View {
@@ -247,7 +247,7 @@ private extension View {
 
 // MARK: - 按钮
 
-/// 一屏只该出现一个的主操作。
+/// 页面主操作按钮（每屏至多一项）。
 struct PrimaryActionButton: View {
     let title: String
     var systemImage: String? = nil
@@ -302,7 +302,7 @@ struct DestructiveActionRow: View {
 
 // MARK: - 空态
 
-/// 区块内的轻量空态：一行图标与一句说明与可选一个动作。
+/// 区块内轻量空态：图标、说明文字与可选操作。
 /// 整页空态继续用 `EmptyStateView`（ContentUnavailableView）。
 struct InlineEmptyState: View {
     let symbol: String
@@ -335,7 +335,7 @@ struct InlineEmptyState: View {
 
 /// 章节/索引行：序号与标题 +（可选）字数与当前标记。
 ///
-/// 阅读目录与写作台章节表共用；两处只维护这一份视觉，避免再次分叉。
+/// 阅读目录与写作台章节表共用，统一目录行视觉样式。
 struct ChapterNavigationRow: View {
     let ordinal: Int
     let title: String

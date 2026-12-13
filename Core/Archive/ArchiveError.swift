@@ -15,7 +15,7 @@ enum ArchiveError: LocalizedError {
     case projectVersionUnsupported
     case duplicateProjects(isFull: Bool)
     case duplicateTranslations
-    /// 项目 id 用作存储目录名，严禁允许存档数据通过该字段进行路径遍历。
+    /// 项目 id 用作存储目录名，须拦截路径遍历字符。
     case invalidProjectID(String)
     case emptyProjectArchive
     case createFailed

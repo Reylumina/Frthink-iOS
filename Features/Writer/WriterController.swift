@@ -40,10 +40,6 @@ final class WriterController {
 
     /// 自动摘要进行中，避免并发重复请求。
     @ObservationIgnored var autoSummarizing = false
-    /// 动态上下文 Sticky 黏性计数：记录各人物卡/事件卡/世界书词条剩余保持激活的轮数。
-    @ObservationIgnored var stickyCharacterTurns: [String: Int] = [:]
-    @ObservationIgnored var stickyEventTurns: [String: Int] = [:]
-    @ObservationIgnored var stickyWorldbookTurns: [String: Int] = [:]
 
     /// 正在后台组装提示词。此时还没有开始生成，界面显示「整理提示词…」。
     private(set) var isPreparing = false
@@ -79,6 +75,8 @@ final class WriterController {
     // MARK: - 内部状态
 
     @ObservationIgnored var task: Task<Void, Never>?
+    /// 当前正在流式写入的会话弱引用，供后台任务到期回调同步落盘增量。
+    @ObservationIgnored weak var activeStreamingSession: ProjectSession?
     /// 还没写进 session 的增量。攒着，按 `flushInterval` 批量落。
     @ObservationIgnored var pendingDelta = ""
     /// 自动摘要的后台任务；停止或切书时要能取消。
@@ -114,7 +112,7 @@ final class WriterController {
 
     /// 预算不足时挂起的发送。
     ///
-    /// 用户气泡在弹窗期间一直保留在会话里——只有「取消」和重试失败才收回，
+    /// 用户气泡在弹窗期间保留在会话中，仅在取消或重试失败时收回，
     /// 「查看提示词回看」只是离开弹窗，挂起状态原样保留，回来后再弹一次确认。
     private struct SuspendedSend {
         let action: PendingAction
@@ -197,7 +195,6 @@ final class WriterController {
             action: .send(instruction: instruction),
             session: session,
             store: store,
-            manuscript: session.manuscript,
             bodyRange: .full
         )
     }
@@ -209,7 +206,6 @@ final class WriterController {
             action: .continueWriting,
             session: session,
             store: store,
-            manuscript: session.manuscript,
             bodyRange: .full
         )
     }
@@ -228,7 +224,6 @@ final class WriterController {
             action: .regenerate(beforeIndex: index),
             session: session,
             store: store,
-            manuscript: session.manuscript,
             bodyRange: .full,
             regenerateFallbackVariant: previousVariant
         )
@@ -303,7 +298,6 @@ final class WriterController {
             action: builderAction,
             session: session,
             store: store,
-            manuscript: session.manuscript,
             bodyRange: .full,
             retry: suspended.action,
             preparedUserMessageID: suspended.userMessageID
@@ -357,7 +351,6 @@ final class WriterController {
         action: WriterPromptAction,
         session: ProjectSession,
         store: AppStore,
-        manuscript: String,
         bodyRange: PromptLibrary.BodyRange,
         retry: PendingAction? = nil,
         regenerateFallbackVariant: Int? = nil,
@@ -365,11 +358,28 @@ final class WriterController {
     ) -> Bool {
         do {
             let (client, provider) = try activeClient(store: store)
+            let manuscriptLength = session.manuscriptUTF16Length
+            let canReadByPage = session.canReadByPage
+            let bodyPageCount = session.bodyPageCount
+            let needsFullInBackground = canReadByPage && bodyPageCount > 0
+                && (session.payload.continuationAnchor != nil
+                    || session.payload.bodyPromptSendWhole
+                    || (session.payload.sceneBoundaryOffset ?? 0) > 0)
+            let inlineManuscript: String
+            if needsFullInBackground {
+                inlineManuscript = ""
+            } else if canReadByPage && bodyPageCount > 0 {
+                let tailLimit = max(12_000, session.payload.bodyPromptTailCodePoints * 2)
+                inlineManuscript = session.readManuscriptTail(maxUTF16: tailLimit)
+            } else {
+                inlineManuscript = session.manuscript
+            }
+
             let snapshot = try promptSnapshot(
                 action: action,
                 session: session,
                 store: store,
-                manuscript: manuscript,
+                manuscript: inlineManuscript,
                 bodyRange: bodyRange,
                 provider: provider,
                 excludingMessageID: preparedUserMessageID
@@ -390,23 +400,31 @@ final class WriterController {
                 provider: provider
             )
             let shouldSyncBM25 = snapshot.narrativeState != nil
-                && manuscript.count > max(2_000, snapshot.bodyPromptTailCodePoints)
+                && manuscriptLength > max(2_000, snapshot.bodyPromptTailCodePoints)
             let cachedBM25 = shouldSyncBM25 ? session.cachedBM25Index() : nil
             let domainTerms = shouldSyncBM25 ? session.narrativeDomainTerms() : []
             let projectID = session.project.id
-            let canReadByPage = session.canReadByPage
-            let bodyPageCount = session.bodyPageCount
             let fileStore = store.fileStore
-            let fallbackText = canReadByPage && bodyPageCount > 0 ? nil : manuscript
+            let fallbackText = canReadByPage && bodyPageCount > 0 ? nil : inlineManuscript
 
             isPreparing = true
             prepareGeneration &+= 1
             let generation = prepareGeneration
             prepareTask?.cancel()
             prepareAssemblyTask?.cancel()
-            // 提示词组装与按页 BM25F 索引增量更新都在后台线程执行，取消需显式调用对应句柄。
+            // 提示词组装、分页正文拼装与按页 BM25F 索引增量更新都在后台线程执行，绝不阻塞主线程或破坏分页窗口。
             let assembly = Task.detached(priority: .userInitiated) { () throws -> PreparedAssembly in
                 var localSnapshot = snapshot
+                if needsFullInBackground {
+                    let pages = ProjectSession.loadManuscriptPages(
+                        projectID: projectID,
+                        canReadByPage: canReadByPage,
+                        bodyPageCount: bodyPageCount,
+                        fileStore: fileStore,
+                        fallbackManuscript: nil
+                    )
+                    localSnapshot.manuscript = pages.joined()
+                }
                 var updatedBM25: ManuscriptIndex.IncrementalBM25Index?
                 if let cachedBM25 {
                     let synced = try ProjectSession.syncBM25Index(
@@ -499,7 +517,6 @@ final class WriterController {
             // 预算重试时排除当前已持久化的用户指令消息，避免重复追加。
             messages: session.payload.messages.filter { $0.id != excludingMessageID },
             world: session.payload.world,
-            assistantSupplement: session.payload.assistantSupplement,
             settings: store.settings,
             projectID: session.project.id,
             enabledUniverseEntryIDs: session.payload.enabledUniverseEntryIDs,
@@ -509,9 +526,6 @@ final class WriterController {
             sceneBoundaryOffset: session.payload.sceneBoundaryOffset,
             explicitBodyRange: bodyRange,
             inputBudget: plan.effectiveInputBudget,
-            stickyCharacterIDs: Set(stickyCharacterTurns.keys),
-            stickyEventIDs: Set(stickyEventTurns.keys),
-            stickyWorldbookIDs: Set(stickyWorldbookTurns.keys),
             narrativeState: workspace,
             enableReadOnlyTools: enableToolsOverride,
             bm25Index: nil

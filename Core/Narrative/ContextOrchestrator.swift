@@ -209,13 +209,14 @@ enum ContextOrchestrator {
         let resolvedPOVID = povCharacterID.flatMap {
             state.entityPages[$0]?.enabled == true ? $0 : nil
         }
+        let effectiveState = povFilteredSnapshot(state, povCharacterID: resolvedPOVID)
         let causalAncestors = workspace.storyGraph.causalAncestorSummaries(
             of: workspace.storyGraph.headNodeID,
             limit: 6
         )
         let plannedBeat = workspace.storyGraph.plannedBeatSummary()
         let queryCone = buildQueryConeBlock(
-            state: state,
+            state: effectiveState,
             scanText: scanText,
             povCharacterID: resolvedPOVID,
             causalAncestors: causalAncestors,
@@ -263,7 +264,7 @@ enum ContextOrchestrator {
 
         let prefetch = buildLexicalPrefetchSection(
             workspace: workspace,
-            state: state,
+            state: effectiveState,
             onStageEntityIDs: queryCone.onStageEntityIDs,
             povCharacterID: resolvedPOVID,
             causalPrefix: causalPrefix,
@@ -287,6 +288,16 @@ enum ContextOrchestrator {
 
         if !tailText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             tailSections.append("【当前场次正文】\n" + tailText)
+        }
+
+        // P14 与 P15 对齐：指定续写锚点激活时显式注入锚点尾段，供模型精准定位续写起点。
+        if continuationAnchor != nil, !causalPrefix.isEmpty {
+            let anchorTail = PromptComposer.codePointTail(causalPrefix, limit: 200)
+            tailSections.append(
+                PromptLibrary.render(PromptLibrary.continuationAnchorTemplate, [
+                    "锚点文本": anchorTail,
+                ])
+            )
         }
 
         // 文风范例放在正文之后；正文不足时用全书质心补位。
@@ -469,14 +480,18 @@ enum ContextOrchestrator {
 
         var userSections: [String] = []
         if let workspace {
-            let state = workspace.currentState()
+            let rawState = workspace.currentState()
+            let resolvedPOVID = workspace.activePOVCharacterID.flatMap {
+                rawState.entityPages[$0]?.enabled == true ? $0 : nil
+            }
+            let state = povFilteredSnapshot(rawState, povCharacterID: resolvedPOVID)
             let scanText = [beforeContext, selection, cleanInstruction]
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
             let cone = buildQueryConeBlock(
                 state: state,
                 scanText: scanText,
-                povCharacterID: workspace.activePOVCharacterID
+                povCharacterID: resolvedPOVID
             )
             let currentBranchID = workspace.storyGraph.nodes[workspace.storyGraph.headNodeID]?.branchLabel
             let authorityRules = state.directiveLedger.renderedAuthorityBlock(
@@ -559,10 +574,13 @@ enum ContextOrchestrator {
         }
 
         let domainTerms = state.domainTerms()
+        let povBlindSpots: [EpistemicBelief] = povCharacterID.map {
+            state.beliefs(for: $0).filter { !$0.knowsSecret }
+        } ?? []
 
-        let excerpts: [ManuscriptIndex.Excerpt]
+        let rawExcerpts: [ManuscriptIndex.Excerpt]
         if let bm25Index, bm25Index.cachedPageCount > 0 {
-            excerpts = bm25Index.recall(
+            rawExcerpts = bm25Index.recall(
                 queryTerms: onStageNames,
                 instructionText: cleanInstruction,
                 domainTerms: domainTerms,
@@ -575,10 +593,10 @@ enum ContextOrchestrator {
         } else if minOffset > 0 {
             let prefixNS = causalPrefix as NSString
             if minOffset >= prefixNS.length {
-                excerpts = []
+                rawExcerpts = []
             } else {
                 let safeMinOffset = prefixNS.rangeOfComposedCharacterSequence(at: minOffset).location
-                excerpts = ManuscriptIndex.recallHistoricalExcerpts(
+                rawExcerpts = ManuscriptIndex.recallHistoricalExcerpts(
                     fullManuscript: prefixNS.substring(from: safeMinOffset),
                     activeWindowText: tailText,
                     queryTerms: onStageNames,
@@ -590,7 +608,7 @@ enum ContextOrchestrator {
                 )
             }
         } else {
-            excerpts = ManuscriptIndex.recallHistoricalExcerpts(
+            rawExcerpts = ManuscriptIndex.recallHistoricalExcerpts(
                 fullManuscript: causalPrefix,
                 activeWindowText: tailText,
                 queryTerms: onStageNames,
@@ -601,6 +619,9 @@ enum ContextOrchestrator {
                 maxTokens: recallBudget
             )
         }
+        let excerpts: [ManuscriptIndex.Excerpt] = povBlindSpots.isEmpty
+            ? rawExcerpts
+            : rawExcerpts.filter { !isTextMaskedByPOVBlindSpot($0.text, povBlindSpots: povBlindSpots) }
 
         let anchorQuery = cleanInstruction.isEmpty ? scanText : cleanInstruction
         let rawHits = workspace.anchorIndex
@@ -610,6 +631,10 @@ enum ContextOrchestrator {
                     return false
                 }
                 guard tailText.isEmpty || !tailText.contains(anchor.span.quote) else {
+                    return false
+                }
+                if !povBlindSpots.isEmpty,
+                   isTextMaskedByPOVBlindSpot(anchor.surfaceText + " " + anchor.span.quote, povBlindSpots: povBlindSpots) {
                     return false
                 }
                 return anchorQuery.localizedCaseInsensitiveContains(anchor.surfaceText)
@@ -695,5 +720,43 @@ enum ContextOrchestrator {
             score += 1
         }
         return score
+    }
+
+    /// 视角盲区过滤：当前存在 POV 视角且该角色在特定主题上不知情时，
+    /// 同步裁剪关联该秘密主题的历史事件与待推进伏笔，避免全知事件/伏笔旁路泄密。
+    private static func povFilteredSnapshot(
+        _ state: NarrativeSnapshot,
+        povCharacterID: String?
+    ) -> NarrativeSnapshot {
+        guard let povCharacterID else { return state }
+        let povBlindSpots = state.beliefs(for: povCharacterID).filter { !$0.knowsSecret }
+        guard !povBlindSpots.isEmpty else { return state }
+
+        var filtered = state
+        filtered.episodicEvents = state.episodicEvents.filter { _, event in
+            let combined = [
+                event.title, event.arcTitle, event.scene,
+                event.cause, event.development, event.outcome,
+            ].joined(separator: " ")
+            return !isTextMaskedByPOVBlindSpot(combined, povBlindSpots: povBlindSpots)
+        }
+        filtered.threads = state.threads.filter { _, thread in
+            let combined = ([thread.goal, thread.activationCue] + thread.evidenceAnchors.map(\.quote))
+                .joined(separator: " ")
+            return !isTextMaskedByPOVBlindSpot(combined, povBlindSpots: povBlindSpots)
+        }
+        return filtered
+    }
+
+    private static func isTextMaskedByPOVBlindSpot(
+        _ text: String,
+        povBlindSpots: [EpistemicBelief]
+    ) -> Bool {
+        guard !text.isEmpty, !povBlindSpots.isEmpty else { return false }
+        return povBlindSpots.contains { belief in
+            let topic = belief.topic.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard topic.count >= 2 else { return false }
+            return text.localizedCaseInsensitiveContains(topic)
+        }
     }
 }

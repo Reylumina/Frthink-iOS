@@ -59,8 +59,16 @@ enum WorldRulesWorkflow {
         if store.settings.narrativeSyncProviderID.isEmpty, !legacySummaryModel.isEmpty {
             provider.model = legacySummaryModel
         }
+        let workspace = session.ensureNarrativeState(
+            settingsCorpusLibraries: store.settings.corpusLibraries
+        )
+        let activeDirectives = workspace.currentState().directiveLedger.activeDirectives
+        let existingRulesLog = activeDirectives
+            .map { $0.verbatimText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
         let messages = PromptComposer.longTermRulesMessages(
-            existingLog: session.payload.world.longTermRules,
+            existingLog: existingRulesLog.isEmpty ? session.payload.world.longTermRules : existingRulesLog,
             recentUserMessages: recentMessages
         )
         let budget: PromptBudget
@@ -112,11 +120,11 @@ enum WorldRulesWorkflow {
                 rawResponse: raw
             )
         }
-        if WorldMerge.isNoAdditions(rawTrimmed) {
+        if Self.isNoAdditions(rawTrimmed) {
             return RulesOutcome(updated: false)
         }
         let text = rawTrimmed == "暂无长期规则。" ? "" : rawTrimmed
-        guard text != session.payload.world.longTermRules else {
+        guard text != existingRulesLog else {
             return RulesOutcome(updated: false)
         }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -136,13 +144,50 @@ enum WorldRulesWorkflow {
             return RulesOutcome(updated: false)
         case .updated:
             session.payload.world = world
-            session.syncWorldChangesIntoNarrativeState(
-                settingsCorpusLibraries: store.settings.corpusLibraries,
-                syncLongTermRules: true
+            let existingSet = Set(
+                session.ensureNarrativeState(settingsCorpusLibraries: store.settings.corpusLibraries)
+                    .currentState()
+                    .directiveLedger
+                    .activeDirectives
+                    .map { $0.verbatimText.trimmingCharacters(in: .whitespacesAndNewlines) }
             )
+            let newLines = text
+                .components(separatedBy: .newlines)
+                .map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: #"^[-*•·\d\.\)\s]+"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                .filter { $0.count >= 4 && !existingSet.contains($0) }
+            if !newLines.isEmpty {
+                let directiveDeltas = newLines.map { line in
+                    AuthorDirectiveDelta(
+                        action: .add,
+                        directive: AuthorDirective(
+                            scope: .global,
+                            verbatimText: line,
+                            priority: .hard,
+                            sourceTurnID: "long_term_rules_sync"
+                        )
+                    )
+                }
+                _ = try? session.commitNarrativeDelta(
+                    PlotNodeDelta(directiveDeltas: directiveDeltas),
+                    summary: "整理长期规则",
+                    settingsCorpusLibraries: store.settings.corpusLibraries
+                )
+            }
             session.scheduleSave()
             return RulesOutcome(updated: true)
         }
+    }
+
+    /// 模型明确回复「无新增」时原样不动，避免把「无需更新」误写进规则账本。
+    static func isNoAdditions(_ raw: String) -> Bool {
+        let stripped = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。！!.,， "))
+        return stripped == "无新增" || stripped == "无需更新" || stripped == "无变化"
     }
 
     // MARK: - 写回
