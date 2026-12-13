@@ -653,7 +653,7 @@ extension SelfCheck {
                     projectID: ArchiveFixture.firstProjectID,
                     projectTitle: androidImported.first?.title ?? "",
                     settingsCorpusLibraries: []
-                )
+                ).workspace
                 try expect(
                     firstWS.migratedFromLegacyAt != nil
                         && firstWS.entityPages.count >= 3
@@ -730,7 +730,7 @@ extension SelfCheck {
                 projectID: projectID,
                 projectTitle: title,
                 settingsCorpusLibraries: corpusLibraries
-            )
+            ).workspace
             try expect(
                 importedWorkspace.preservedStyle.styleTemplate == world.styleTemplate
                     && importedWorkspace.preservedStyle.styleNotes == world.styleNotes
