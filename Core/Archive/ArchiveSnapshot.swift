@@ -124,8 +124,8 @@ extension Archive {
                 messages: messages,
                 world: world,
                 continuationAnchor: continuationAnchor,
-                sceneBoundaryOffset: sceneBoundaryOffset,
                 assistantSupplement: assistantSupplement,
+                sceneBoundaryOffset: sceneBoundaryOffset,
                 bodyPromptSendWhole: bodyPromptSendWhole,
                 bodyPromptTailCodePoints: bodyPromptTailCodePoints,
                 readerOffset: readerOffset,
@@ -233,8 +233,8 @@ extension Archive {
                     content: variants.indices.contains(selected) ? variants[selected] : "",
                     createdAt: created,
                     model: raw.model,
-                    contextMode: raw.contextMode ?? .full,
-                    prunedSummary: raw.prunedSummary
+                    contextMode: raw.contextMode ?? .normal,
+                    prunedSummary: raw.prunedSummary ?? ""
                 )
                 message.variants = variants
                 message.selectedVariant = selected
@@ -442,14 +442,14 @@ extension Archive {
                 if let model = message.model, !model.isEmpty {
                     dict["model"] = model
                 }
-                if !message.variantReasonings.isEmpty {
-                    dict["variantReasonings"] = message.variantReasonings
+                if let reasonings = message.variantReasonings, !reasonings.isEmpty {
+                    dict["variantReasonings"] = reasonings
                 }
-                if message.contextMode != .full {
+                if message.contextMode != .normal {
                     dict["contextMode"] = message.contextMode.rawValue
                 }
-                if let prunedSummary = message.prunedSummary, !prunedSummary.isEmpty {
-                    dict["prunedSummary"] = prunedSummary
+                if !message.prunedSummary.isEmpty {
+                    dict["prunedSummary"] = message.prunedSummary
                 }
                 return dict
             }
@@ -892,7 +892,7 @@ extension Archive {
         var versions: [VersionJSON]?
         var activeVersionId: String?
         var model: String?
-        var variantReasonings: [String?]?
+        var variantReasonings: [String]?
         var contextMode: MessageContextMode?
         var prunedSummary: String?
     }

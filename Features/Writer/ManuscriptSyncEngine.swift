@@ -595,7 +595,7 @@ enum ManuscriptSyncEngine {
             do {
                 raw = try await completeWithBackoff(client: client, request: request)
             } catch {
-                if error.isLLMCancellation { return }
+                if error.isLLMCancellation { break }
                 continue
             }
             guard let suggestions = EntityResolver.parseDedupeResponse(
