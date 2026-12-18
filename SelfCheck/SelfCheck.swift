@@ -465,11 +465,11 @@ enum SelfCheck {
 
         // 项目 id 会被当成目录名，存档里的路径穿越必须直接拒绝
         check("archive.rejectUnsafeProjectID") {
-            var payload = ArchiveFixture.payload()
-            var projects = payload["projects"] as? [[String: Any]] ?? []
-            projects[0]["projectId"] = "../escape"
-            payload["projects"] = projects
-            let data = try ArchiveFixture.envelope(payload: payload)
+            let unsafe = Archive.ProjectBackup(
+                project: Project(id: "../escape", title: "坏ID"),
+                payload: ProjectPayload(manuscript: "正文")
+            )
+            let data = try Archive.makeProjectArchive([unsafe])
             do {
                 _ = try Archive.openAny(data)
             } catch let error as ArchiveError {
@@ -523,24 +523,20 @@ enum SelfCheck {
             return "2 本书译文归属 ok"
         }
 
-        // snapshot 解码失败必须中断整本书导入，禁止以空快照静默覆盖同名书稿
-        check("archive.rejectBrokenSnapshot") {
-            var payload = ArchiveFixture.payload()
-            var projects = payload["projects"] as? [[String: Any]] ?? []
-            projects[0]["snapshot"] = NSNull()
-            payload["projects"] = projects
-            let data = try ArchiveFixture.envelope(payload: payload)
+        // payload 解码失败必须中断整本书导入，禁止以空载荷静默覆盖同名书稿
+        check("archive.rejectBrokenPayload") {
+            let broken = #"{"format":"trama-project-backup","version":2,"compression":"none","createdAt":1,"payload":{"formatVersion":2,"createdAt":1,"projects":[{"project":{"id":"p1","title":"书","synopsis":"","updatedAt":"2026-01-01T00:00:00Z","revision":0,"branchRootId":"p1","branchOrder":0},"payload":null}]}}"#
             do {
-                _ = try Archive.openAny(data)
+                _ = try Archive.openAny(Data(broken.utf8))
             } catch let error as ArchiveError {
                 let text = error.errorDescription ?? ""
                 try expect(
-                    text.contains("snapshot") || text.contains("无法解析"),
-                    "错误文案没有指出 snapshot：\(text)"
+                    text.contains("payload") || text.contains("无法解析"),
+                    "错误文案没有指出 payload：\(text)"
                 )
-                return "坏 snapshot 被拒绝"
+                return "坏 payload 被拒绝"
             }
-            throw Failure(message: "snapshot 为 null 时仍然导入成功")
+            throw Failure(message: "payload 为 null 时仍然导入成功")
         }
 
         // 存档不含 providers 时，导入后必须保留本机供应方与外观偏好

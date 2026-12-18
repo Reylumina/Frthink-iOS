@@ -94,7 +94,11 @@ enum Archive {
             self.project = project
             self.payload = payload
             self.sourceText = sourceText
-            self.translations = translations
+            self.translations = translations.map { segment in
+                var copy = segment
+                copy.project = project.id
+                return copy
+            }
             self.universeEntries = universeEntries
             self.narrative = tramaNarrative
         }
