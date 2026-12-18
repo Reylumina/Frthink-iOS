@@ -4,7 +4,7 @@
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://swift.org)
 [![iOS Build](https://github.com/Reylumina/Frthink-iOS/actions/workflows/ios.yml/badge.svg)](https://github.com/Reylumina/Frthink-iOS/actions/workflows/ios.yml)
 
-**Trama** 是一款面向中文长篇创作的原生 iOS 写作应用，提供长篇叙事记忆、多字段本地检索与三层上下文编排，支持纯明文 JSON 存档导入导出及 Android 原版 Frthink（v0.8.236）备份导入。
+**Trama** 是一款面向中文长篇创作的原生 iOS 写作应用，提供长篇叙事记忆、多字段本地检索与三层上下文编排，支持 Trama v2 纯明文 JSON 存档导入导出（历史 Android Frthink 备份可通过离线脚本转换为新版 JSON）。
 
 ---
 
@@ -69,7 +69,7 @@ assets/            架构图 SVG
 App/               应用入口、根导航与署名
 SelfCheck/         运行时自检（SelfCheck / NarrativeSelfCheck / ContextEngineSelfCheck，仅 Debug）
 Core/
-  Archive/         纯明文 JSON 存档、Android 备份兼容导入与自检向量
+  Archive/         Trama v2 纯明文 JSON 存档与自检向量
   Design/          主题色板、语义 Theme 与通用组件
   LLM/             多协议客户端与工厂
   Models/          项目、世界、设置与用量数据模型
@@ -99,5 +99,5 @@ Info.plist
 
 ## 署名与许可证
 
-- 归档导入兼容与原版提示词基线对齐 Android 版 **Frthink v0.8.236**（原作者 **Fr33**）；原应用及其提示词版权归原作者所有。
+- 产品早期架构参考 Android 版 **Frthink v0.8.236**（原作者 **Fr33**）；历史备份离线转换脚本见本地工具 `script/frthink_to_trama.py`。
 - 本仓库原创 iOS 代码与文档基于 [MIT License](LICENSE) 开源。

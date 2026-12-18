@@ -114,10 +114,10 @@ struct LongTermRulesPage: View {
         let loaded = await store.openSessionAsync(for: project)
         guard generation == reloadGeneration else { return }
         session = loaded
-        let world = loaded.payload.world
-        rules = world.longTermRules.trimmingCharacters(in: .whitespacesAndNewlines)
-        updatedAt = world.summaryUpdatedAt
-        revisionCount = world.summaryPreviousRevisions.count
+        let summary = loaded.payload.ruleSummary
+        rules = summary.rulesText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updatedAt = summary.updatedAt
+        revisionCount = summary.previousRevisions.count
     }
 
     @MainActor
@@ -133,7 +133,7 @@ struct LongTermRulesPage: View {
     private func save(_ text: String) async {
         guard let session = await sessionForCurrentProject() else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let changed = session.payload.world.applySummaryUpdate(
+        let changed = session.payload.ruleSummary.applySummaryUpdate(
             content: text,
             newKeys: [],
             now: now
@@ -155,7 +155,7 @@ struct LongTermRulesPage: View {
     private func restore() async {
         guard let session = await sessionForCurrentProject() else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        guard session.payload.world.restorePreviousSummary(now: now) else {
+        guard session.payload.ruleSummary.restorePreviousSummary(now: now) else {
             store.toast = "没有可恢复的历史版本"
             return
         }

@@ -92,8 +92,7 @@ struct WriterMaterialsSheet: View {
 
     private var promptMaterialsSection: some View {
         let activeRuleCount = liveState?.directiveLedger.activeDirectives().count ?? 0
-        let activeStyleTemplate = session.narrativeState?.preservedStyle.styleTemplate
-            ?? session.payload.world.styleTemplate
+        let activeStyleTemplate = session.styleTemplate
         return Section {
             materialLink(
                 title: "仿写模板",

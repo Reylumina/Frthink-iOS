@@ -259,7 +259,7 @@ struct WorldPane: View {
     private var rulesMoreMenu: some View {
         Menu {
             Button("提炼文风", systemImage: "wand.and.stars") {
-                let hasTemplate = !session.payload.world.styleTemplate
+                let hasTemplate = !session.styleTemplate
                     .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 startStyleDistillation(refreshTemplate: hasTemplate)
             }

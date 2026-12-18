@@ -79,12 +79,12 @@ struct SettingsStorageSection: View {
     }
 }
 
-/// 全局 Token 消耗看板：KPI 总览、近 7/14 日堆叠趋势图、输入/缓存/输出环形图、按模型消耗排行与正文估算。
+/// 全局 Token 消耗看板：KPI 总览、近 7/14 日可点选堆叠趋势图、带中心指标的构成环形图、紧凑模型消耗排行与正文估算。
 struct TokenUsageSection: View {
     let store: AppStore
 
-    @Environment(\.editorialPalette) private var palette
     @State private var rangeDays = 7
+    @State private var selectedDayLabel: String?
     @State private var contentTokens = 0
     @State private var measured = false
 
@@ -106,37 +106,36 @@ struct TokenUsageSection: View {
 
     private var overviewSection: some View {
         Section {
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: Theme.Spacing.m),
-                    GridItem(.flexible(), spacing: Theme.Spacing.m),
-                ],
-                spacing: Theme.Spacing.m
-            ) {
-                TokenMetricTile(
-                    title: "累计总消耗",
-                    value: compactTokenText(effectiveTotal),
-                    footnote: "\(effectiveTotal.formatted()) tokens",
-                    tone: .accent
-                )
-                TokenMetricTile(
-                    title: "近 7 日消耗",
-                    value: compactTokenText(ledger.lastNDaysTotal(7)),
-                    footnote: "\(ledger.totalRequests) 次请求",
-                    tone: .neutral
-                )
-                TokenMetricTile(
-                    title: "缓存命中率",
-                    value: percentText(ledger.cacheHitRate),
-                    footnote: "已命中 \(compactTokenText(ledger.totalCachedTokens))",
-                    tone: ledger.cacheHitRate >= 0.4 ? .success : .neutral
-                )
-                TokenMetricTile(
-                    title: "输入 / 输出比",
-                    value: ioRatioText,
-                    footnote: "输出 \(compactTokenText(ledger.totalCompletionTokens))",
-                    tone: .neutral
-                )
+            VStack(spacing: Theme.Spacing.m) {
+                HStack(alignment: .top, spacing: Theme.Spacing.m) {
+                    TokenMetricTile(
+                        title: "累计总消耗",
+                        value: compactTokenText(effectiveTotal),
+                        footnote: "\(effectiveTotal.formatted()) tokens"
+                    )
+                    Divider()
+                    TokenMetricTile(
+                        title: "近 7 日消耗",
+                        value: compactTokenText(ledger.lastNDaysTotal(7)),
+                        footnote: "\(ledger.totalRequests) 次请求"
+                    )
+                }
+                Divider()
+                HStack(alignment: .top, spacing: Theme.Spacing.m) {
+                    TokenMetricTile(
+                        title: "缓存命中率",
+                        value: percentText(ledger.cacheHitRate),
+                        footnote: "已省 \(compactTokenText(ledger.totalCachedTokens))",
+                        indicatorColor: Theme.Chart.cached
+                    )
+                    Divider()
+                    TokenMetricTile(
+                        title: "输入 / 输出比",
+                        value: ioRatioText,
+                        footnote: "输出 \(compactTokenText(ledger.totalCompletionTokens))",
+                        indicatorColor: Theme.Chart.completion
+                    )
+                }
             }
             .padding(.vertical, Theme.Spacing.xs)
         } header: {
@@ -149,6 +148,9 @@ struct TokenUsageSection: View {
     private var trendChartSection: some View {
         let buckets = ledger.recentDays(rangeDays)
         let hasDailyData = buckets.contains { $0.totalTokens > 0 }
+        let selectedBucket = selectedDayLabel.flatMap { label in
+            buckets.first { TokenUsageDayBucket.shortLabel($0.dayKey) == label }
+        }
         return Section {
             Picker("统计周期", selection: $rangeDays) {
                 Text("近 7 天").tag(7)
@@ -156,37 +158,90 @@ struct TokenUsageSection: View {
             }
             .pickerStyle(.segmented)
             .listRowSeparator(.hidden)
+            .onChange(of: rangeDays) { _, _ in
+                selectedDayLabel = nil
+            }
 
             if hasDailyData {
+                if let bucket = selectedBucket {
+                    HStack(spacing: Theme.Spacing.m) {
+                        Text(TokenUsageDayBucket.shortLabel(bucket.dayKey))
+                            .font(Theme.labelSmall.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("常规 \(compactTokenText(bucket.uncachedPromptTokens))")
+                            .font(Theme.numericSmall)
+                            .foregroundStyle(.secondary)
+                        Text("缓存 \(compactTokenText(bucket.cachedTokens))")
+                            .font(Theme.numericSmall)
+                            .foregroundStyle(.secondary)
+                        Text("输出 \(compactTokenText(bucket.completionTokens))")
+                            .font(Theme.numericSmall)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .listRowSeparator(.hidden)
+                }
+
                 Chart {
                     ForEach(buckets) { bucket in
                         let label = TokenUsageDayBucket.shortLabel(bucket.dayKey)
+                        let dimmed = selectedDayLabel != nil && selectedDayLabel != label
                         BarMark(
                             x: .value("日期", label),
-                            y: .value("Tokens", bucket.uncachedPromptTokens)
+                            y: .value("Tokens", bucket.uncachedPromptTokens),
+                            width: .ratio(rangeDays > 7 ? 0.52 : 0.44)
                         )
                         .foregroundStyle(by: .value("类型", "常规输入"))
+                        .opacity(dimmed ? 0.35 : 1.0)
 
                         BarMark(
                             x: .value("日期", label),
-                            y: .value("Tokens", bucket.cachedTokens)
+                            y: .value("Tokens", bucket.cachedTokens),
+                            width: .ratio(rangeDays > 7 ? 0.52 : 0.44)
                         )
                         .foregroundStyle(by: .value("类型", "缓存命中"))
+                        .opacity(dimmed ? 0.35 : 1.0)
 
                         BarMark(
                             x: .value("日期", label),
-                            y: .value("Tokens", bucket.completionTokens)
+                            y: .value("Tokens", bucket.completionTokens),
+                            width: .ratio(rangeDays > 7 ? 0.52 : 0.44)
                         )
                         .foregroundStyle(by: .value("类型", "模型输出"))
+                        .cornerRadius(3)
+                        .opacity(dimmed ? 0.35 : 1.0)
                     }
                 }
                 .chartForegroundStyleScale([
-                    "常规输入": palette.accent,
-                    "缓存命中": AppTone.success.color,
-                    "模型输出": AppTone.warning.color,
+                    "常规输入": Theme.Chart.prompt,
+                    "缓存命中": Theme.Chart.cached,
+                    "模型输出": Theme.Chart.completion,
                 ])
-                .chartLegend(position: .bottom, alignment: .leading)
-                .frame(minHeight: 180)
+                .chartXSelection(value: $selectedDayLabel)
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                            .foregroundStyle(Theme.separator.opacity(0.45))
+                        AxisValueLabel {
+                            if let count = value.as(Int.self) {
+                                Text(compactTokenText(count))
+                                    .font(Theme.numericSmall)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks { value in
+                        if rangeDays <= 7 || value.index.isMultiple(of: 2) {
+                            AxisValueLabel()
+                                .font(Theme.numericSmall)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .chartLegend(position: .bottom, alignment: .leading, spacing: Theme.Spacing.m)
+                .frame(minHeight: 192)
                 .padding(.vertical, Theme.Spacing.xs)
             } else {
                 Text("暂无按日明细；发起写作、翻译或世界同步后显示每日趋势。")
@@ -203,10 +258,11 @@ struct TokenUsageSection: View {
 
     private var breakdownSection: some View {
         let slices: [(name: String, value: Int, color: Color)] = [
-            ("常规输入", ledger.uncachedPromptTokens, palette.accent),
-            ("缓存命中", ledger.totalCachedTokens, AppTone.success.color),
-            ("模型输出", ledger.totalCompletionTokens, AppTone.warning.color),
+            ("常规输入", ledger.uncachedPromptTokens, Theme.Chart.prompt),
+            ("缓存命中", ledger.totalCachedTokens, Theme.Chart.cached),
+            ("模型输出", ledger.totalCompletionTokens, Theme.Chart.completion),
         ].filter { $0.value > 0 }
+        let sliceTotal = max(1, slices.reduce(0) { $0 + $1.value })
 
         return Section {
             if !slices.isEmpty {
@@ -214,32 +270,49 @@ struct TokenUsageSection: View {
                     Chart(slices, id: \.name) { item in
                         SectorMark(
                             angle: .value("Tokens", item.value),
-                            innerRadius: .ratio(0.58),
-                            angularInset: 1.5
+                            innerRadius: .ratio(0.64),
+                            angularInset: 2
                         )
+                        .cornerRadius(3)
                         .foregroundStyle(item.color)
                     }
-                    .frame(minHeight: 130)
+                    .chartBackground { _ in
+                        VStack(spacing: 2) {
+                            Text(percentText(ledger.cacheHitRate))
+                                .font(Theme.heading.monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Text("缓存命中")
+                                .font(Theme.badge)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 128, height: 128)
 
-                    VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.m) {
                         ForEach(slices, id: \.name) { item in
-                            HStack(spacing: Theme.Spacing.xs) {
-                                Image(systemName: "circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(item.color)
+                            let share = Double(item.value) / Double(sliceTotal)
+                            HStack(spacing: Theme.Spacing.s) {
+                                Circle()
+                                    .fill(item.color)
+                                    .frame(width: 8, height: 8)
                                 Text(item.name)
-                                    .font(Theme.metadata)
+                                    .font(Theme.labelSmall)
                                     .foregroundStyle(.secondary)
                                 Spacer(minLength: Theme.Spacing.xs)
-                                Text(compactTokenText(item.value))
-                                    .font(Theme.numeric)
-                                    .foregroundStyle(.primary)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(compactTokenText(item.value))
+                                        .font(Theme.numeric)
+                                        .foregroundStyle(.primary)
+                                    Text(percentText(share))
+                                        .font(Theme.numericSmall)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.vertical, Theme.Spacing.xs)
+                .padding(.vertical, Theme.Spacing.s)
             } else {
                 Text("尚无输入/输出构成明细。")
                     .font(Theme.metadata)
@@ -253,60 +326,48 @@ struct TokenUsageSection: View {
     // MARK: - 4. 按模型消耗排行
 
     private enum ModelRankingLayout {
-        /// 排行只展示消耗最高的前几名，其余在看板里没有阅读价值。
         static let maxModels = 6
-        static let rowHeight: CGFloat = 34
     }
 
     private var modelRankingSection: some View {
         let topModels = Array(
             ledger.sortedModels.prefix(ModelRankingLayout.maxModels)
         )
+        let maxTotal = max(1, topModels.first?.totalTokens ?? 1)
         return Section {
             if !topModels.isEmpty {
-                Chart(topModels) { item in
-                    BarMark(
-                        x: .value("Tokens", item.totalTokens),
-                        y: .value("模型", item.displayModel)
-                    )
-                    .foregroundStyle(palette.accent)
-                    // 由 Charts 扩展 X 轴刻度，为尾部数值注解留出空间。
-                    .annotation(
-                        position: .trailing,
-                        overflowResolution: .init(x: .padScale, y: .disabled)
-                    ) {
-                        Text(compactTokenText(item.totalTokens))
-                            .font(Theme.numericSmall)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                }
-                .chartXAxis(.hidden)
-                .frame(
-                    minHeight: CGFloat(max(1, topModels.count)) * ModelRankingLayout.rowHeight
-                )
-                .padding(.vertical, Theme.Spacing.xs)
-                .listRowSeparator(.hidden)
-
                 ForEach(topModels) { item in
-                    HStack(spacing: Theme.Spacing.s) {
-                        VStack(alignment: .leading, spacing: 2) {
+                    let ratio = min(1, max(0.03, Double(item.totalTokens) / Double(maxTotal)))
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.s) {
                             Text(item.displayModel)
-                                .font(Theme.labelSmall)
+                                .font(Theme.labelSmall.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Text("\(item.provider) · \(item.requestCount) 次 · 缓存 \(percentText(item.cacheHitRate))")
-                                .font(Theme.metadata)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            Spacer(minLength: Theme.Spacing.s)
+                            Text(compactTokenText(item.totalTokens))
+                                .font(Theme.numeric)
+                                .foregroundStyle(.primary)
+                                .fixedSize()
                         }
-                        Spacer(minLength: Theme.Spacing.s)
-                        Text(compactTokenText(item.totalTokens))
-                            .font(Theme.numeric)
+
+                        GeometryReader { proxy in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Theme.field)
+                                Capsule()
+                                    .fill(Theme.Chart.prompt)
+                                    .frame(width: max(6, proxy.size.width * ratio))
+                            }
+                        }
+                        .frame(height: 5)
+
+                        Text("\(item.provider) · \(item.requestCount) 次 · 缓存命中 \(percentText(item.cacheHitRate))")
+                            .font(Theme.metadata)
                             .foregroundStyle(.secondary)
-                            .fixedSize()
+                            .lineLimit(1)
                     }
-                    .listRowSeparator(.hidden)
+                    .padding(.vertical, Theme.Spacing.xs)
                 }
             } else {
                 Text("尚无分模型统计记录。")
@@ -400,23 +461,29 @@ private struct TokenMetricTile: View {
     let title: String
     let value: String
     let footnote: String
-    let tone: AppTone
-
-    @Environment(\.editorialPalette) private var palette
+    var indicatorColor: Color? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Text(title)
-                .font(Theme.metadata)
-                .foregroundStyle(.secondary)
+            HStack(spacing: Theme.Spacing.xs) {
+                if let indicatorColor {
+                    Circle()
+                        .fill(indicatorColor)
+                        .frame(width: 7, height: 7)
+                }
+                Text(title)
+                    .font(Theme.metadata)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Text(value)
                 .font(Theme.heading.monospacedDigit())
-                .foregroundStyle(tone == .neutral ? .primary : tone.resolvedColor(with: palette))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Text(footnote)
                 .font(Theme.numericSmall)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

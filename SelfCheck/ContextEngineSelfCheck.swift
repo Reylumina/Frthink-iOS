@@ -41,7 +41,6 @@ extension SelfCheck {
                     action: .send(instruction: "林昭推开窗观察街面"),
                     manuscript: "夜色已深，林昭坐在客栈里。",
                     messages: [],
-                    world: WorldBook(),
                     settings: settings,
                     projectID: "book-state",
                     enabledUniverseEntryIDs: [],

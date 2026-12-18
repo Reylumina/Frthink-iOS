@@ -20,7 +20,7 @@ enum WorldMaterialWorkflow {
 
         let fingerprint = StyleDistiller.analyzeFingerprint(trimmed)
         let exemplars = StyleDistiller.selectExemplarPassages(from: trimmed)
-        let existingTemplate = session.payload.world.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingTemplate = session.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
         var updatedTemplate = false
 
         if existingTemplate.isEmpty || refreshTemplate {
@@ -40,8 +40,10 @@ enum WorldMaterialWorkflow {
             ).trimmingCharacters(in: .whitespacesAndNewlines)
 
             if !distilled.isEmpty {
-                session.payload.world.styleTemplate = distilled
-                session.scheduleSave()
+                session.updateStyleTemplate(
+                    distilled,
+                    settingsCorpusLibraries: store.settings.corpusLibraries
+                )
                 updatedTemplate = true
             }
         }

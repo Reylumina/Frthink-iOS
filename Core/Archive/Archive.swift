@@ -1,57 +1,21 @@
 import Foundation
 
-/// JSON 存档：导出为纯明文 JSON（`compression: "none"`），导入同时兼容 Android 原版 `gzip+base64` JSON 备份。
+/// Trama 原生明文 JSON 存档（v2，`compression: "none"`）。
 ///
-/// 新版 Trama 导出信封：
-/// ```
-/// {
-///   "format": "trama-project-backup" | "trama-full-backup",
-///   "version": 1,
-///   "compression": "none",
-///   "createdAt": <epoch 毫秒>,
-///   "payload": { ... }
-/// }
-/// ```
-///
-/// 历史 Android 原版信封（只读导入兼容，参见 `docs/spec/03-data-model.md` §9）：
-/// ```
-/// {
-///   "format": "writing-workspace-backup" | "frthink-full-backup",
-///   "version": 1,
-///   "compression": "gzip+base64",
-///   "createdAt": <epoch 毫秒>,
-///   "payload": "<base64(gzip(utf8(json)))>"
-/// }
-/// ```
-/// `Gzip` 遵循 RFC 1952（而非 Foundation `.zlib` 的 RFC 1950），仅用于解压 Android 原版备份。
+/// 历史 Android Frthink / Chapleap 备份请先通过 `script/frthink_to_trama.py` 离线转换为新版 `.json` 再导入。
 enum Archive {
 
     // MARK: - 常量
 
-    /// 单个存档文件的字节上限：300 MiB（原版判定 `n < 314572801`）。
     static let maxBytes = 314_572_800
-    /// 上屏文案里的体积单位；与 `maxBytes` 一起维护。
     static let maxBytesText = "300 MiB"
-    /// 信封版本，只接受 1。
-    static let envelopeVersion = 1
-    /// 内层载荷的结构版本。
-    static let payloadVersion = 1
-/// 唯一接受的旧版压缩标记（仅用于兼容导入历史备份）。
-    static let compressionName = "gzip+base64"
-    /// 新版明文 JSON 存档的无压缩标记。
+    static let envelopeVersion = 2
+    static let payloadVersion = 2
     static let plainCompressionName = "none"
-    /// 新版书项目存档的 `format`。
     static let projectFormat = "trama-project-backup"
-    /// 历史书项目存档的 `format`（导入兼容）。
-    static let legacyProjectFormat = "writing-workspace-backup"
-    /// 新版全量存档的 `format`。
     static let fullFormat = "trama-full-backup"
-    /// 历史全量存档的 `format`（导入兼容）。
-    static let legacyFullFormat = "frthink-full-backup"
-    /// 导出的文件后缀。
     static let fileExtension = "json"
 
-    /// 存档粒度。两个方向的校验规则只在文案和 format 上不同。
     enum Kind {
         case project
         case full
@@ -59,19 +23,31 @@ enum Archive {
         var isFull: Bool { self == .full }
     }
 
-    /// 当前时间戳（epoch 毫秒）。信封里的 `createdAt` 用这个单位。
     static var nowMillis: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
-    /// 归档 JSON 里的日期串，与 `jsonEncoder` 的 `.iso8601` 保持一致。
-    static let iso8601: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
+    static var jsonEncoder: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }
 
-    // MARK: - 信封
+    static var jsonDecoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
 
-    /// 轻量信封头：用于在不提前解析载荷的前提下识别新版明文 JSON 与历史 gzip+base64 备份。
+    static func filename(kind: Kind, date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: date)
+        let prefix = kind.isFull ? "trama-full-backup" : "trama-project-backup"
+        return "\(prefix)-\(stamp).\(fileExtension)"
+    }
+
+    // MARK: - 信封与载荷
+
     struct EnvelopeHeader: Decodable {
         var format: String
         var version: Int
@@ -79,7 +55,6 @@ enum Archive {
         var createdAt: Int64
     }
 
-    /// 新版明文 JSON 信封：`payload` 直接内联结构化 JSON 对象，便于阅读、检索与排查。
     struct PlainEnvelope<Payload: Codable>: Codable {
         var format: String
         var version: Int
@@ -87,7 +62,7 @@ enum Archive {
         var createdAt: Int64
         var payload: Payload
 
-        init(format: String, createdAt: Int64, payload: Payload) {
+        init(format: String, createdAt: Int64 = Archive.nowMillis, payload: Payload) {
             self.format = format
             self.version = Archive.envelopeVersion
             self.compression = Archive.plainCompressionName
@@ -96,28 +71,53 @@ enum Archive {
         }
     }
 
-    /// 历史 gzip+base64 信封（仅保留用于兼容导入老备份）。
-    struct Envelope: Codable {
-        var format: String
-        var version: Int
-        var compression: String
-        /// epoch 毫秒。
-        var createdAt: Int64
-        /// `base64(gzip(utf8(json)))`。
-        var payload: String
+    struct ProjectBackup: Codable {
+        var project: Project
+        var payload: ProjectPayload
+        var sourceText: String
+        var translations: [TranslationSegment]
+        var universeEntries: [UniverseEntry]
+        var narrative: NarrativeState?
 
-        init(format: String, createdAt: Int64, payload: String) {
-            self.format = format
-            self.version = Archive.envelopeVersion
-            self.compression = Archive.compressionName
-            self.createdAt = createdAt
+        var projectId: String { project.id }
+        var title: String { project.title }
+        var trashedAt: Date? { project.trashedAt }
+
+        init(
+            project: Project,
+            payload: ProjectPayload,
+            sourceText: String = "",
+            translations: [TranslationSegment] = [],
+            universeEntries: [UniverseEntry] = [],
+            tramaNarrative: NarrativeState? = nil
+        ) {
+            self.project = project
             self.payload = payload
+            self.sourceText = sourceText
+            self.translations = translations
+            self.universeEntries = universeEntries
+            self.narrative = tramaNarrative
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case project, payload, sourceText, translations, universeEntries, narrative
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            project = try c.decode(Project.self, forKey: .project)
+            payload = try c.decode(ProjectPayload.self, forKey: .payload)
+            sourceText = (try? c.decode(String.self, forKey: .sourceText)) ?? ""
+            translations = (try? c.decode([TranslationSegment].self, forKey: .translations)) ?? []
+            universeEntries = (try? c.decode([UniverseEntry].self, forKey: .universeEntries)) ?? []
+            if c.contains(.narrative), (try? c.decodeNil(forKey: .narrative)) != true {
+                narrative = try c.decode(NarrativeState.self, forKey: .narrative)
+            } else {
+                narrative = nil
+            }
         }
     }
 
-    // MARK: - 载荷
-
-    /// 书项目存档载荷（`ProjectArchivePayload`，`I1\K0`）。
     struct ProjectArchivePayload: Codable {
         var formatVersion: Int
         var createdAt: Int64
@@ -130,312 +130,187 @@ enum Archive {
         }
     }
 
-    /// 逐元素容错解码：坏元素跳过，不拖垮整个数组。
-    private struct Lenient<Wrapped: Decodable>: Decodable {
-        let value: Wrapped?
-
-        init(from decoder: Decoder) throws {
-            value = try? Wrapped(from: decoder)
-        }
-    }
-
-    /// 单本书的存档内容（字段对齐 `I1\O0`）。
-    ///
-    /// iOS 增加 `sourceText` 字段：Android 端原文存储于 source blob 中按哈希去重，
-    /// iOS 端直接内联完整原文，省略 blob 表结构。
-    struct ProjectBackup: Codable {
+    struct FullBackupPayload: Codable {
         var formatVersion: Int
         var createdAt: Int64
-        var projectId: String
-        var title: String
-        var synopsis: String
-        var snapshot: ArchivedSnapshot
-        var sourceText: String
-        var translations: [TranslationSegment]
-        var universeEntries: [UniverseEntry]
-        /// Android 端叫 `coverImageBase64`；iOS 的 `Project.coverImagePayload` 同义。
-        var coverImageBase64: String
-        var branchRootId: String
-        var branchOrder: Int
-        /// epoch 毫秒，0 表示不在回收站。
-        var trashedAt: Int64
-        /// Trama 扩展叙事状态（可选；Android 端忽略未知键，保持与原版存档互通）。
-        var tramaNarrative: NarrativeState?
+        var settings: AppSettings
+        var projects: [ProjectBackup]
+        var activeProjectID: String
+        /// 存档 `settings` 对象实际包含的顶层键，供 `mergeSettings` 仅覆盖明确出现的字段。
+        var settingsKeyNames: Set<String> = []
 
         private enum CodingKeys: String, CodingKey {
-            case formatVersion, createdAt, projectId, title, synopsis, snapshot
-            case sourceText, translations, universeEntries, coverImageBase64
-            case branchRootId, branchOrder, trashedAt, tramaNarrative
+            case formatVersion, createdAt, settings, projects
+            case activeProjectID = "activeProjectId"
         }
 
         init(
-            project: Project,
-            payload: ProjectPayload,
-            sourceText: String,
-            translations: [TranslationSegment],
-            universeEntries: [UniverseEntry],
-            tramaNarrative: NarrativeState? = nil
+            settings: AppSettings,
+            projects: [ProjectBackup],
+            activeProjectID: String = "",
+            createdAt: Int64 = Archive.nowMillis
         ) {
             self.formatVersion = Archive.payloadVersion
-            self.createdAt = Archive.nowMillis
-            self.projectId = project.id
-            self.title = project.title
-            self.synopsis = project.synopsis
-            let availableUniverseIDs = Set(universeEntries.map(\.id))
-            var filteredPayload = payload
-            filteredPayload.enabledUniverseEntryIDs = payload.enabledUniverseEntryIDs.filter {
-                availableUniverseIDs.contains($0)
-            }
-            self.snapshot = ArchivedSnapshot(payload: filteredPayload, sourceText: sourceText)
-            self.sourceText = sourceText
-            self.translations = translations
-            self.universeEntries = universeEntries
-            self.coverImageBase64 = project.coverImagePayload ?? ""
-            self.branchRootId = project.branchRootId
-            self.branchOrder = project.branchOrder
-            self.trashedAt = project.trashedAt.map {
-                Int64($0.timeIntervalSince1970 * 1000)
-            } ?? 0
-            self.tramaNarrative = tramaNarrative
+            self.createdAt = createdAt
+            self.settings = settings
+            self.projects = projects
+            self.activeProjectID = activeProjectID
         }
 
-        /// 容错解码：缺失字段取默认值；译文与世界书逐项解码，坏项跳过。
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            formatVersion = (try? c.decode(Int.self, forKey: .formatVersion)) ?? 1
+            formatVersion = (try? c.decode(Int.self, forKey: .formatVersion)) ?? Archive.payloadVersion
             createdAt = (try? c.decode(Int64.self, forKey: .createdAt)) ?? 0
-            let backupProjectId = (try? c.decode(String.self, forKey: .projectId)) ?? ""
-            projectId = backupProjectId
-            title = (try? c.decode(String.self, forKey: .title)) ?? ""
-            synopsis = (try? c.decode(String.self, forKey: .synopsis)) ?? ""
-            // snapshot 为书稿核心数据：解码失败必须终止整部作品导入，禁止静默替换为空快照，
-            // 避免覆盖导入时以空内容覆盖本地同名书稿。
-            guard let decodedSnapshot = try? c.decode(
-                ArchivedSnapshot.self,
-                forKey: .snapshot
-            ) else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .snapshot,
-                    in: c,
-                    debugDescription: "snapshot 缺失或无法解析"
+            guard c.contains(.settings), (try? c.decodeNil(forKey: .settings)) != true else {
+                throw DecodingError.keyNotFound(
+                    CodingKeys.settings,
+                    DecodingError.Context(
+                        codingPath: c.codingPath,
+                        debugDescription: "全量备份缺少 settings"
+                    )
                 )
             }
-            snapshot = decodedSnapshot
-            // 原版没有顶层 sourceText：原文在 snapshot.localSourceDocuments 里，
-            // 已经由 ArchivedSnapshot 解出来了，这里回填。
-            let ownSource = (try? c.decode(String.self, forKey: .sourceText)) ?? ""
-            sourceText = ownSource.isEmpty ? snapshot.sourceText : ownSource
-            translations = {
-                let iosShape = ((try? c.decode(
-                    [Lenient<TranslationSegment>].self,
-                    forKey: .translations
-                )) ?? []).compactMap(\.value)
-                if !iosShape.isEmpty {
-                    // iOS 自己的存档带 project；Android 的 TranslationRecord 没有
-                    // owner/project，按所属项目补齐，否则多本书会撞主键被判重复。
-                    return iosShape.map { segment in
-                        var stamped = segment
-                        if stamped.project.isEmpty { stamped.project = backupProjectId }
-                        return stamped
-                    }
-                }
-                // Android 存档的 translations 是 TranslationRecord 列表
-                // （target/sourceHash/index/text/chunkHash），没有 owner/project；
-                // 解成 iOS 模型时按所属项目补 project，owner 留空由 restore 重打。
-                let androidShape = ((try? c.decode(
-                    [Lenient<ArchivedTranslationJSON>].self,
-                    forKey: .translations
-                )) ?? []).compactMap(\.value)
-                return androidShape.compactMap { raw in
-                    guard let index = raw.index,
-                          let text = raw.text,
-                          !text.isEmpty,
-                          let sourceHash = raw.sourceHash,
-                          !sourceHash.isEmpty
-                    else { return nil }
-                    let rawTarget = raw.target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let target = rawTarget.isEmpty ? TranslationSegment.defaultTarget : rawTarget
-                    return TranslationSegment(
-                        owner: "",
-                        project: backupProjectId,
-                        target: target,
-                        sourceHash: sourceHash,
-                        segment: index,
-                        payload: text
-                    )
-                }
-            }()
-            // Android 的项目级共享世界书是 WorldbookEntry（正文键是 `content`），
-            // iOS 自己写的是 UniverseEntry（`body`/`kind`）。两套形状都读，
-            // 只解出一堆空 body 时按 Android 形状重映射。
-            let iosEntries = ((try? c.decode(
-                [Lenient<UniverseEntry>].self,
-                forKey: .universeEntries
-            )) ?? []).compactMap(\.value)
-            let rawBooks = ((try? c.decode(
-                [Lenient<ArchivedUniverseJSON>].self,
-                forKey: .universeEntries
-            )) ?? []).compactMap(\.value)
-            if !rawBooks.isEmpty, iosEntries.allSatisfy({ $0.body.isEmpty }) {
-                universeEntries = rawBooks.compactMap { raw in
-                    guard let title = raw.title, !title.isEmpty else { return nil }
-                    let content = raw.content ?? ""
-                    guard !content.isEmpty else { return nil }
-                    return UniverseEntry(
-                        id: raw.id ?? UUID().uuidString,
-                        title: title,
-                        body: content,
-                        kind: .worldbook,
-                        enabled: raw.enabled ?? true,
-                        updatedAt: Date()
-                    )
-                }
+            settings = try c.decode(AppSettings.self, forKey: .settings)
+            if let rawSettings = try? c.decode([String: ArchiveAnyValue].self, forKey: .settings) {
+                settingsKeyNames = Set(rawSettings.keys)
             } else {
-                universeEntries = iosEntries
+                settingsKeyNames = []
             }
-            coverImageBase64 = (try? c.decode(String.self, forKey: .coverImageBase64)) ?? ""
-            branchRootId = (try? c.decode(String.self, forKey: .branchRootId)) ?? ""
-            branchOrder = (try? c.decode(Int.self, forKey: .branchOrder)) ?? 0
-            trashedAt = (try? c.decode(Int64.self, forKey: .trashedAt)) ?? 0
-            tramaNarrative = try c.decodeIfPresent(NarrativeState.self, forKey: .tramaNarrative)
+            projects = try c.decode([ProjectBackup].self, forKey: .projects)
+            activeProjectID = (try? c.decode(String.self, forKey: .activeProjectID)) ?? ""
         }
 
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(formatVersion, forKey: .formatVersion)
             try c.encode(createdAt, forKey: .createdAt)
-            try c.encode(projectId, forKey: .projectId)
-            try c.encode(title, forKey: .title)
-            try c.encode(synopsis, forKey: .synopsis)
-            try c.encode(snapshot, forKey: .snapshot)
-            try c.encode(sourceText, forKey: .sourceText)
-            try c.encode(translations, forKey: .translations)
-            try c.encode(universeEntries, forKey: .universeEntries)
-            try c.encode(coverImageBase64, forKey: .coverImageBase64)
-            try c.encode(branchRootId, forKey: .branchRootId)
-            try c.encode(branchOrder, forKey: .branchOrder)
-            try c.encode(trashedAt, forKey: .trashedAt)
-            try c.encodeIfPresent(tramaNarrative, forKey: .tramaNarrative)
+            try c.encode(settings, forKey: .settings)
+            try c.encode(projects, forKey: .projects)
+            try c.encode(activeProjectID, forKey: .activeProjectID)
         }
     }
 
+    enum AnyArchive {
+        case projects(ProjectArchivePayload)
+        case full(FullBackupPayload)
 
-    /// Android 存档里的世界书条目（仅用于导入兼容 Android 备份）。
-    private struct ArchivedUniverseJSON: Decodable {
-        var id: String?
-        var title: String?
-        var content: String?
-        var enabled: Bool?
-        var keywords: String?
-        var dynamic: Bool?
-    }
-
-    /// Android 存档里的 `TranslationRecord`（仅用于导入兼容 Android 备份）。
-    private struct ArchivedTranslationJSON: Decodable {
-        var target: String?
-        var sourceHash: String?
-        var index: Int?
-        var chunkHash: String?
-        var text: String?
-        var model: String?
-    }
-
-
-    // MARK: 编解码
-
-
-    /// 任意 JSON 的透传包装。
-    struct AnyCodable: Codable {
-        let raw: Any
-
-        init(from decoder: Decoder) throws {
-            let single = try decoder.singleValueContainer()
-            if let v = try? single.decode([String: AnyCodable].self) {
-                raw = v.mapValues(\.raw)
-            } else if let v = try? single.decode([AnyCodable].self) {
-                raw = v.map(\.raw)
-            } else if let v = try? single.decode(String.self) {
-                raw = v
-            } else if let v = try? single.decode(Int.self) {
-                raw = v
-            } else if let v = try? single.decode(Double.self) {
-                raw = v
-            } else if let v = try? single.decode(Bool.self) {
-                raw = v
-            } else if single.decodeNil() {
-                raw = NSNull()
-            } else {
-                throw DecodingError.dataCorruptedError(
-                    in: single,
-                    debugDescription: "不支持的 JSON 值"
-                )
-            }
-        }
-
-        init(raw: Any) { self.raw = raw }
-
-        func encode(to encoder: Encoder) throws {
-            var single = encoder.singleValueContainer()
-            switch raw {
-            case let v as [String: Any]:
-                try single.encode(v.mapValues { AnyCodable(raw: $0) })
-            case let v as [Any]:
-                try single.encode(v.map { AnyCodable(raw: $0) })
-            case let v as String:
-                try single.encode(v)
-            case let v as Int:
-                try single.encode(v)
-            case let v as Int64:
-                try single.encode(v)
-            case let v as Double:
-                try single.encode(v)
-            case let v as Bool:
-                try single.encode(v)
-            default:
-                try single.encodeNil()
+        var projects: [ProjectBackup] {
+            switch self {
+            case .projects(let payload): return payload.projects
+            case .full(let payload): return payload.projects
             }
         }
     }
 
-    // MARK: - 编解码器
+    // MARK: - 打包与读取
 
-    /// 内部日期统一走 ISO8601，和 `FileStore` 落盘时一致。
-    static let jsonEncoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        return encoder
-    }()
+    static func makeProjectArchive(_ projects: [ProjectBackup]) throws -> Data {
+        guard !projects.isEmpty else { throw ArchiveError.emptyProjectArchive }
+        let payload = ProjectArchivePayload(projects: projects)
+        let envelope = PlainEnvelope(format: projectFormat, payload: payload)
+        do {
+            return try jsonEncoder.encode(envelope)
+        } catch {
+            throw ArchiveError.createFailed
+        }
+    }
 
-    static let jsonDecoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
-    }()
+    static func makeFullArchive(
+        settings: AppSettings,
+        projects: [ProjectBackup],
+        activeProjectID: String = ""
+    ) throws -> Data {
+        let payload = FullBackupPayload(
+            settings: settings,
+            projects: projects,
+            activeProjectID: activeProjectID
+        )
+        let envelope = PlainEnvelope(format: fullFormat, payload: payload)
+        do {
+            return try jsonEncoder.encode(envelope)
+        } catch {
+            throw ArchiveError.createFailed
+        }
+    }
 
-    /// 将 `DecodingError` 转换为用户可读的提示信息：明确指出缺失的具体键名或类型不匹配的字段。
-    ///
-    /// 导入失败时避免只报「备份内容损坏」导致用户无法排查，供 `corruptedDetail` 拼接具体字段原因。
-    static func decodeDetail(_ error: Error) -> String {
-        guard let decoding = error as? DecodingError else {
-            return error.localizedDescription
+    static func readProjectArchive(_ data: Data) throws -> ProjectArchivePayload {
+        let header = try decodeHeader(data, kind: .project)
+        guard header.format == projectFormat else {
+            throw ArchiveError.unsupportedFormat
         }
-        func path(_ codingPath: [CodingKey], appending key: String? = nil) -> String {
-            var keys = codingPath.map(\.stringValue)
-            if let key { keys.append(key) }
-            return keys.isEmpty ? "根 JSON" : keys.joined(separator: ".")
+        let envelope: PlainEnvelope<ProjectArchivePayload>
+        do {
+            envelope = try jsonDecoder.decode(PlainEnvelope<ProjectArchivePayload>.self, from: data)
+        } catch {
+            throw ArchiveError.corruptedDetail(isFull: false, detail: decodingDescription(error))
         }
-        switch decoding {
-        case .keyNotFound(let key, let context):
-            return "缺少字段 \(path(context.codingPath, appending: key.stringValue))"
-        case .typeMismatch(let type, let context):
-            return "字段 \(path(context.codingPath)) 的类型不是 \(type)"
-        case .valueNotFound(let type, let context):
-            return "字段 \(path(context.codingPath)) 是 null，应为 \(type)"
-        case .dataCorrupted(let context):
-            return "\(path(context.codingPath)) 无法解析：\(context.debugDescription)"
-        @unknown default:
-            return decoding.localizedDescription
+        try validate(envelope.payload)
+        return envelope.payload
+    }
+
+    static func readFullBackup(_ data: Data) throws -> FullBackupPayload {
+        let header = try decodeHeader(data, kind: .full)
+        guard header.format == fullFormat else {
+            throw ArchiveError.unsupportedFormat
         }
+        let envelope: PlainEnvelope<FullBackupPayload>
+        do {
+            envelope = try jsonDecoder.decode(PlainEnvelope<FullBackupPayload>.self, from: data)
+        } catch {
+            throw ArchiveError.corruptedDetail(isFull: true, detail: decodingDescription(error))
+        }
+        try validate(envelope.payload)
+        return envelope.payload
+    }
+
+    static func openAny(_ data: Data) throws -> AnyArchive {
+        let header = try decodeHeader(data, kind: .full)
+        if header.format == fullFormat {
+            return .full(try readFullBackup(data))
+        }
+        if header.format == projectFormat {
+            return .projects(try readProjectArchive(data))
+        }
+        throw ArchiveError.unsupportedFormat
+    }
+
+    private static func decodeHeader(_ data: Data, kind: Kind) throws -> EnvelopeHeader {
+        guard !data.isEmpty else { throw ArchiveError.emptyOrDamaged }
+        guard data.count <= maxBytes else { throw ArchiveError.fileTooLarge(isFull: kind.isFull) }
+        let header: EnvelopeHeader
+        do {
+            header = try jsonDecoder.decode(EnvelopeHeader.self, from: data)
+        } catch {
+            throw ArchiveError.notAnArchive(isFull: kind.isFull)
+        }
+        guard header.compression == plainCompressionName else {
+            throw ArchiveError.unsupportedCompression
+        }
+        guard header.version == envelopeVersion else {
+            throw kind.isFull ? ArchiveError.payloadVersionUnsupported : ArchiveError.projectVersionUnsupported
+        }
+        return header
+    }
+
+    private static func decodingDescription(_ error: Error) -> String {
+        if let decoding = error as? DecodingError {
+            switch decoding {
+            case .keyNotFound(let key, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return "缺少字段 \(path.isEmpty ? key.stringValue : "\(path).\(key.stringValue)")"
+            case .typeMismatch(_, let ctx), .valueNotFound(_, let ctx), .dataCorrupted(let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return path.isEmpty ? ctx.debugDescription : "\(path)：\(ctx.debugDescription)"
+            @unknown default:
+                return decoding.localizedDescription
+            }
+        }
+        return error.localizedDescription
+    }
+}
+
+private struct ArchiveAnyValue: Decodable {
+    init(from decoder: Decoder) throws {
+        _ = try? decoder.singleValueContainer()
     }
 }

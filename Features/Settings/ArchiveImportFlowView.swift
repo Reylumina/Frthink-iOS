@@ -148,9 +148,8 @@ struct ArchiveImportFlowView: View {
     private func detailLine(_ book: ArchiveBookSummary) -> String {
         var parts: [String] = []
         if book.messageCount > 0 { parts.append("对话 \(book.messageCount) 条") }
-        if book.characterCardCount > 0 { parts.append("人物卡 \(book.characterCardCount) 张") }
-        if book.worldbookCount > 0 { parts.append("世界书 \(book.worldbookCount) 条") }
-        if book.eventCount > 0 { parts.append("事件卡 \(book.eventCount) 张") }
+        if book.entityPageCount > 0 { parts.append("档案 \(book.entityPageCount) 页") }
+        if book.eventCount > 0 { parts.append("剧情事件 \(book.eventCount) 条") }
         if book.sourceCharacters > 0 { parts.append("原文 \(book.sourceCharacters.formatted()) 字") }
         return parts.isEmpty ? "正文为空" : parts.joined(separator: "，")
     }

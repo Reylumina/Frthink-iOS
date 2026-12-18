@@ -25,7 +25,7 @@ enum WorldRulesWorkflow {
         } else {
             selected = Self.pendingUserMessages(
                 session.payload.messages,
-                summarized: session.payload.world.summarizedMessageIDs
+                summarized: session.payload.ruleSummary.summarizedMessageIDs
             )
         }
         let recentMessages = selected
@@ -68,7 +68,7 @@ enum WorldRulesWorkflow {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         let messages = PromptComposer.longTermRulesMessages(
-            existingLog: existingRulesLog.isEmpty ? session.payload.world.longTermRules : existingRulesLog,
+            existingLog: existingRulesLog.isEmpty ? session.payload.ruleSummary.rulesText : existingRulesLog,
             recentUserMessages: recentMessages
         )
         let budget: PromptBudget
@@ -129,13 +129,13 @@ enum WorldRulesWorkflow {
         }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         // 先写副本：取消时连副本都不回写，摘要、历史版本和更新时间都不动。
-        var world = session.payload.world
+        var summary = session.payload.ruleSummary
         switch Self.applyRulesResult(
             text,
             selected: selected,
             now: now,
             cancelled: Task.isCancelled,
-            world: &world
+            summary: &summary
         ) {
         case .cancelled:
             // 检查之后才到的取消：同样按「已停止」上报，不落盘。
@@ -143,7 +143,7 @@ enum WorldRulesWorkflow {
         case .unchanged:
             return RulesOutcome(updated: false)
         case .updated:
-            session.payload.world = world
+            session.payload.ruleSummary = summary
             let existingSet = Set(
                 session.ensureNarrativeState(settingsCorpusLibraries: store.settings.corpusLibraries)
                     .currentState()
@@ -203,13 +203,13 @@ enum WorldRulesWorkflow {
         selected: [ChatMessage],
         now: Int64,
         cancelled: Bool,
-        world: inout WorldBook
+        summary: inout RuleSummaryState
     ) -> RulesCommit {
         guard !cancelled else { return .cancelled }
         let keys = selected.map {
             SummaryKey.messageKey(id: $0.id, content: $0.content)
         }
-        return world.applySummaryUpdate(content: text, newKeys: keys, now: now)
+        return summary.applySummaryUpdate(content: text, newKeys: keys, now: now)
             ? .updated
             : .unchanged
     }

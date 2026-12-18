@@ -516,7 +516,6 @@ final class WriterController {
             manuscript: manuscript,
             // 预算重试时排除当前已持久化的用户指令消息，避免重复追加。
             messages: session.payload.messages.filter { $0.id != excludingMessageID },
-            world: session.payload.world,
             settings: store.settings,
             projectID: session.project.id,
             enabledUniverseEntryIDs: session.payload.enabledUniverseEntryIDs,

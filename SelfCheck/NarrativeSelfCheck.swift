@@ -631,135 +631,35 @@ extension SelfCheck {
             return "分文件加密 + 孤立实体读写 + 损坏拦截 ok"
         }
 
-        // 验证旧版存档导入可初始化叙事状态并完整保留深度蒸馏资产与逐字规则。
-        check("narrative.legacyArchiveImport") {
+        // 验证 Trama v2 全量存档导入可完整恢复叙事状态、独立实体页与逐字规则。
+        check("narrative.archiveImportAndRestore") {
             let root = FileManager.default.temporaryDirectory
-                .appendingPathComponent("legacy-import-\(UUID().uuidString)")
+                .appendingPathComponent("trama-import-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: root) }
             let files = FileStore(root: root)
 
-            let androidData = try ArchiveFixture.androidFullBackup()
-            let openedAndroid = try Archive.openAny(androidData)
-            let androidBackups = openedAndroid.projects
-            let androidImported = try Archive.restore(
-                androidBackups,
+            let fullData = try ArchiveFixture.tramaFullBackup()
+            let opened = try Archive.openAny(fullData)
+            let imported = try Archive.restore(
+                opened.projects,
                 into: files,
                 ownerID: "local-owner"
             )
-            try expect(androidImported.count == 2, "全量备份样本应导入 2 本书")
-            if let firstPayload = try? files.loadVerifiedFullPayload(ArchiveFixture.firstProjectID) {
-                let firstWS = LegacyArchiveImporter.importFromPayload(
-                    firstPayload,
-                    projectID: ArchiveFixture.firstProjectID,
-                    projectTitle: androidImported.first?.title ?? "",
-                    settingsCorpusLibraries: []
-                ).workspace
-                try expect(
-                    firstWS.migratedFromLegacyAt != nil
-                        && firstWS.entityPages.count >= 3
-                        && !firstWS.directives.activeDirectives().isEmpty,
-                    "备份首本书应可从旧版 payload 迁移初始化叙事状态"
-                )
+            try expect(imported.count == 2, "全量备份样本应导入 2 本书")
+            guard case .loaded(let firstWS) = files.narrative.loadWorkspaceState(projectID: ArchiveFixture.firstProjectID) else {
+                throw Failure(message: "导入后应能加载首本书的叙事状态")
             }
-
-            let projectID = "distill-book"
-            let title = "雾港夜行录"
-            var world = WorldBook()
-            world.styleTemplate = "短句压迫感为主；对白不加多余副词；感官锚定雨声与铁锈。"
-            world.styleNotes = "动作桥段切忌空洞四字堆砌"
-            world.longTermRules = "主角左手有旧伤不可无故使重剑。\n全书严格保持第一人称限知视角。"
-            world.summaryEnabled = true
-            world.characters = [
-                CharacterCard(
-                    id: "c_lin",
-                    name: "林昭",
-                    identity: "旧书店店主",
-                    personality: "冷静寡言",
-                    voice: "句尾常收在名词，反问克制",
-                    goals: "查明玄铁令来源",
-                    boundaries: "绝不出卖师兄\n不伤无辜百姓",
-                    aliases: ["阿昭"],
-                    personalMemory: "十年前见过同一枚家徽"
-                )
-            ]
-            world.worldbookEntries = [
-                WorldbookEntry(
-                    id: "wb_on",
-                    title: "雾港潮汐历",
-                    body: "每月初一雾港退潮露出一截古石阶。",
-                    enabled: true
-                ),
-                WorldbookEntry(
-                    id: "wb_off",
-                    title: "废弃设定",
-                    body: "不应导入禁用词条。",
-                    enabled: false
-                ),
-            ]
-
-            let payload = ProjectPayload(
-                manuscript: "第一章 夜雨\n林昭推开木门，檐角雨水顺着石阶滴落。",
-                chapters: [Chapter(title: "第一章 夜雨", location: 0)],
-                world: world,
-                assistantSupplement: "禁止跳过打斗细节直接总结结果。"
-            )
-            let corpusLibraries = [
-                CorpusLibrary(
-                    id: "lib-style",
-                    name: "本书节选 · \(title)",
-                    entries: [
-                        CorpusEntry(
-                            source: title,
-                            title: "质心段·动作短句",
-                            text: "风声掠过砖缝。他反手扣住刀柄，没回头。",
-                            category: "仿写样本"
-                        ),
-                        CorpusEntry(
-                            source: title,
-                            title: "变奏段·茶席对白",
-                            text: "“茶凉了。”\n“那就添炭。”",
-                            category: "仿写样本"
-                        ),
-                    ],
-                    enabled: true,
-                    projectID: projectID
-                )
-            ]
-            let importedWorkspace = LegacyArchiveImporter.importFromPayload(
-                payload,
-                projectID: projectID,
-                projectTitle: title,
-                settingsCorpusLibraries: corpusLibraries
-            ).workspace
+            let state = try firstWS.materializedState()
             try expect(
-                importedWorkspace.preservedStyle.styleTemplate == world.styleTemplate
-                    && importedWorkspace.preservedStyle.styleNotes == world.styleNotes
-                    && importedWorkspace.preservedStyle.exemplars.count == 2
-                    && importedWorkspace.preservedStyle.centroidExemplar?.title == "质心段·动作短句",
-                "深度蒸馏模板、笔记与代表节选必须原封保留"
-            )
-
-            let renderedRules = importedWorkspace.directives.renderedAuthorityBlock()
-            try expect(
-                renderedRules.contains("主角左手有旧伤不可无故使重剑。")
-                    && renderedRules.contains("禁止跳过打斗细节直接总结结果。")
-                    && !renderedRules.contains("参考"),
-                "长期规则与补充指令应逐字进入规则账本且不含弱化表述"
-            )
-
-            let state = try importedWorkspace.materializedState()
-            try expect(
-                state.entityPages["c_lin"]?.hardBoundaries.count == 2
-                    && state.entityPages["wb_on"]?.kind == .lore
-                    && state.entityPages["wb_off"] == nil,
-                "角色独立页、启用世界书应落位，禁用词条应跳过"
+                state.entityPages.count == 3
+                    && !state.directiveLedger.activeDirectives().isEmpty,
+                "恢复后的叙事状态应保留全部独立档案页与逐字规则"
             )
             try expect(
                 state.bookIndexLines(maxLines: 200).count <= 200,
                 "目录索引行数不得越界"
             )
-
-            return "深度蒸馏保留 + 逐字规则 + 独立页导入 ok"
+            return "Trama v2 存档叙事恢复 ok"
         }
 
 

@@ -41,10 +41,7 @@ struct PromptBlock {
     }
 }
 
-/// 规格 §1「主写作请求的块顺序」的装配输入。
-///
-/// 字段与 §1 的 14 行一一对应（第 14 行是历史消息，不进这里）。iOS 侧
-/// `WorldBook` 没有的设置项留空即可，空字段对应的块不会出现（规格 §1 各条都写明「空 → 不生成块」）。
+/// 提示词块预览与装配输入，空字段对应的块不会生成。
 struct PromptAssembly {
     struct Skill {
         var id: String
@@ -93,8 +90,6 @@ struct PromptAssembly {
     var corpus: [Corpus] = []
     /// 第 9 块：项目世界书词条（P10）。
     var worldbooks: [Worldbook] = []
-    /// 第 10 块：人物卡（P11）。
-    var characters: [CharacterCard] = []
     /// 第 11 块：长期规则摘要（P12）。为空则整块不出现。
     var conversationSummary: String = ""
     /// 第 12 块：正文（P13）。
@@ -118,26 +113,8 @@ struct PromptAssembly {
         if !plotOutline.isEmpty { ids.append("world:plot-outline") }
         ids.append(contentsOf: corpus.map { "corpus:\($0.libraryID):\($0.entryID)" })
         ids.append(contentsOf: worldbooks.map { "worldbook:\($0.id)" })
-        ids.append(contentsOf: characters.map { "character:\($0.id)" })
         if !conversationSummary.isEmpty { ids.append("summary:long-term") }
         if !body.isEmpty { ids.append("body:authoritative") }
         return ids
-    }
-
-    /// 从 iOS 的 `WorldBook` 映射，统一复用完整装配逻辑以保证门控规则一致。
-    static func from(
-        world: WorldBook,
-        manuscript: String,
-        bodyRange: PromptLibrary.BodyRange = .full
-    ) -> PromptAssembly {
-        from(
-            world: world,
-            manuscript: manuscript,
-            assistantSupplement: "",
-            settings: AppSettings(),
-            projectID: "",
-            enabledUniverseEntryIDs: [],
-            bodyRange: bodyRange
-        )
     }
 }

@@ -3,50 +3,6 @@
 import Foundation
 import SwiftUI
 
-/// 阅读页的 `@AppStorage` 键。设置项全局共用一份；书签和阅读位置按书各存一份。
-enum ReaderStorageKey {
-    static let fontSize = "reader.fontSize"
-    static let lineHeight = "reader.lineHeight"
-    static let mode = "reader.mode"
-
-    static func bookmark(_ projectID: String) -> String {
-        "reader.bookmark.\(projectID)"
-    }
-
-    static func position(_ projectID: String) -> String {
-        "reader.position.\(projectID)"
-    }
-}
-
-/// 阅读区的排版与配色换算。
-enum ReaderStyle {
-    static func page(for palette: EditorialPalette) -> Color {
-        palette.page
-    }
-
-    static func ink(for palette: EditorialPalette) -> Color {
-        palette.ink
-    }
-
-    static func bodyFont(size: CGFloat) -> Font {
-        Font.system(size: size, weight: .regular)
-    }
-
-    /// 将行距倍数转换为额外行间距。
-    static func lineSpacing(size: CGFloat, lineHeight: Double) -> CGFloat {
-        max(0, size * CGFloat(lineHeight - 1))
-    }
-
-    /// 正文栏最大宽度：每行不超过 36 个汉字（DESIGN §2.3、§5.3）。
-    static func bodyMaxWidth(size: CGFloat) -> CGFloat {
-        size * 36
-    }
-
-    static func highlightColor(current: Bool, palette: EditorialPalette) -> Color {
-        current ? palette.accent.opacity(0.45) : palette.accent.opacity(0.24)
-    }
-}
-
 /// 阅读显示设置面板。
 struct DisplaySettingsSheet: View {
     @Binding var fontSize: Double

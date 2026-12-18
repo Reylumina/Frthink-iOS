@@ -477,7 +477,6 @@ extension SelfCheck {
                     action: .send(instruction: "林昭回忆栈桥下黑漆铁锚的云纹"),
                     manuscript: fullBody,
                     messages: [],
-                    world: WorldBook(),
                     settings: fallbackSettings,
                     projectID: "p-fallback",
                     enabledUniverseEntryIDs: [],
@@ -549,10 +548,6 @@ extension SelfCheck {
             try files.saveSettings(settings)
 
             let store = AppStore(fileStore: files)
-            var world = WorldBook()
-            world.characters = [
-                CharacterCard(id: "c_lin", name: "林昭", identity: "守码头人"),
-            ]
             let initialPage0 = "第一章 雨夜\n林昭提着灯走过石阶。\n\n"
             let assistantDraft =
                 "林昭走上栈桥时，檐角冷雨顺着帽檐滴落。他仿佛某种宿命般不由得停住，"
@@ -564,13 +559,16 @@ extension SelfCheck {
                 messages: [
                     ChatMessage(id: "m_user", role: .user, content: "续写走上栈桥"),
                     draftMsg,
-                ],
-                world: world
+                ]
             )
             try files.savePayload(payload, projectID: project.id)
             try files.saveBody(initialPage0, chapters: [], projectID: project.id)
 
             let session = store.openSession(for: project)
+            _ = try session.commitNarrativeDelta(
+                PlotNodeDelta(entityPageUpserts: [EntityPage(id: "c_lin", kind: .character, name: "林昭", identity: "守码头人")]),
+                summary: "初始化人物"
+            )
             let baseline = session.ensureNarrativeState(
                 settingsCorpusLibraries: store.settings.corpusLibraries
             )

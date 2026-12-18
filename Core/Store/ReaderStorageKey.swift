@@ -1,0 +1,16 @@
+import Foundation
+
+/// 阅读页的 `@AppStorage` 键。设置项全局共用一份；书签和阅读位置按书各存一份。
+enum ReaderStorageKey {
+    static let fontSize = "reader.fontSize"
+    static let lineHeight = "reader.lineHeight"
+    static let mode = "reader.mode"
+
+    static func bookmark(_ projectID: String) -> String {
+        "reader.bookmark.\(projectID)"
+    }
+
+    static func position(_ projectID: String) -> String {
+        "reader.position.\(projectID)"
+    }
+}

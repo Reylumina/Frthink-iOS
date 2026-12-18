@@ -181,7 +181,6 @@ extension SelfCheck {
                 action: .send(instruction: "继续写城楼"),
                 manuscript: longBody,
                 messages: [],
-                world: WorldBook(),
                 settings: settings,
                 projectID: "trim-book",
                 enabledUniverseEntryIDs: [],
@@ -484,11 +483,10 @@ extension SelfCheck {
                 readOnly: true
             )
             _ = syncSession.ensureNarrativeState()
-            syncSession.payload.world.styleTemplate = "短句白描，重动作少形容。"
-            syncSession.syncCorpusLibrariesIntoNarrativeState([])
+            syncSession.updateStyleTemplate("短句白描，重动作少形容。")
             try expect(
-                syncSession.narrativeState?.preservedStyle.styleTemplate == "短句白描，重动作少形容。",
-                "仿写模板变更应同步进叙事状态"
+                syncSession.styleTemplate == "短句白描，重动作少形容。",
+                "仿写模板变更应写入叙事状态"
             )
 
             return "实时账本 + 纯因果图谱 + 多端工具请求 + BM25 回退 + 规划目标 + 同步联动 ok"

@@ -7,7 +7,6 @@ enum ArchiveError: LocalizedError {
     case notAnArchive(isFull: Bool)
     case unsupportedFormat
     case unsupportedCompression
-    case decompressedTooLarge
     case corrupted(isFull: Bool)
     /// 解码失败，附带具体原因（缺失键名或字段类型异常）。
     case corruptedDetail(isFull: Bool, detail: String)
@@ -37,10 +36,8 @@ enum ArchiveError: LocalizedError {
             return "不支持的备份文件格式"
         case .unsupportedCompression:
             return "备份压缩格式无效"
-        case .decompressedTooLarge:
-            return "解压后的备份超过 \(Archive.maxBytesText)"
         case .corrupted(let isFull):
-            return isFull ? "备份内容损坏" : "备份内容损坏或无法解压"
+            return isFull ? "备份内容损坏" : "备份内容损坏或无法解析"
         case .corruptedDetail(_, let detail):
             return "备份内容无法解析：\(detail)"
         case .payloadVersionUnsupported:

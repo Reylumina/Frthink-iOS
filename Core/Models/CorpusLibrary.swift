@@ -1,12 +1,37 @@
 import Foundation
 
-/// 语料收集库（规格 01 §8）。
-///
-/// 原版 `CorpusLibrary` 的字段是 `id, name, enabled, collections, revision,
-/// rules, entries, processedKeys, deletedTextKeys, classifiedKeys`，并且库可以
-/// 嵌套集合；iOS 这里只保留一层，多库靠 `AppSettings.corpusLibraries` 平铺。
-///
-/// 条目复用 `CorpusEntry`（`World.swift`），不在这里重复定义。
+/// 语料收集库条目。
+struct CorpusEntry: Identifiable, Codable, Hashable {
+    var id: String
+    /// 来源片段编号（如 `C0`、`C1` 或 `distill-1`）。
+    var source: String
+    var title: String
+    /// 逐字节选原文。
+    var text: String
+    var category: String
+    var tags: [String]
+    var createdAt: Date
+
+    init(
+        id: String = UUID().uuidString,
+        source: String,
+        title: String,
+        text: String,
+        category: String = "",
+        tags: [String] = [],
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.source = source
+        self.title = title
+        self.text = text
+        self.category = category
+        self.tags = tags
+        self.createdAt = createdAt
+    }
+}
+
+/// 语料收集库。
 struct CorpusLibrary: Identifiable, Codable, Hashable {
     var id: String
     var name: String

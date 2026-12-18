@@ -627,7 +627,7 @@ extension WriterController {
         )
         guard used * 100 >= limit * threshold else { return }
 
-        let summarized = Set(session.payload.world.summarizedMessageIDs)
+        let summarized = Set(session.payload.ruleSummary.summarizedMessageIDs)
         let unsummarized = session.payload.messages
             .filter { $0.role == .user && !summarized.contains($0.id) }
             .suffix(12)
@@ -653,8 +653,8 @@ extension WriterController {
                     store: store,
                     sourceMessages: pendingMessages
                 )
-                for id in ids where !session.payload.world.summarizedMessageIDs.contains(id) {
-                    session.payload.world.summarizedMessageIDs.append(id)
+                for id in ids where !session.payload.ruleSummary.summarizedMessageIDs.contains(id) {
+                    session.payload.ruleSummary.summarizedMessageIDs.append(id)
                 }
                 session.scheduleSave()
             } catch {

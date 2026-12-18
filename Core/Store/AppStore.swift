@@ -23,8 +23,6 @@ final class AppStore {
     let fileStore: FileStore
     /// 当前活跃书稿 ID（由 `RootView` 维护）；内存警告时保护当前会话不被驱逐。
     @ObservationIgnored var activeProjectID: String?
-    /// 项目被移入回收站、彻底删除或重置时取消其后台叙事同步任务（由 App 层注入，避免 Core 依赖 Features）。
-    @ObservationIgnored var onCancelProjectSync: ((String) -> Void)?
     /// 会话缓存（`@ObservationIgnored`）：在 `RootView` 求值 body 时填充，
     /// 若参与观察会触发周期性重绘。
     /// 如果算作被观察属性，写入就会变成「在视图更新期间改状态」。
@@ -340,7 +338,7 @@ final class AppStore {
     func trash(_ project: Project) {
         guard let idx = projects.firstIndex(where: { $0.id == project.id }) else { return }
         cancelWorldTask(for: project.id)
-        onCancelProjectSync?(project.id)
+        CommitCoordinator.cancelPendingSync(projectID: project.id)
         var p = projects[idx]
         p.trashedAt = Date()
         projects[idx] = p
@@ -354,7 +352,7 @@ final class AppStore {
 
     func deleteForever(_ project: Project) {
         cancelWorldTask(for: project.id)
-        onCancelProjectSync?(project.id)
+        CommitCoordinator.cancelPendingSync(projectID: project.id)
         do {
             try fileStore.deleteProject(project.id)
         } catch {
@@ -368,7 +366,7 @@ final class AppStore {
     /// 重置指定书目的设定、剧情、规则与对话状态，正文、章节与译文保持不变。
     func resetBookState(_ project: Project) {
         cancelWorldTask(for: project.id)
-        onCancelProjectSync?(project.id)
+        CommitCoordinator.cancelPendingSync(projectID: project.id)
         let session = openSession(for: project)
         session.resetBookState()
         touch(project)

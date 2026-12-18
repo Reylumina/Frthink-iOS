@@ -708,13 +708,7 @@ struct AppSettings: Codable {
     var narrativeSyncProviderID: String
     /// 「摘要模型」：空串表示复用当前供应方的模型。
     var summaryModel: String
-    /// 「世界建立」：改写 P18「世界建立要求」的正文；空串表示用出厂值。
-    var worldBuildInstruction: String
-    /// 「剧情归纳预设」：改写 P19 素材归纳的正文；空串表示用出厂值。
-    var plotOutlineInstruction: String
-    /// 「仿写归纳预设」：改写 P19 素材归纳的正文；空串表示用出厂值。
-    var imitationInstruction: String
-    /// 自动对话摘要（APK `autoConversationSummary`）。
+    /// 自动对话摘要。
     var autoConversationSummary: Bool
     /// 摘要触发阈值（百分比）。
     var conversationSummaryThresholdPercent: Int
@@ -743,9 +737,6 @@ struct AppSettings: Codable {
         translationProviderID: String = "",
         narrativeSyncProviderID: String = "",
         summaryModel: String = "",
-        worldBuildInstruction: String = "",
-        plotOutlineInstruction: String = "",
-        imitationInstruction: String = "",
         autoConversationSummary: Bool = false,
         conversationSummaryThresholdPercent: Int = 95,
         excludeAssistantChatHistory: Bool = false,
@@ -783,9 +774,6 @@ struct AppSettings: Codable {
         self.translationProviderID = translationProviderID
         self.narrativeSyncProviderID = narrativeSyncProviderID
         self.summaryModel = summaryModel
-        self.worldBuildInstruction = worldBuildInstruction
-        self.plotOutlineInstruction = plotOutlineInstruction
-        self.imitationInstruction = imitationInstruction
         self.autoConversationSummary = autoConversationSummary
         self.conversationSummaryThresholdPercent = conversationSummaryThresholdPercent
         self.excludeAssistantChatHistory = excludeAssistantChatHistory
@@ -860,12 +848,6 @@ struct AppSettings: Codable {
         narrativeSyncProviderID =
             (try? c.decode(String.self, forKey: .narrativeSyncProviderID)) ?? ""
         summaryModel = (try? c.decode(String.self, forKey: .summaryModel)) ?? ""
-        worldBuildInstruction =
-            (try? c.decode(String.self, forKey: .worldBuildInstruction)) ?? ""
-        plotOutlineInstruction =
-            (try? c.decode(String.self, forKey: .plotOutlineInstruction)) ?? ""
-        imitationInstruction =
-            (try? c.decode(String.self, forKey: .imitationInstruction)) ?? ""
         autoConversationSummary =
             (try? c.decode(Bool.self, forKey: .autoConversationSummary)) ?? false
         conversationSummaryThresholdPercent =

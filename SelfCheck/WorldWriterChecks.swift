@@ -4,48 +4,6 @@ import Foundation
 extension SelfCheck {
     @MainActor
     static func runWorldAndWriterChecks() {
-        // P11/P53 的块形状是「一行一个字段：值」。字段值中的换行符在渲染时需替换为「；」。
-        check("world.fieldOneLine") {
-            let mergedPersonality = "冷静。\n克制。"
-            let card = CharacterCard(
-                name: "林昭",
-                personality: mergedPersonality,
-                relationshipAttitudes: "对沈默：信任。\n对店主：警惕。",
-                customEntries: [
-                    CharacterCard.CustomEntry(title: "口癖", body: "嗯。\n哦。")
-                ]
-            )
-            let block = PromptLibrary.characterBlock(for: card)
-            for line in block.split(separator: "\n", omittingEmptySubsequences: false) {
-                guard !line.hasPrefix("# ") else { continue }
-                try expect(line.contains("："), "人物卡出现无标签续行：\(line)")
-            }
-            try expect(
-                block.contains("性格：冷静。；克制。"),
-                "字段内换行没有压成「；」：\(block)"
-            )
-
-            let events = PromptComposer.renderEvents([
-                EventCard(
-                    title: "雨夜来客",
-                    scene: "旧书店。\n雨声很密。",
-                    characters: ["林昭"],
-                    cause: "找书。\n顺路。",
-                    development: "进门。",
-                    consequence: "相认。"
-                )
-            ])
-            for line in events.split(separator: "\n", omittingEmptySubsequences: false) {
-                guard !line.hasPrefix("【") else { continue }
-                try expect(line.contains("："), "事件卡出现无标签续行：\(line)")
-            }
-            try expect(
-                events.contains("起因：找书。；顺路。"),
-                "事件字段换行没有压平：\(events)"
-            )
-            return "人物卡/事件卡字段单行渲染 ok"
-        }
-
         // 说明文字包含括号时不可误作为 JSON 截断边界；代码块围栏需支持正确提取。
         check("world.jsonExtraction") {
             let withNote = "先说明一下（[别名] 也要写全）：\n{\"characters\":[{\"name\":\"林昭\"}]}"
@@ -98,69 +56,48 @@ extension SelfCheck {
         // 长期规则「停止」：请求返回后若被取消，禁止写入摘要与新增历史版本；
         // 调用方接收到 .cancelled 时跳过写盘。
         check("world.rulesCancelKeepsSummary") {
-            var world = WorldBook()
-            _ = world.applySummaryUpdate(content: "旧规则", newKeys: [], now: 100)
-            let revisions = world.summaryPreviousRevisions
-            let updatedAt = world.summaryUpdatedAt
+            var summary = RuleSummaryState()
+            _ = summary.applySummaryUpdate(content: "旧规则", newKeys: [], now: 100)
+            let revisions = summary.previousRevisions
+            let updatedAt = summary.updatedAt
             let selected = [ChatMessage(id: "u1", role: .user, content: "新要求")]
 
-            var cancelledWorld = world
+            var cancelledSummary = summary
             let cancelledCommit = WorldRulesWorkflow.applyRulesResult(
                 "新规则",
                 selected: selected,
                 now: 200,
                 cancelled: true,
-                world: &cancelledWorld
+                summary: &cancelledSummary
             )
             try expect(
                 cancelledCommit == .cancelled,
                 "取消后应返回 cancelled，实际 \(cancelledCommit)"
             )
-            try expect(cancelledWorld.longTermRules == "旧规则", "取消后规则被改写")
+            try expect(cancelledSummary.rulesText == "旧规则", "取消后规则被改写")
             try expect(
-                cancelledWorld.summaryPreviousRevisions == revisions,
+                cancelledSummary.previousRevisions == revisions,
                 "取消后历史版本变了"
             )
             try expect(
-                cancelledWorld.summaryUpdatedAt == updatedAt,
+                cancelledSummary.updatedAt == updatedAt,
                 "取消后更新时间变了"
             )
 
-            // 对照：同一份结果未取消时会写入，验证上述取消断言有效且非假阳性。
-            var appliedWorld = world
+            var appliedSummary = summary
             let appliedCommit = WorldRulesWorkflow.applyRulesResult(
                 "新规则",
                 selected: selected,
                 now: 200,
                 cancelled: false,
-                world: &appliedWorld
+                summary: &appliedSummary
             )
             try expect(appliedCommit == .updated, "未取消时应写入，实际 \(appliedCommit)")
-            try expect(appliedWorld.longTermRules == "新规则", "未取消时没有写入")
+            try expect(appliedSummary.rulesText == "新规则", "未取消时没有写入")
             return "取消不写摘要 / 不新增历史 ok"
         }
 
-        // 已有事件因上下文预算被裁减为空时，接口协议仍保持增量模式（P49/P51），不回退至初次归纳。
-        check("world.eventIncrementalContract") {
-            let messages = PromptComposer.eventMessages(
-                existingEvents: [],
-                digest: "本段正文",
-                incremental: true
-            )
-            let system = messages.first?.content ?? ""
-            try expect(
-                system.contains(PromptLibrary.eventContractIncremental),
-                "裁剪掉 P53 后退回了初次契约"
-            )
-            let user = messages.last?.content ?? ""
-            try expect(
-                !user.contains(PromptLibrary.existingPlotOutlineTitle),
-                "已有事件为空时不应生成 P53 块"
-            )
-            return "裁剪后仍走增量契约 ok"
-        }
-
-        // 取消状态归一化：世界四类任务（刷新/事件/文风/规则）统一使用该谓词判断
+        // 取消状态归一化：世界任务统一使用该谓词判断
         // 用户是否终止操作，误判将导致错误提示或将取消判定为成功。
         check("world.cancellationShape") {
             try expect(CancellationError().isLLMCancellation, "结构化取消未识别")
@@ -254,18 +191,6 @@ extension SelfCheck {
         check("writer.promptAssembly") {
             var settings = AppSettings()
             settings.globalPreset = "全局预设"
-            var world = WorldBook()
-            world.plotOutline = "旧梗概不应进提示词"
-            world.events = [
-                EventCard(
-                    title: "雨夜来客",
-                    scene: "旧书店",
-                    characters: ["林昭"],
-                    cause: "找书",
-                    development: "陌生人进门",
-                    consequence: "答应第二天帮忙"
-                )
-            ]
             let manuscript = "开头标记" + String(repeating: "甲", count: 6_000) + "末尾片段"
             var snapshot = WriterPromptSnapshot(
                 action: .send(instruction: "写到雨停"),
@@ -274,7 +199,6 @@ extension SelfCheck {
                     ChatMessage(role: .user, content: "上一轮"),
                     ChatMessage(role: .assistant, content: "上一段回复"),
                 ],
-                world: world,
                 settings: settings,
                 projectID: "writer-check",
                 enabledUniverseEntryIDs: [],
@@ -296,14 +220,9 @@ extension SelfCheck {
                 prepared.sourceIds.contains("narrative:frozen-prefix"),
                 "叙事编排前缀没有进来源列表"
             )
-            let system = prepared.messages.first?.content ?? ""
             let joinedMessages = prepared.messages.map(\.content).joined(separator: "\n")
             try expect(joinedMessages.contains("末尾片段"), "正文末尾片段没有进请求")
             try expect(!joinedMessages.contains("开头标记"), "只发末尾时仍带了正文开头")
-            try expect(
-                !system.contains("旧梗概不应进提示词"),
-                "system 前缀错误地使用了 plotOutline 死字段"
-            )
 
             snapshot.action = .continueWriting
             let continuation = WriterPromptBuilder.prepare(snapshot)
@@ -380,108 +299,11 @@ extension SelfCheck {
                     && styleRef.injectedEntryIDs == ["e1"],
                 "文风参考块应使用显式隔离标签并注入解析后的纯技法指令"
             )
-            var isolatedSettings = AppSettings()
-            isolatedSettings.corpusEnabled = true
-            isolatedSettings.corpusLibraries = [
-                CorpusLibrary(
-                    name: "本书节选 · 甲",
-                    entries: [CorpusEntry(source: "distill-1", title: "甲节选", text: "甲书正文")],
-                    enabled: true,
-                    projectID: "book-a"
-                ),
-                CorpusLibrary(
-                    name: "通用语料",
-                    entries: [CorpusEntry(source: "s1", title: "通用", text: "通用表达")],
-                    enabled: true,
-                    projectID: nil
-                ),
-            ]
-            let bookBAssembly = PromptAssembly.from(
-                world: WorldBook(),
-                manuscript: "",
-                assistantSupplement: "",
-                settings: isolatedSettings,
-                projectID: "book-b",
-                enabledUniverseEntryIDs: []
-            )
-            try expect(
-                bookBAssembly.corpus.count == 1 && bookBAssembly.corpus[0].entryName == "通用",
-                "切换书时应仅注入全局语料或本书绑定语料，不得串入他书节选"
-            )
-            let orderAssembly = PromptAssembly.from(
-                world: WorldBook(),
-                manuscript: "这是当前的权威正文末尾。",
-                assistantSupplement: "",
-                settings: AppSettings(),
-                projectID: "order-test",
-                enabledUniverseEntryIDs: []
-            )
-            let ordered = PromptComposer.writingMessages(
-                assembly: orderAssembly,
-                history: [.user("历史1"), .assistant("回复1")],
-                userInstruction: "继续",
-                fewShotMessages: [.user("【示例】雨夜长街对峙"), .assistant("风过长街。他按住刀柄，没有回头。")]
-            )
-            let fewShotIdx = ordered.firstIndex(where: { $0.content.contains("雨夜长街对峙") }) ?? Int.max
-            let bodyIdx = ordered.firstIndex(where: { $0.content.contains("这是当前的权威正文末尾") }) ?? -1
-            try expect(
-                fewShotIdx < bodyIdx,
-                "示例轮次若传入应位于权威正文之前，避免紧贴末尾干扰续写衔接"
-            )
             return "\(prepared.messages.count) 条消息 / \(prepared.estimatedInputTokens) tokens"
         }
 
         runContextEngineChecks()
         runNarrativeChecks()
-
-        // 世界刷新协议：原版 APK 刷新入口传递增量参数 true（C0592r0.java:35），
-        // 世界创建入口传递 false（M1/D1.java:60）；两个调用分支不可混用。
-        check("world.refreshContract") {
-            let cards = [CharacterCard(name: "林昭")]
-            let refresh = PromptComposer.worldRefreshMessages(
-                existingCharacters: cards,
-                existingStyleTemplate: "旧模板",
-                digest: "雨夜正文",
-                incremental: true
-            )
-            let refreshSystem = refresh.first?.content ?? ""
-            let refreshUser = refresh.last?.content ?? ""
-            try expect(refreshSystem.contains("林昭"), "刷新丢了 P30 已有角色卡")
-            try expect(
-                refreshSystem.contains(PromptLibrary.readonlyIncrementalBaselineTitle),
-                "刷新没有生成 P31 基线"
-            )
-            try expect(
-                refreshSystem.contains(PromptLibrary.incrementalCharacterClause),
-                "刷新没有追加 P24 增量契约"
-            )
-            try expect(
-                refreshUser.contains("只返回正文中此前没有的新事实"),
-                "刷新没有走 P28 增量指令"
-            )
-
-            let initial = PromptComposer.worldRefreshMessages(
-                existingCharacters: cards,
-                existingStyleTemplate: "旧模板",
-                digest: "雨夜正文",
-                incremental: false
-            )
-            let initialSystem = initial.first?.content ?? ""
-            let initialUser = initial.last?.content ?? ""
-            try expect(
-                !initialSystem.contains(PromptLibrary.readonlyIncrementalBaselineTitle),
-                "世界建立仍生成 P31 基线"
-            )
-            try expect(
-                !initialSystem.contains(PromptLibrary.incrementalCharacterClause),
-                "世界建立仍追加 P24"
-            )
-            try expect(
-                !initialUser.contains("只返回正文中此前没有的新事实"),
-                "世界建立的 user 指令仍走 P28"
-            )
-            return "刷新增量 / 建立非增量分流 ok"
-        }
 
         // 提示词回看：大型快照按 token 总量控制，小型快照仍保留 30 条上限
         check("writer.snapshotBudget") {
@@ -558,16 +380,21 @@ extension SelfCheck {
             return "saveNowAndWait 后读盘一致"
         }
 
-        // 0.8.213 对齐：create_character_card 工具请求与 400 无条件关 thinking 重试
-        check("llm.createCharacterCardRequest") {
+        // 工具请求序列化：omitThinking 与 400 无条件关 thinking 重试
+        check("llm.toolRequestThinkingRetry") {
+            let sampleTool = LLMToolDefinition(
+                name: NarrativeReadTools.grepManuscriptName,
+                description: "测试工具",
+                parametersSchema: #"{"type":"object","properties":{}}"#
+            )
             var req = LLMRequest(
                 model: "deepseek-chat",
-                messages: PromptComposer.characterIngestMessages(bubble: "林昭收剑入鞘"),
+                messages: [.user("林昭收剑入鞘")],
                 stream: false,
                 temperature: 0.2,
                 maxTokens: 8_192,
-                tools: [PromptComposer.createCharacterCardTool],
-                toolChoiceName: "create_character_card",
+                tools: [sampleTool],
+                toolChoiceName: NarrativeReadTools.grepManuscriptName,
                 parallelToolCalls: false,
                 omitThinking: true
             )
@@ -591,55 +418,7 @@ extension SelfCheck {
             return "首次 omitThinking + 重试 thinking disabled ok"
         }
 
-        // 0.8.213 对齐：长期规则注入门控（enabled / rulesVersion / 暂无长期规则。 / sourceHash）
-        check("prompt.longTermRulesGate") {
-            var world = WorldBook(longTermRules: "保持冷峻文风")
-            world.summaryEnabled = false
-            try expect(
-                PromptAssembly.from(world: world, manuscript: "正文").conversationSummary.isEmpty,
-                "summaryEnabled=false 时不应注入"
-            )
-            world.summaryEnabled = true
-            world.longTermRules = "暂无长期规则。"
-            try expect(
-                PromptAssembly.from(world: world, manuscript: "正文").conversationSummary.isEmpty,
-                "暂无长期规则。 不应注入"
-            )
-            world.longTermRules = "保持冷峻文风"
-            world.summarySourceMessageKeys = ["user:1:abc"]
-            world.summarySourceHash = "wrong-hash"
-            try expect(
-                PromptAssembly.from(world: world, manuscript: "正文").conversationSummary.isEmpty,
-                "sourceHash 不一致时不应注入"
-            )
-            world.summarySourceHash = SummaryKey.sourceHash(keys: ["user:1:abc"])
-            try expect(
-                PromptAssembly.from(world: world, manuscript: "正文").conversationSummary == "保持冷峻文风",
-                "有效规则未注入"
-            )
-            return "长期规则 4 项门控 ok"
-        }
-
-        // 0.8.213 对齐：启用语料库全量注入（无 10 条截断）
-        check("prompt.corpusFullInjection") {
-            let entries = (1...12).map { i in
-                CorpusEntry(source: "测试", title: "词条\(i)", text: "原句内容\(i)")
-            }
-            var settings = AppSettings()
-            settings.corpusEnabled = true
-            settings.corpusLibraries = [CorpusLibrary(name: "全量库", entries: entries, enabled: true)]
-            let assembly = PromptAssembly.from(
-                world: WorldBook(),
-                manuscript: "",
-                assistantSupplement: "",
-                settings: settings,
-                projectID: "corpus-check"
-            )
-            try expect(assembly.corpus.count == 12, "语料注入条数应为 12，实际 \(assembly.corpus.count)")
-            return "12 条全量注入 ok"
-        }
-
-        // 0.8.213 对齐：译文目标默认为 body，旧 zh-CN 解码归一化为 body
+        // 译文目标默认为 body，旧 zh-CN 解码归一化为 body
         check("translation.defaultTargetBody") {
             try expect(TranslationSegment.defaultTarget == "body", "defaultTarget 应为 body")
             let raw = Data(#"{"sourceHash":"h1","segment":0,"target":"zh-CN","payload":"译文"}"#.utf8)

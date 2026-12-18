@@ -708,11 +708,7 @@ extension SelfCheck {
                 manuscript: "第一章 雨夜。\n\n林昭推门而入。",
                 chapters: [chapter],
                 messages: [ChatMessage(role: .user, content: "续写")],
-                world: WorldBook(
-                    styleTemplate: "旧仿写模板",
-                    longTermRules: "旧规则",
-                    characters: [CharacterCard(name: "林昭")]
-                ),
+                ruleSummary: RuleSummaryState(rulesText: "旧规则"),
                 continuationAnchor: 5,
                 assistantSupplement: "旧补充",
                 sceneBoundaryOffset: 4,
@@ -747,8 +743,8 @@ extension SelfCheck {
                     && resetState.directiveLedger.directives.isEmpty
                     && resetState.activeFacts.isEmpty
                     && session.payload.messages.isEmpty
-                    && session.payload.world.characters.isEmpty
-                    && session.payload.world.styleTemplate.isEmpty
+                    && session.payload.ruleSummary.rulesText.isEmpty
+                    && session.styleTemplate.isEmpty
                     && session.payload.requestSnapshots.isEmpty
                     && session.payload.continuationAnchor == nil
                     && session.payload.sceneBoundaryOffset == nil

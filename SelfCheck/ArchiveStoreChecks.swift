@@ -43,14 +43,15 @@ extension SelfCheck {
             return "SHA-256 64hex ok"
         }
 
-        // 导出往返：消息多版本与文风笔记不能只剩当前一版/空串
+        // 导出往返：消息多版本、叙事文风笔记与译文不能丢失
         check("archive.roundTripVariants") {
             var payload = ProjectPayload()
-            payload.world.styleNotes = "STYLE_NOTE"
             var message = ChatMessage(id: "m-roundtrip", role: .assistant, content: "v0")
             message.variants = ["v0", "v1", "v2"]
             message.selectedVariant = 1
             payload.messages = [message]
+            var narrative = NarrativeState(storyGraph: StoryGraph.makeInitial())
+            narrative.preservedStyle.styleNotes = "STYLE_NOTE"
             let project = Project(id: "roundtrip", title: "往返")
             let backup = Archive.ProjectBackup(
                 project: project,
@@ -65,7 +66,8 @@ extension SelfCheck {
                         payload: "第一段译文"
                     )
                 ],
-                universeEntries: []
+                universeEntries: [],
+                tramaNarrative: narrative
             )
             let data = try Archive.makeFullArchive(
                 settings: AppSettings(),
@@ -73,7 +75,7 @@ extension SelfCheck {
                 activeProjectID: project.id
             )
             let reopened = try Archive.readFullBackup(data)
-            let restored = reopened.projects[0].snapshot.projectPayload
+            let restored = reopened.projects[0].payload
             try expect(
                 restored.messages.first?.variants == ["v0", "v1", "v2"],
                 "导出后消息版本丢失：\(restored.messages.first?.variants ?? [])"
@@ -83,8 +85,8 @@ extension SelfCheck {
                 "导出后选中版本错位：\(restored.messages.first?.selectedVariant ?? -1)"
             )
             try expect(
-                restored.world.styleNotes == "STYLE_NOTE",
-                "导出后文风笔记丢失：\(restored.world.styleNotes)"
+                reopened.projects[0].narrative?.preservedStyle.styleNotes == "STYLE_NOTE",
+                "导出后文风笔记丢失"
             )
             let restoredTranslation = reopened.projects[0].translations.first
             try expect(
@@ -98,11 +100,9 @@ extension SelfCheck {
 
         // 10 · 解码失败需明确指出缺失的具体键名
         check("archive.decodeDetail") {
-            var broken = ArchiveFixture.payload()
-            broken.removeValue(forKey: "projects")
-            let data = try ArchiveFixture.envelope(payload: broken)
+            let brokenJSON = #"{"format":"trama-full-backup","version":2,"compression":"none","createdAt":1,"payload":{"formatVersion":2,"createdAt":1,"settings":{},"activeProjectId":""}}"#
             do {
-                _ = try Archive.openAny(data)
+                _ = try Archive.openAny(Data(brokenJSON.utf8))
                 throw Failure(message: "缺 projects 的存档不应导入成功")
             } catch let error as ArchiveError {
                 let message = error.errorDescription ?? ""
@@ -388,82 +388,6 @@ extension SelfCheck {
             return "SSE 错误块识别 ok"
         }
 
-        // 13 · 真实备份（Real Archive Verify 注入 fixture）：解码 → 再导出 → 重开 → 落盘读回
-        check("archive.realBackup") {
-            guard let url = Bundle.main.url(
-                forResource: "android-backup-sample",
-                withExtension: "json"
-            ) else {
-                return "skipped (no fixture)"
-            }
-            let data = try Data(contentsOf: url)
-            let archive = try Archive.openAny(data)
-            guard case .full(let original) = archive else {
-                throw Failure(message: "真实备份应识别为全量备份")
-            }
-            try expect(original.projects.count == 2,
-                       "应 2 本书，实际 \(original.projects.count)")
-
-            let first = original.projects[0].snapshot.projectPayload
-            let second = original.projects[1].snapshot.projectPayload
-            try expect(first.manuscript.count == 564_212,
-                       "第一本正文应为 564212，实际 \(first.manuscript.count)")
-            try expect(second.manuscript.count == 554_514,
-                       "第二本正文应为 554514，实际 \(second.manuscript.count)")
-            try expect(first.messages.count == 46 && second.messages.count == 42,
-                       "消息数不对：\(first.messages.count)/\(second.messages.count)")
-            try expect(first.world.characters.count == 24
-                        && second.world.characters.count == 24,
-                       "人物卡数不对")
-            try expect(first.world.worldbookEntries.count == 1,
-                       "世界书数不对")
-            try expect(first.world.events.isEmpty,
-                       "事件卡数不对")
-            try expect(original.settings.autoConversationSummary,
-                       "自动摘要开关没导入")
-            try expect(original.settings.conversationSummaryThresholdPercent == 95,
-                       "自动摘要阈值没导入")
-            try expect(original.settings.inputBudgetTokens == 1_000_000,
-                       "输入预算没导入")
-
-            let exported = try Archive.makeFullArchive(
-                settings: original.settings,
-                projects: original.projects,
-                activeProjectID: original.activeProjectID
-            )
-            let reopened = try Archive.readFullBackup(exported)
-            try expect(reopened.projects.count == original.projects.count,
-                       "导出后书数变了")
-            for (before, after) in zip(original.projects, reopened.projects) {
-                let a = before.snapshot.projectPayload
-                let b = after.snapshot.projectPayload
-                try expect(a.manuscript == b.manuscript, "导出后正文变了")
-                try expect(a.messages.count == b.messages.count, "导出后消息数变了")
-                try expect(a.world.characters.count == b.world.characters.count,
-                           "导出后人物卡数变了")
-                try expect(a.world.events.count == b.world.events.count,
-                           "导出后事件卡数变了")
-                try expect(a.world.currentState == b.world.currentState,
-                           "导出后世界状态变了")
-                try expect(before.sourceText == after.sourceText, "导出后原文变了")
-            }
-
-            let root = FileManager.default.temporaryDirectory
-                .appendingPathComponent("real-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: root) }
-            let files = FileStore(root: root)
-            let restored = try Archive.restore(
-                original.projects,
-                into: files,
-                ownerID: "real-fixture"
-            )
-            try expect(restored.count == 2, "真实备份落盘失败")
-            let reloaded = files.loadFullPayload(restored[0].id)
-            try expect(reloaded.manuscript.count == first.manuscript.count,
-                       "落盘正文长度变了")
-            return "real backup import/export/restore PASS"
-        }
-
         // 14 · 书稿落盘加密：密文、读回、旧明文迁移、篡改拒绝
         check("store.encryption") {
             let root = FileManager.default.temporaryDirectory
@@ -636,72 +560,72 @@ extension SelfCheck {
                     == "user:abc:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
                 "summary key 格式不对：\(helloKey)"
             )
-            var world = WorldBook(longTermRules: "旧规则", summaryUpdatedAt: 1)
-            let changed = world.applySummaryUpdate(
+            var summary = RuleSummaryState(rulesText: "旧规则", updatedAt: 1)
+            let changed = summary.applySummaryUpdate(
                 content: "新规则",
                 newKeys: [helloKey],
                 now: 123
             )
-            try expect(changed && world.longTermRules == "新规则", "摘要内容没更新")
+            try expect(changed && summary.rulesText == "新规则", "摘要内容没更新")
             try expect(
-                world.summarySourceHash
+                summary.sourceHash
                     == "942c595c944e9ab6c574e53335124f9a97e0a51602586b80a2aebfc80b57edb0",
-                "sourceHash 不对：\(world.summarySourceHash)"
+                "sourceHash 不对：\(summary.sourceHash)"
             )
-            try expect(world.summarizedMessageIDs == ["abc"], "消息 id 没回填")
+            try expect(summary.summarizedMessageIDs == ["abc"], "消息 id 没回填")
             try expect(
-                world.summaryPreviousRevisions.last?.content == "旧规则",
+                summary.previousRevisions.last?.content == "旧规则",
                 "旧内容没进历史版本"
             )
             try expect(
-                world.summaryRulesVersion == 1 && world.summaryUpdatedAt == 123,
+                summary.rulesVersion == 1 && summary.updatedAt == 123,
                 "规则版本或更新时间不对"
             )
 
             let worldKey = SummaryKey.messageKey(id: "def", content: "world")
-            _ = world.applySummaryUpdate(content: "再新", newKeys: [worldKey], now: 456)
+            _ = summary.applySummaryUpdate(content: "再新", newKeys: [worldKey], now: 456)
             try expect(
-                world.summarySourceHash
+                summary.sourceHash
                     == "770926506986066dc43911ce2e4ef13f0e575124d24c1806db0db24f8b6dbe9a",
-                "多键 sourceHash 不对：\(world.summarySourceHash)"
+                "多键 sourceHash 不对：\(summary.sourceHash)"
             )
             for index in 0..<12 {
-                _ = world.applySummaryUpdate(
+                _ = summary.applySummaryUpdate(
                     content: "v\(index)",
                     newKeys: [],
                     now: Int64(index)
                 )
             }
             try expect(
-                world.summaryPreviousRevisions.count == 10,
-                "历史版本应只保留 10 条，实际 \(world.summaryPreviousRevisions.count)"
+                summary.previousRevisions.count == 10,
+                "历史版本应只保留 10 条，实际 \(summary.previousRevisions.count)"
             )
             return "键 / SHA-256 / 历史版本 均通过"
         }
 
         // 恢复上一版摘要：弹出最后一条历史记录，回滚内容与源键，并更新 updatedAt 为当前时间
         check("summary.restore") {
-            var world = WorldBook()
+            var summary = RuleSummaryState()
             let key = SummaryKey.messageKey(id: "m1", content: "要求")
-            _ = world.applySummaryUpdate(content: "第一版", newKeys: [key], now: 100)
-            _ = world.applySummaryUpdate(content: "第二版", newKeys: [], now: 200)
+            _ = summary.applySummaryUpdate(content: "第一版", newKeys: [key], now: 100)
+            _ = summary.applySummaryUpdate(content: "第二版", newKeys: [], now: 200)
             try expect(
-                world.summaryPreviousRevisions.count == 1,
-                "应用两次后应有一条历史，实际 \(world.summaryPreviousRevisions.count)"
+                summary.previousRevisions.count == 1,
+                "应用两次后应有一条历史，实际 \(summary.previousRevisions.count)"
             )
-            try expect(world.restorePreviousSummary(now: 300), "应能恢复上一版")
-            try expect(world.longTermRules == "第一版", "恢复内容不对：\(world.longTermRules)")
+            try expect(summary.restorePreviousSummary(now: 300), "应能恢复上一版")
+            try expect(summary.rulesText == "第一版", "恢复内容不对：\(summary.rulesText)")
             try expect(
-                world.summaryPreviousRevisions.isEmpty,
+                summary.previousRevisions.isEmpty,
                 "恢复后历史应弹出"
             )
-            try expect(world.summaryUpdatedAt == 300, "恢复后更新时间应为当前")
+            try expect(summary.updatedAt == 300, "恢复后更新时间应为当前")
             try expect(
-                world.summarySourceMessageKeys == [key],
-                "恢复后源键未回滚：\(world.summarySourceMessageKeys)"
+                summary.sourceMessageKeys == [key],
+                "恢复后源键未回滚：\(summary.sourceMessageKeys)"
             )
             try expect(
-                !world.restorePreviousSummary(now: 400),
+                !summary.restorePreviousSummary(now: 400),
                 "没有历史时不应恢复"
             )
             return "恢复上一版 / 时间戳 ok"
@@ -757,29 +681,6 @@ extension SelfCheck {
             try expect(chapters.count == 2_000,
                        "章节数不对：应 2000，实际 \(chapters.count)")
             return "\(body.count) 字扫出 \(chapters.count) 章，\(milliseconds)ms"
-        }
-
-        // 世界书空正文仍要生成块：APK 只按 enabled 过滤，不看 content
-        check("prompt.emptyWorldbook") {
-            var world = WorldBook()
-            world.worldbookEntries = [
-                WorldbookEntry(title: "EMPTY_WORLDBOOK", body: "")
-            ]
-            let assembly = PromptAssembly.from(
-                world: world,
-                manuscript: "",
-                assistantSupplement: "",
-                settings: AppSettings(),
-                projectID: "p-empty"
-            )
-            let system = PromptComposer.systemPrompt(
-                from: PromptComposer.writingBlocks(assembly)
-            )
-            try expect(
-                system.contains("# EMPTY_WORLDBOOK"),
-                "空正文世界书没有生成标题块"
-            )
-            return "空正文世界书块 ok"
         }
 
         // 宇宙条目：全局启用与本书勾选，缺一不可

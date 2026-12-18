@@ -202,30 +202,22 @@ enum SelfCheck {
             return "eff=\(plan.effectiveInputBudget)"
         }
 
-        // 3 · 提示词块顺序（规格 §1 的 14 行）
+        // 3 · 提示词块顺序
         check("prompt.blockOrder") {
-            var settings = AppSettings()
-            settings.globalPreset = "GLOBAL_PRESET_MARKER"
-            settings.aiFlavorRules = "AI_FLAVOR_MARKER"
-            settings.skills = [
-                Skill(name: "SKILL_MARKER", content: "skill body")
+            var assembly = PromptAssembly()
+            assembly.projectID = "p1"
+            assembly.projectAssistantInstruction = "SUPPLEMENT_MARKER"
+            assembly.globalPreset = "GLOBAL_PRESET_MARKER"
+            assembly.skills = [
+                PromptAssembly.Skill(id: "s1", name: "SKILL_MARKER", content: "skill body")
             ]
-            var world = WorldBook()
-            world.styleTemplate = "IMITATION_MARKER"
-            world.longTermRules = "RULES_MARKER"
-            world.characters = [
-                CharacterCard(name: "CHARACTER_MARKER")
+            assembly.aiFlavorRules = "AI_FLAVOR_MARKER"
+            assembly.imitationTemplate = "IMITATION_MARKER"
+            assembly.worldbooks = [
+                PromptAssembly.Worldbook(id: "w1", name: "WORLDBOOK_MARKER", content: "wb body")
             ]
-            world.worldbookEntries = [
-                WorldbookEntry(title: "WORLDBOOK_MARKER", body: "wb body")
-            ]
-            let assembly = PromptAssembly.from(
-                world: world,
-                manuscript: "BODY_MARKER",
-                assistantSupplement: "SUPPLEMENT_MARKER",
-                settings: settings,
-                projectID: "p1"
-            )
+            assembly.conversationSummary = "RULES_MARKER"
+            assembly.body = "BODY_MARKER"
             let system = PromptComposer.systemPrompt(
                 from: PromptComposer.writingBlocks(assembly)
             )
@@ -237,7 +229,6 @@ enum SelfCheck {
                 "AI_FLAVOR_MARKER",
                 "IMITATION_MARKER",
                 "WORLDBOOK_MARKER",
-                "CHARACTER_MARKER",
                 "RULES_MARKER",
                 "BODY_MARKER",
             ]
@@ -249,7 +240,7 @@ enum SelfCheck {
                 }
                 cursor = range.upperBound
             }
-            return "9 个块的先后顺序正确，system \(system.count) 字"
+            return "8 个块的先后顺序正确，system \(system.count) 字"
         }
 
         // 4 · 续写只发末尾 N 码点
@@ -258,24 +249,6 @@ enum SelfCheck {
             let tail = PromptComposer.codePointTail(body, limit: 5000)
             try expect(tail.count == 5000, "末尾切片应为 5000，实际 \(tail.count)")
             return "20000 → \(tail.count) 码点"
-        }
-
-        // 5 · 存档 gzip 往返（RFC1952，Android 用的是同一个）
-        check("archive.gzipRoundTrip") {
-            let payload = String(repeating: "小说正文测试 ", count: 2_000)
-            let data = Data(payload.utf8)
-            let compressed = try Gzip.compress(data)
-            try expect(Array(compressed.prefix(2)) == [0x1F, 0x8B], "gzip 魔数不对")
-            let restored = try Gzip.decompress(compressed, maxOutputBytes: 10_000_000)
-            try expect(restored == data, "往返后内容不一致")
-            return "\(data.count) → \(compressed.count) → \(restored.count) 字节"
-        }
-
-        // 6 · CRC32 已知向量
-        check("archive.crc32") {
-            let crc = Gzip.crc32(Data("123456789".utf8))
-            try expect(crc == 0xCBF4_3926, "crc32(123456789) 应为 0xCBF43926，实际 \(String(format: "%08X", crc))")
-            return String(format: "0x%08X", crc)
         }
 
         // 7 · 章节识别分层文法（含中/英/IF/Markdown 标题与误判排除）
@@ -337,75 +310,29 @@ enum SelfCheck {
             return PromptMarkers.noAdditions.rawValue
         }
 
-        // 9 · Android 形状的全量备份：解码 → 映射 → 写盘 → 再读回
-        check("archive.androidFullImport") {
-            let data = try ArchiveFixture.androidFullBackup()
+        // 9 · Trama v2 全量备份：解码 → 写盘 → 读回 → 再导出往返
+        check("archive.tramaFullImport") {
+            let data = try ArchiveFixture.tramaFullBackup()
             let archive = try Archive.openAny(data)
             guard case .full(let backup) = archive else {
-                throw Failure(message: "chapleap-full-backup 应被识别成全量备份")
+                throw Failure(message: "trama-full-backup 应被识别成全量备份")
             }
             try expect(backup.projects.count == 2,
                        "应导入 2 本书，实际 \(backup.projects.count)")
 
             let first = backup.projects[0]
-            let payload = first.snapshot.projectPayload
+            let payload = first.payload
             try expect(payload.manuscript.contains("第一章"),
                        "正文没解出来：\(payload.manuscript.prefix(20))")
-            // 4 条消息里 1 条在墓碑中，导入后应剩 3 条。
-            try expect(payload.messages.count == 3,
-                       "墓碑过滤后应 3 条消息，实际 \(payload.messages.count)")
-
             let branches = payload.messages.first { $0.id == "m-assistant-1" }
             try expect(branches?.variants.count == 2 && branches?.selectedVariant == 1,
                        "有两个版本的回复应选中第 2 版")
-            try expect(branches?.content == "版本二（选中）",
-                       "选中版本内容不对：\(branches?.content ?? "nil")")
-
-            let failedVersion = payload.messages.first { $0.id == "m-assistant-2" }
-            try expect(failedVersion?.content == "有正文的版本",
-                       "失败版本（content 为 null）不应占掉选中位置")
-
-            try expect(payload.world.characters.count == 2,
-                       "人物卡应 2 张，实际 \(payload.world.characters.count)")
-            try expect(payload.world.characters.first?.customEntries.count == 1,
-                       "人物卡自定义词条丢失")
-            try expect(payload.world.worldbookEntries.count == 1,
-                       "世界书应 1 条，实际 \(payload.world.worldbookEntries.count)")
-            try expect(payload.world.events.count == 1,
-                       "world.plotEvents 应转成事件卡，实际 \(payload.world.events.count)")
-            try expect(payload.world.plotOutline == "剧情梗概占位",
-                       "剧情梗概丢失")
-            try expect(payload.world.relationships == ["林昭 → 沈默：店主与客人"],
-                       "人物关系丢失")
-            try expect(
-                payload.world.characterSummaries == ["林昭 · 旧书店店主", "沈默 · 找书的客人"],
-                "world.characters 条目丢失"
-            )
-            try expect(payload.world.materialChunkHashes["chunk-0"] == "abc123",
-                       "材料分块哈希丢失")
-            try expect(payload.world.materialSourceProgress["src-1"]?.processedUtf16 == 12_000,
-                       "材料进度丢失")
-            try expect(payload.world.longTermRules == "长期规则占位",
+            try expect(payload.ruleSummary.rulesText == "长期规则占位",
                        "长期规则丢失")
-            try expect(payload.world.characters.first?.memories?.first?.content
-                        == "父亲留下的书店",
-                       "人物卡 memories 丢失")
-            try expect(payload.world.analysisSourceCodePointCount == 100
-                        && payload.world.analysisSegments.count == 2
-                        && payload.world.analysisSegments.first?.endCodePoint == 50,
-                       "checkpoint 段详情丢失")
-            try expect(payload.world.analysisMergedCards.count == 2,
-                       "checkpoint mergedCards 丢失")
-            try expect(payload.world.analysisCharacterBaselineSHA256 == "baseline-sha"
-                        && payload.world.analysisWorldRefreshComplete,
-                       "checkpoint 其余字段丢失")
-            try expect(payload.world.summarySourceHash == "hash"
-                        && payload.world.summaryRulesVersion == 2,
-                       "摘要元数据丢失")
-            try expect(payload.world.summaryPreviousRevisions.first?.content == "旧规则",
+            try expect(payload.ruleSummary.previousRevisions.first?.content == "旧规则",
                        "摘要历史版本丢失")
             try expect(first.sourceText == "原文占位内容",
-                       "原文没有从 localSourceDocuments 回填")
+                       "原文丢失")
             try expect(payload.requestSnapshots.count == 1
                         && payload.requestSnapshots[0].omittedHistoryMessages == 3,
                        "请求快照没解出来")
@@ -415,7 +342,6 @@ enum SelfCheck {
                        "本书启用的宇宙条目丢失")
             try expect(payload.assistantSupplement == "补充指令",
                        "项目补充指令丢失")
-
             try expect(backup.settings.globalPreset == "FIXTURE_PRESET",
                        "全局预设没导入")
             try expect(backup.settings.skills.count == 1,
@@ -424,16 +350,10 @@ enum SelfCheck {
                        "共享世界书没进宇宙条目")
             try expect(backup.settings.corpusLibraries.contains {
                 $0.name == "FIXTURE_CORPUS" && $0.entries.count == 1
-            }, "顶层 corpusLibrary 没导入")
+            }, "语料库没导入")
             try expect(backup.settings.inputBudgetTokens == 100_000,
                        "输入预算没导入：\(backup.settings.inputBudgetTokens)")
-            try expect(
-                backup.settings.plotOutlineInstruction == "FIXTURE_PLOT_INSTRUCTION"
-                    && backup.settings.imitationInstruction == "FIXTURE_IMITATION",
-                "剧情/仿写归纳预设没有导入"
-            )
 
-            // 写盘与读回：验证持久化存储链路完整可用，而非仅验证解码成功。
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("selfcheck-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: root) }
@@ -455,32 +375,18 @@ enum SelfCheck {
             try expect(files.loadSource(ArchiveFixture.firstProjectID) == "原文占位内容",
                        "原文没有落盘")
 
-            // 再导出一次：新字段按原版键名写回，重新打开后不丢。
             let exported = try Archive.makeFullArchive(
                 settings: backup.settings,
                 projects: backup.projects,
                 activeProjectID: backup.activeProjectID
             )
             let reopened = try Archive.readFullBackup(exported)
-            let exportedWorld = reopened.projects[0].snapshot.projectPayload.world
-            try expect(exportedWorld.relationships == ["林昭 → 沈默：店主与客人"],
-                       "导出后人物关系丢失")
             try expect(
-                exportedWorld.characterSummaries == ["林昭 · 旧书店店主", "沈默 · 找书的客人"],
-                "导出后 world.characters 丢失"
+                reopened.projects[0].payload.ruleSummary.previousRevisions.count == 1
+                    && reopened.projects[0].narrative?.entityPages.count == 3,
+                "导出往返后规则历史或叙事档案丢失"
             )
-            try expect(exportedWorld.characters.first?.memories?.first?.content
-                        == "父亲留下的书店",
-                       "导出后人物记忆丢失")
-            try expect(exportedWorld.analysisSegments.count == 2
-                        && exportedWorld.analysisMergedCards.count == 2,
-                       "导出后 checkpoint 丢失")
-            try expect(exportedWorld.summarySourceHash == "hash"
-                        && exportedWorld.summaryPreviousRevisions.count == 1,
-                       "导出后摘要元数据丢失")
-            try expect(exportedWorld.materialSourceProgress["src-1"]?.processedUtf16 == 12_000,
-                       "导出后材料进度丢失")
-            return "2 本 / 正文 \(reloaded.manuscript.count) 字 / 章节 \(reloaded.chapters.count) / 人物卡 \(reloaded.world.characters.count) 张"
+            return "2 本 / 正文 \(reloaded.manuscript.count) 字 / 章节 \(reloaded.chapters.count) / 档案 3 页"
         }
 
         // 覆盖导入同名项目：第二次 restore 必须重写正文页，不能被旧 body.meta 盖住
@@ -637,101 +543,7 @@ enum SelfCheck {
             throw Failure(message: "snapshot 为 null 时仍然导入成功")
         }
 
-        // Android 形状的译文、共享世界书与顶层人物分组要能映射进 iOS 模型
-        check("archive.androidShapes") {
-            var payload = ArchiveFixture.payload()
-            var projects = payload["projects"] as? [[String: Any]] ?? []
-            projects[0]["translations"] = [
-                [
-                    "target": "body",
-                    "sourceHash": String(repeating: "a", count: 64),
-                    "index": 0,
-                    "chunkHash": String(repeating: "b", count: 64),
-                    "text": "译文内容",
-                    "model": "deepseek-chat",
-                ],
-            ]
-            projects[0]["universeEntries"] = [
-                [
-                    "id": "shared-1",
-                    "title": "共享设定",
-                    "content": "共享正文",
-                    "enabled": true,
-                    "keywords": "",
-                    "dynamic": false,
-                ],
-            ]
-            var snapshot = projects[0]["snapshot"] as? [String: Any] ?? [:]
-            snapshot["characterGroups"] = [
-                ["id": "group-1", "name": "主角组", "enabled": true],
-            ]
-            snapshot["world"] = ["events": ["旧事件一", "旧事件二"]]
-            projects[0]["snapshot"] = snapshot
-            payload["projects"] = projects
-            let data = try ArchiveFixture.envelope(payload: payload)
-            let archive = try Archive.openAny(data)
-            guard case .full(let backup) = archive else {
-                throw Failure(message: "fixture 应被识别为全量备份")
-            }
-            let first = backup.projects[0]
-            try expect(first.translations.count == 1, "译文没有映射进来")
-            try expect(
-                first.translations[0].payload == "译文内容"
-                    && first.translations[0].segment == 0
-                    && first.translations[0].target == TranslationSegment.defaultTarget,
-                "译文映射字段不对：\(first.translations[0])"
-            )
-            try expect(
-                first.universeEntries.first?.body == "共享正文",
-                "共享世界书正文没有映射：\(first.universeEntries.first?.body ?? "nil")"
-            )
-            try expect(
-                first.snapshot.projectPayload.world.characterGroups.first?.name == "主角组",
-                "顶层人物分组没有映射"
-            )
-            try expect(
-                first.snapshot.projectPayload.world.events.map(\.title)
-                    == ["旧事件一", "旧事件二"],
-                "旧事件字符串没有映射"
-            )
-            return "译文 / 共享世界书 / 分组 / 旧事件 ok"
-        }
-
-        // Android 两份书都用 index 0 起排的 TranslationRecord；没有 project 字段，
-        // 导入时必须按所属项目补齐，否则会因判定为重复译文导致整体导入失败。
-        check("archive.androidMultiBookTranslations") {
-            var payload = ArchiveFixture.payload()
-            var projects = payload["projects"] as? [[String: Any]] ?? []
-            for index in projects.indices {
-                projects[index]["translations"] = [
-                    [
-                        "target": "body",
-                        "sourceHash": "hash-\(index)",
-                        "index": 0,
-                        "text": "第 \(index) 本译文",
-                    ],
-                ]
-            }
-            payload["projects"] = projects
-            let data = try ArchiveFixture.envelope(payload: payload)
-            let archive = try Archive.openAny(data)
-            guard case .full(let backup) = archive, backup.projects.count == 2 else {
-                throw Failure(message: "两份 Android 书应能一起导入")
-            }
-            for project in backup.projects {
-                try expect(
-                    project.translations.first?.project == project.projectId,
-                    "译文没有按所属项目补齐"
-                )
-                try expect(
-                    project.translations.first?.payload.hasPrefix("第 ") == true,
-                    "译文内容没有映射"
-                )
-            }
-            return "2 本书各自 index 0 译文不撞键"
-        }
-
-        // Android 备份没有 providers 键：导入后必须保留本机供应方与外观偏好
+        // 存档不含 providers 时，导入后必须保留本机供应方与外观偏好
         check("archive.fullRestoreKeepsLocalSettings") {
             var local = AppSettings(
                 providers: [ProviderSetting(kind: .deepseek)]
@@ -758,12 +570,16 @@ enum SelfCheck {
 
         // 书项目存档没有 settings，全量入口必须拒绝，不能补默认设置后接受。
         check("archive.projectArchiveNotFull") {
-            let data = try Archive.makeProjectArchive([])
+            let sample = Archive.ProjectBackup(
+                project: Project(id: "p-only", title: "单书"),
+                payload: ProjectPayload(manuscript: "正文")
+            )
+            let data = try Archive.makeProjectArchive([sample])
             do {
                 _ = try Archive.readFullBackup(data)
                 throw Failure(message: "书项目存档被当成了全量备份")
             } catch let error as ArchiveError {
-                guard case .notAnArchive(let isFull) = error, isFull else {
+                guard case .unsupportedFormat = error else {
                     throw Failure(message: "错误类型不对：\(error)")
                 }
             }
@@ -836,53 +652,6 @@ enum SelfCheck {
                 "宇宙启用集合被清空"
             )
             return "缺键设置保留本机值 ok"
-        }
-
-        // 真实 Android 备份需解析出「实际存在的设置键」，以确保合并时的缺键保留策略生效；
-        // 此用例同时使用真实数据验证缺失键不会被 iOS 默认值覆盖。
-        check("archive.androidSettingsKeyNames") {
-            guard let url = Bundle.main.url(
-                forResource: "android-backup-sample",
-                withExtension: "json"
-            ) else {
-                return "skipped (no fixture)"
-            }
-            let data = try Data(contentsOf: url)
-            let archive = try Archive.openAny(data)
-            guard case .full(let backup) = archive else {
-                throw Failure(message: "真实备份应识别为全量备份")
-            }
-            try expect(
-                backup.settingsKeyNames.contains("globalPreset"),
-                "没有记录到 globalPreset：\(backup.settingsKeyNames.sorted())"
-            )
-            try expect(
-                backup.settingsKeyNames.contains("skills"),
-                "没有记录到 skills"
-            )
-            try expect(
-                backup.settingsKeyNames.contains("corpusLibrary"),
-                "没有记录到顶层 corpusLibrary"
-            )
-            try expect(
-                !backup.settingsKeyNames.contains("streamByDefault"),
-                "Android 备份不应出现 iOS 独有键"
-            )
-
-            var local = AppSettings(providers: [ProviderSetting(kind: .deepseek)])
-            local.streamByDefault = false
-            local.contextWindowTokens = 256_000
-            let merged = Archive.mergeSettings(
-                backup.settings,
-                into: local,
-                archivedKeys: backup.settingsKeyNames
-            )
-            try expect(!merged.streamByDefault, "真实备份导入把流式开关重置了")
-            try expect(
-                merged.contextWindowTokens == 256_000,
-                "真实备份导入把上下文窗口清零了"
-            )
-            return "真实备份设置键 \(backup.settingsKeyNames.count) 个"
         }
 
         // 本机 settings.json 中单个供应方损坏时，禁止将整组供应方反序列化为空数组：

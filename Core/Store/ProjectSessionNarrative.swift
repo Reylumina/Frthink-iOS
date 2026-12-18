@@ -10,8 +10,8 @@ extension ProjectSession {
     }
 
     var hasPendingNarrativeSave: Bool {
-        narrativeSaveTask != nil
-            || narrativeSaveInFlight
+        narrativeSaveChannel.hasPendingTask
+            || narrativeSaveChannel.isInFlight
             || hasUnsavedNarrativeState
     }
 
@@ -26,10 +26,7 @@ extension ProjectSession {
         if isNarrativeCorrupted {
             return NarrativeState()
         }
-        let (workspace, _) = LegacyArchiveImporter.importFromPayload(
-            payload,
-            projectID: project.id,
-            projectTitle: project.title,
+        let workspace = makeFreshNarrativeState(
             settingsCorpusLibraries: settingsCorpusLibraries
         )
         self.narrativeState = workspace
@@ -44,22 +41,14 @@ extension ProjectSession {
     ) {
         guard !isReadOnly else { return }
         CommitCoordinator.cancelPendingSync(projectID: project.id)
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = nil
-        narrativeSaveGeneration &+= 1
-        narrativeSaveInFlight = false
-        narrativeSaveQueued = false
-        resumeNarrativeSaveWaiters()
+        narrativeSaveChannel.invalidateAndReset()
 
         try? store.narrative.resetWorkspace(projectID: project.id)
         isNarrativeCorrupted = false
         lastSavedNarrativeState = nil
         incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
 
-        let (workspace, _) = LegacyArchiveImporter.importFromPayload(
-            payload,
-            projectID: project.id,
-            projectTitle: project.title,
+        let workspace = makeFreshNarrativeState(
             settingsCorpusLibraries: settingsCorpusLibraries,
             now: now
         )
@@ -364,24 +353,28 @@ extension ProjectSession {
         return incrementalBM25
     }
 
-    /// 将语料库与仿写模板变更同步至已挂载的 `NarrativeState.preservedStyle`。
+    /// 当前书稿的仿写模板，统一读写 `NarrativeState.preservedStyle`。
+    var styleTemplate: String {
+        narrativeState?.preservedStyle.styleTemplate ?? ""
+    }
+
+    func updateStyleTemplate(
+        _ value: String,
+        settingsCorpusLibraries: [CorpusLibrary] = []
+    ) {
+        var workspace = ensureNarrativeState(settingsCorpusLibraries: settingsCorpusLibraries)
+        guard workspace.preservedStyle.styleTemplate != value else { return }
+        workspace.preservedStyle.styleTemplate = value
+        noteNarrativeStateUpdated(workspace)
+    }
+
+    /// 将语料库变更同步至已挂载的 `NarrativeState.preservedStyle`。
     func syncCorpusLibrariesIntoNarrativeState(
         _ settingsCorpusLibraries: [CorpusLibrary]
     ) {
         guard !isNarrativeCorrupted, var workspace = narrativeState else { return }
-        let exemplars = LegacyArchiveImporter.collectExemplars(
-            from: payload.world,
-            projectID: project.id,
-            projectTitle: project.title,
-            settingsCorpusLibraries: settingsCorpusLibraries
-        )
+        let exemplars = collectStyleExemplars(settingsCorpusLibraries: settingsCorpusLibraries)
         var nextStyle = workspace.preservedStyle
-        if nextStyle.styleTemplate != payload.world.styleTemplate {
-            nextStyle.styleTemplate = payload.world.styleTemplate
-        }
-        if nextStyle.styleNotes != payload.world.styleNotes {
-            nextStyle.styleNotes = payload.world.styleNotes
-        }
         if nextStyle.exemplars != exemplars {
             nextStyle.exemplars = exemplars
             nextStyle.centroidExemplar = exemplars.first
@@ -390,6 +383,50 @@ extension ProjectSession {
             workspace.preservedStyle = nextStyle
             noteNarrativeStateUpdated(workspace)
         }
+    }
+
+    private func makeFreshNarrativeState(
+        settingsCorpusLibraries: [CorpusLibrary],
+        now: Date = Date()
+    ) -> NarrativeState {
+        let exemplars = collectStyleExemplars(settingsCorpusLibraries: settingsCorpusLibraries)
+        let style = StyleDistillation(
+            exemplars: exemplars,
+            centroidExemplar: exemplars.first
+        )
+        var workspace = NarrativeState(
+            storyGraph: StoryGraph.makeInitial(now: now),
+            preservedStyle: style,
+            hasLiveLedgers: true
+        )
+        try? workspace.synchronizeMaterializedHead()
+        return workspace
+    }
+
+    private func collectStyleExemplars(
+        settingsCorpusLibraries: [CorpusLibrary]
+    ) -> [CorpusEntry] {
+        let cleanTitle = project.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bookLibraryName = cleanTitle.isEmpty ? "" : "本书节选 · \(cleanTitle)"
+        var rawExemplars: [CorpusEntry] = payload.corpus
+        for lib in settingsCorpusLibraries {
+            guard lib.enabled else { continue }
+            let matchesProjectID = !project.id.isEmpty && lib.projectID == project.id
+            let matchesBookTitle = !bookLibraryName.isEmpty && lib.name == bookLibraryName
+            if matchesProjectID || matchesBookTitle {
+                rawExemplars.append(contentsOf: lib.entries)
+            }
+        }
+        var seen = Set<String>()
+        var exemplars: [CorpusEntry] = []
+        for entry in rawExemplars {
+            let trimmedText = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedText.isEmpty else { continue }
+            let key = "\(entry.title)\u{1F}\(trimmedText)"
+            guard seen.insert(key).inserted else { continue }
+            exemplars.append(entry)
+        }
+        return exemplars
     }
 
     func invalidateReFoldBoundary(fromTurnIndex turnIndex: Int) {
@@ -403,26 +440,16 @@ extension ProjectSession {
 
     func scheduleNarrativeStateSave() {
         guard !isReadOnly, !isNarrativeCorrupted, !savesQuiesced, narrativeState != nil else { return }
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self else { return }
-            self.flushNarrativeStateSave()
+        narrativeSaveChannel.schedule { [weak self] in
+            self?.flushNarrativeStateSave()
         }
     }
 
     func saveNarrativeStateNow() throws {
         guard !isReadOnly, !isNarrativeCorrupted, !savesQuiesced, let narrativeState else { return }
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = nil
-        narrativeSaveQueued = false
-        let hadInFlight = narrativeSaveInFlight
+        let hadInFlight = narrativeSaveChannel.isInFlight
         NarrativeStore.advanceWriteToken(for: project.id)
-        narrativeSaveGeneration &+= 1
-        defer {
-            narrativeSaveInFlight = false
-            resumeNarrativeSaveWaiters()
-        }
+        narrativeSaveChannel.invalidateAndReset()
         do {
             try store.narrative.saveWorkspace(
                 narrativeState,
@@ -442,31 +469,29 @@ extension ProjectSession {
         guard !isReadOnly, !isNarrativeCorrupted, !savesQuiesced, narrativeState != nil else { return }
         flushNarrativeStateSave()
         for _ in 0..<3 {
-            if !narrativeSaveInFlight { break }
-            await waitForNarrativeSaveCompletion()
+            if !narrativeSaveChannel.isInFlight { break }
+            await narrativeSaveChannel.waitForCompletion()
         }
     }
 
     func flushNarrativeStateSave(bypassQuiesce: Bool = false) {
         guard !isReadOnly, !isNarrativeCorrupted, (!savesQuiesced || bypassQuiesce), let snapshot = narrativeState else { return }
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = nil
+        narrativeSaveChannel.cancelDebounce()
 
-        guard !narrativeSaveInFlight else {
-            narrativeSaveQueued = true
+        guard !narrativeSaveChannel.isInFlight else {
+            narrativeSaveChannel.enqueue()
             return
         }
         guard !snapshot.hasSameRevision(as: lastSavedNarrativeState) else {
-            resumeNarrativeSaveWaiters()
+            narrativeSaveChannel.resumeWaiters()
             return
         }
 
-        narrativeSaveInFlight = true
         let previous = lastSavedNarrativeState
         let projectID = project.id
         let store = self.store
-        let generation = saveGeneration
-        let narrativeGen = narrativeSaveGeneration
+        let generation = payloadSaveChannel.generation
+        let narrativeGen = narrativeSaveChannel.beginInFlight()
         let writeToken = NarrativeStore.currentWriteToken(for: projectID)
 
         Task { [weak self] in
@@ -498,33 +523,19 @@ extension ProjectSession {
         generation: Int,
         narrativeGeneration: Int
     ) {
-        guard saveGeneration == generation, narrativeSaveGeneration == narrativeGeneration else { return }
-        narrativeSaveInFlight = false
-        resumeNarrativeSaveWaiters()
+        guard payloadSaveChannel.generation == generation,
+              narrativeSaveChannel.generation == narrativeGeneration
+        else { return }
+        narrativeSaveChannel.endInFlight()
         if let error {
-            narrativeSaveQueued = false
+            narrativeSaveChannel.clearQueued()
             onSaveError?("叙事状态保存失败：\(error.localizedDescription)")
             return
         }
         lastSavedNarrativeState = snapshot
-        if !savesQuiesced, narrativeSaveQueued {
-            narrativeSaveQueued = false
+        if !savesQuiesced, narrativeSaveChannel.takeFlag() {
             flushNarrativeStateSave()
         }
-    }
-
-    func waitForNarrativeSaveCompletion() async {
-        guard narrativeSaveInFlight else { return }
-        await withCheckedContinuation { continuation in
-            narrativeSaveWaiters.append(continuation)
-        }
-    }
-
-    func resumeNarrativeSaveWaiters() {
-        guard !narrativeSaveWaiters.isEmpty else { return }
-        let waiters = narrativeSaveWaiters
-        narrativeSaveWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
     }
 
 }

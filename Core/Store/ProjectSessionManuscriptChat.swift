@@ -301,19 +301,15 @@ extension ProjectSession {
     /// 重置本书状态：保留正文、章节与译文，清空档案、剧情、规则、世界书、对话记录与定位锚点。
     func resetBookState(now: Date = Date()) {
         guard !isReadOnly else { return }
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = nil
-        narrativeSaveGeneration &+= 1
-        narrativeSaveInFlight = false
-        narrativeSaveQueued = false
-        resumeNarrativeSaveWaiters()
+        narrativeSaveChannel.invalidateAndReset()
 
         try? store.narrative.resetWorkspace(projectID: project.id)
         narrativeState = NarrativeState(storyGraph: StoryGraph.makeInitial(now: now))
         lastSavedNarrativeState = nil
         incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
 
-        payload.world = WorldBook()
+        payload.ruleSummary = RuleSummaryState()
+        payload.corpus = []
         payload.messages = []
         payload.deletedChatMessageIDs = []
         payload.composerDraft = ""
@@ -467,27 +463,14 @@ extension ProjectSession {
     /// 均需同步复位，防止后续的延迟保存覆盖磁盘上新导入的数据；
     /// 本方法不触发写盘，直接以磁盘最新数据为准。
     func replaceLoadedState(project: Project, fileStore: FileStore) {
-        saveTask?.cancel()
-        saveTask = nil
-        sourceSaveTask?.cancel()
-        sourceSaveTask = nil
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = nil
+        payloadSaveChannel.invalidateAndReset()
+        sourceSaveChannel.invalidateAndReset()
+        narrativeSaveChannel.invalidateAndReset()
         chapterScanTask?.cancel()
         chapterScanTask = nil
         chapterScanGeneration &+= 1
-        saveGeneration &+= 1
-        narrativeSaveGeneration &+= 1
         NarrativeStore.advanceWriteToken(for: project.id)
-        saveInFlight = false
-        sourceSaveInFlight = false
-        narrativeSaveInFlight = false
         savesQuiesced = false
-        resumeSaveWaiters()
-        resumeSourceSaveWaiters()
-        resumeNarrativeSaveWaiters()
-        queuedSaveKind = nil
-        narrativeSaveQueued = false
         nextSaveKind = .all
         isReadOnly = false
         isNarrativeCorrupted = false

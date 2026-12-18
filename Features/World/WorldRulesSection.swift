@@ -109,7 +109,7 @@ struct WorldRulesHubView: View {
     @State private var fingerprint: StyleDistiller.LinguisticFingerprint?
 
     private var trimmedTemplate: String {
-        session.payload.world.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        session.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var hasManuscriptContent: Bool {
@@ -263,7 +263,7 @@ struct StyleTemplateDetailView: View {
     @State private var fingerprint: StyleDistiller.LinguisticFingerprint?
 
     private var template: String {
-        session.payload.world.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        session.styleTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
@@ -346,7 +346,7 @@ private struct StyleTemplateEditorPage: View {
 
     init(session: ProjectSession) {
         self.session = session
-        let initial = session.payload.world.styleTemplate
+        let initial = session.styleTemplate
         _draft = State(initialValue: initial)
         _baseline = State(initialValue: initial)
     }
@@ -370,7 +370,7 @@ private struct StyleTemplateEditorPage: View {
                 }
             }
         }
-        .onChange(of: session.payload.world.styleTemplate) { _, newValue in
+        .onChange(of: session.styleTemplate) { _, newValue in
             guard WorldRuleDraftSync.decision(draft: draft, baseline: baseline) == .adoptExternal else {
                 return
             }
@@ -384,9 +384,11 @@ private struct StyleTemplateEditorPage: View {
 
     private func commitDraft() {
         guard draft != baseline else { return }
-        session.payload.world.styleTemplate = draft
+        session.updateStyleTemplate(
+            draft,
+            settingsCorpusLibraries: store.settings.corpusLibraries
+        )
         baseline = draft
         session.syncCorpusLibrariesIntoNarrativeState(store.settings.corpusLibraries)
-        session.scheduleSave()
     }
 }

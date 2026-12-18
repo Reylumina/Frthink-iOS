@@ -16,7 +16,6 @@ struct WriterPromptSnapshot {
     var action: WriterPromptAction
     var manuscript: String
     var messages: [ChatMessage]
-    var world: WorldBook
     var settings: AppSettings
     var projectID: String
     var enabledUniverseEntryIDs: [String]
@@ -42,9 +41,6 @@ struct WriterPreparedPrompt {
     var sourceIds: [String]
     var omittedHistoryMessages: Int
     var estimatedInputTokens: Int
-    var matchedCharacterIDs: Set<String> = []
-    var matchedEventIDs: Set<String> = []
-    var matchedWorldbookIDs: Set<String> = []
     var tools: [LLMToolDefinition] = []
     var updatedReFoldBoundary: ReFoldBoundary? = nil
     /// 与 `ReFoldManager` 折叠序号严格对齐的完整历史快照，供流式 `restore_turn` 工具无失真回查。
@@ -200,9 +196,6 @@ enum WriterPromptBuilder {
             sourceIds: sourceIDs,
             omittedHistoryMessages: orchestrated.foldedTurnCount,
             estimatedInputTokens: TokenEstimator.estimate(messages: finalMessages),
-            matchedCharacterIDs: orchestrated.onStageEntityIDs,
-            matchedEventIDs: [],
-            matchedWorldbookIDs: [],
             tools: orchestrated.tools,
             updatedReFoldBoundary: orchestrated.updatedReFoldBoundary,
             toolHistory: orchestrated.tools.isEmpty ? [] : history

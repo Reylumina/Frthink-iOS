@@ -37,22 +37,6 @@ final class ProjectSession {
     var manuscriptCharacterCount: Int
 
     let store: FileStore
-    @ObservationIgnored var saveTask: Task<Void, Never>?
-    @ObservationIgnored var sourceSaveTask: Task<Void, Never>?
-    @ObservationIgnored var isSourceDirty = false
-    @ObservationIgnored var sourceSaveInFlight = false
-    @ObservationIgnored var sourceSaveQueued = false
-    @ObservationIgnored var sourceSaveWaiters: [CheckedContinuation<Void, Never>] = []
-
-    var hasPendingSourceSave: Bool {
-        isSourceDirty || sourceSaveTask != nil || sourceSaveInFlight
-    }
-    @ObservationIgnored var narrativeSaveTask: Task<Void, Never>?
-    @ObservationIgnored var narrativeSaveInFlight = false
-    @ObservationIgnored var narrativeSaveQueued = false
-    @ObservationIgnored var narrativeSaveWaiters: [CheckedContinuation<Void, Never>] = []
-    @ObservationIgnored var lastSavedNarrativeState: NarrativeState?
-    @ObservationIgnored var incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
     /// 同一时间只允许一次编码/写盘，避免多个编码任务并发抢占 CPU 与内存峰值导致输入或滚动卡顿。
     enum SaveKind: Equatable {
         /// 只写正文页和 body.meta，payload.json 不动。
@@ -63,28 +47,28 @@ final class ProjectSession {
         case all
     }
 
-    @ObservationIgnored var saveInFlight = false
+    @ObservationIgnored var isSourceDirty = false
+    /// 防抖窗口：正文边打边存，2 秒足够合并连续输入。
+    @ObservationIgnored let payloadSaveChannel = DebouncedSaveChannel<SaveKind>(debounceInterval: .seconds(2))
+    @ObservationIgnored let sourceSaveChannel = DebouncedSaveChannel<Void>(debounceInterval: .milliseconds(400))
+    @ObservationIgnored let narrativeSaveChannel = DebouncedSaveChannel<Void>(debounceInterval: .milliseconds(600))
+
+    var hasPendingSourceSave: Bool {
+        isSourceDirty || sourceSaveChannel.hasPendingTask || sourceSaveChannel.isInFlight
+    }
+    @ObservationIgnored var lastSavedNarrativeState: NarrativeState?
+    @ObservationIgnored var incrementalBM25 = ManuscriptIndex.IncrementalBM25Index()
     /// 外部要整体替换磁盘内容（导入覆盖）期间暂停一切保存。
     ///
     /// 仅在 `quiesceSaves()` 中标记：当内存旧数据与磁盘新数据并存时，
     /// 避免防抖保存将磁盘上的导入结果误覆盖。
     @ObservationIgnored var savesQuiesced = false
-    /// 等当前写盘结束的调用方（导入覆盖前必须等它落完）。
-    @ObservationIgnored var saveCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     /// 下一次落盘的范围；打字默认只写正文。
     @ObservationIgnored var nextSaveKind: SaveKind = .all
-    /// 当前写盘结束后要补写的内容；没有就是 nil。
-    @ObservationIgnored var queuedSaveKind: SaveKind?
     /// 章节扫描的防抖任务。
     @ObservationIgnored var chapterScanTask: Task<Void, Never>?
     /// 章节扫描的代号。后发起的扫描结果才允许写回，避免慢任务覆盖新书。
     @ObservationIgnored var chapterScanGeneration = 0
-    /// 叙事状态保存代号：`saveNarrativeStateNow` 或 `replaceLoadedState` 递增后，旧后台保存不得回写状态。
-    @ObservationIgnored var narrativeSaveGeneration = 0
-    /// 保存代号：replaceLoadedState 递增后，旧后台保存任务不得回写当前会话状态。
-    @ObservationIgnored var saveGeneration = 0
-    /// 防抖窗口。正文是边打边存的，2 秒足够合并连续输入，也给背景编码留出空档。
-    private let debounceInterval: Duration = .seconds(2)
     /// 正文密文是否已解密进内存。打开书时只读 body.meta，编辑/阅读/请求时才置 true。
     @ObservationIgnored var bodyLoaded: Bool
     /// 正文有未落盘的改动。
@@ -273,7 +257,7 @@ final class ProjectSession {
         !bodyLoaded
             && editorWindow == nil
             && !bodyDirty
-            && !saveInFlight
+            && !payloadSaveChannel.isInFlight
             && bodyPageCount > 0
             && !(bodyBlocks?.isEmpty ?? true)
     }
@@ -565,12 +549,8 @@ final class ProjectSession {
     private func scheduleSaveTask() {
         guard !savesQuiesced else { return }
         isDirty = true
-        saveTask?.cancel()
-        saveTask = Task { [weak self] in
-            guard let self else { return }
-            try? await Task.sleep(for: self.debounceInterval)
-            guard !Task.isCancelled else { return }
-            self.flushSave()
+        payloadSaveChannel.schedule { [weak self] in
+            self?.flushSave()
         }
     }
 
@@ -590,15 +570,15 @@ final class ProjectSession {
         flushSave()
         // 写盘期间可能又排了下一轮（编辑仍在继续）：最多再等两轮。
         for _ in 0..<3 {
-            await waitForSaveCompletion()
-            if !saveInFlight { break }
+            await payloadSaveChannel.waitForCompletion()
+            if !payloadSaveChannel.isInFlight { break }
         }
-        if isSourceDirty || sourceSaveTask != nil {
+        if isSourceDirty || sourceSaveChannel.hasPendingTask {
             saveSourceAsync()
         }
         for _ in 0..<3 {
-            await waitForSourceSaveCompletion()
-            if !sourceSaveInFlight { break }
+            await sourceSaveChannel.waitForCompletion()
+            if !sourceSaveChannel.isInFlight { break }
         }
         await saveNarrativeStateAndWait()
     }
@@ -609,19 +589,17 @@ final class ProjectSession {
     /// `replaceLoadedState(...)` 之前，任何编辑都只留在内存，不落盘。
     /// 挂起的编辑会先落一次盘：导入失败时用户刚打的字不能丢。
     func quiesceSaves() async {
-        saveTask?.cancel()
-        saveTask = nil
-        sourceSaveTask?.cancel()
-        sourceSaveTask = nil
-        narrativeSaveTask?.cancel()
-        narrativeSaveTask = nil
-        queuedSaveKind = nil
-        narrativeSaveQueued = false
+        payloadSaveChannel.cancelDebounce()
+        sourceSaveChannel.cancelDebounce()
+        narrativeSaveChannel.cancelDebounce()
+        payloadSaveChannel.clearQueued()
+        sourceSaveChannel.clearQueued()
+        narrativeSaveChannel.clearQueued()
         savesQuiesced = true
-        while saveInFlight || sourceSaveInFlight || narrativeSaveInFlight {
-            await waitForSaveCompletion()
-            await waitForSourceSaveCompletion()
-            await waitForNarrativeSaveCompletion()
+        while payloadSaveChannel.isInFlight || sourceSaveChannel.isInFlight || narrativeSaveChannel.isInFlight {
+            await payloadSaveChannel.waitForCompletion()
+            await sourceSaveChannel.waitForCompletion()
+            await narrativeSaveChannel.waitForCompletion()
         }
         if !isReadOnly, isDirty {
             nextSaveKind = .all
@@ -633,49 +611,22 @@ final class ProjectSession {
         if !isReadOnly, !isNarrativeCorrupted, hasUnsavedNarrativeState {
             flushNarrativeStateSave(bypassQuiesce: true)
         }
-        while saveInFlight || sourceSaveInFlight || narrativeSaveInFlight {
-            await waitForSaveCompletion()
-            await waitForSourceSaveCompletion()
-            await waitForNarrativeSaveCompletion()
+        while payloadSaveChannel.isInFlight || sourceSaveChannel.isInFlight || narrativeSaveChannel.isInFlight {
+            await payloadSaveChannel.waitForCompletion()
+            await sourceSaveChannel.waitForCompletion()
+            await narrativeSaveChannel.waitForCompletion()
         }
-        queuedSaveKind = nil
-        narrativeSaveQueued = false
+        payloadSaveChannel.clearQueued()
+        sourceSaveChannel.clearQueued()
+        narrativeSaveChannel.clearQueued()
         nextSaveKind = .bodyOnly
         isDirty = false
         isSourceDirty = false
     }
 
-    private func waitForSourceSaveCompletion() async {
-        guard sourceSaveInFlight else { return }
-        await withCheckedContinuation { continuation in
-            sourceSaveWaiters.append(continuation)
-        }
-    }
-
-    func resumeSourceSaveWaiters() {
-        guard !sourceSaveWaiters.isEmpty else { return }
-        let waiters = sourceSaveWaiters
-        sourceSaveWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
-    }
-
-    private func waitForSaveCompletion() async {
-        guard saveInFlight else { return }
-        await withCheckedContinuation { continuation in
-            saveCompletionWaiters.append(continuation)
-        }
-    }
-
     /// 这本书没有被导入覆盖（或写盘失败回滚）时恢复保存。
     func resumeSaving() {
         savesQuiesced = false
-    }
-
-    func resumeSaveWaiters() {
-        guard !saveCompletionWaiters.isEmpty else { return }
-        let waiters = saveCompletionWaiters
-        saveCompletionWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
     }
 
     /// 两类范围合并：相同就保持，不同就升级成全量。
@@ -703,19 +654,18 @@ final class ProjectSession {
 
     private func flushSave(bypassQuiesce: Bool = false) {
         guard !isReadOnly, (!savesQuiesced || bypassQuiesce) else { return }
-        saveTask?.cancel()
-        saveTask = nil
+        payloadSaveChannel.cancelDebounce()
 
         let kind = nextSaveKind
         nextSaveKind = .bodyOnly
 
         // 上一次编码还没结束时不要并排再起一个，只记一个“待保存”。
         // 完成后用最新 payload 再写一次，保证最后一次修改一定落盘。
-        guard !saveInFlight else {
-            queuedSaveKind = Self.merge(queuedSaveKind, kind)
+        guard !payloadSaveChannel.isInFlight else {
+            payloadSaveChannel.enqueue(kind, merge: Self.merge)
             return
         }
-        saveInFlight = true
+        let generation = payloadSaveChannel.beginInFlight()
 
         // 正文没加载过、也没改过，就不要拿空串覆盖正文页。
         // payload-only 检查点不碰正文页，也不去动 bodyDirty 标记。
@@ -724,7 +674,6 @@ final class ProjectSession {
             ? nil
             : ((bodyLoaded || bodyDirty) ? payload.manuscript : nil)
         let hadBodyDirty = bodyDirty
-        let generation = saveGeneration
         if kind != .payloadOnly {
             bodyDirty = false
         }
@@ -852,7 +801,7 @@ final class ProjectSession {
         hadBodyDirty: Bool,
         generation: Int
     ) {
-        guard saveGeneration == generation else { return }
+        guard payloadSaveChannel.generation == generation else { return }
         if let chars = writeResult.computedBodyChars, let utf16 = writeResult.computedBodyUTF16 {
             project.bodyCharacterCount = chars
             project.bodyUTF16Length = utf16
@@ -865,23 +814,20 @@ final class ProjectSession {
             bodyPageStartOffsets = savedMeta.pageStartOffsets ?? []
             manuscriptCharacterCount = savedMeta.characterCount
         }
-        saveInFlight = false
-        resumeSaveWaiters()
+        payloadSaveChannel.endInFlight()
         if let firstError = writeResult.firstError {
             // 保持 dirty，但不再自动重试：磁盘满时每 2 秒重试只会更糟。
             if hadBodyDirty { bodyDirty = true }
             isDirty = true
-            queuedSaveKind = nil
+            payloadSaveChannel.clearQueued()
             onSaveError?("保存失败：\(firstError.localizedDescription)")
             return
         }
         if savesQuiesced {
             // 静默期若有排队改动，保留 isDirty 交由 quiesceSaves 补写，避免丢弃写盘期间的新编辑。
-            let hadQueued = queuedSaveKind != nil
-            queuedSaveKind = nil
+            let hadQueued = payloadSaveChannel.takeQueued() != nil
             isDirty = hadQueued
-        } else if let queued = queuedSaveKind {
-            queuedSaveKind = nil
+        } else if let queued = payloadSaveChannel.takeQueued() {
             nextSaveKind = Self.merge(nextSaveKind, queued)
             // 快照之后 payload 又变了：用最新内容再写一次。
             flushSave()
@@ -893,27 +839,23 @@ final class ProjectSession {
     func scheduleSourceSave() {
         guard !isReadOnly, !savesQuiesced else { return }
         isSourceDirty = true
-        sourceSaveTask?.cancel()
-        sourceSaveTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled, let self else { return }
-            self.saveSourceAsync()
+        sourceSaveChannel.schedule { [weak self] in
+            self?.saveSourceAsync()
         }
     }
 
     func saveSourceAsync(bypassQuiesce: Bool = false) {
         guard !isReadOnly, (!savesQuiesced || bypassQuiesce) else { return }
-        sourceSaveTask?.cancel()
-        sourceSaveTask = nil
-        guard !sourceSaveInFlight else {
-            sourceSaveQueued = true
+        sourceSaveChannel.cancelDebounce()
+        guard !sourceSaveChannel.isInFlight else {
+            sourceSaveChannel.enqueue()
             return
         }
         isSourceDirty = false
         let snapshot = sourceText
         let projectID = project.id
         let store = self.store
-        sourceSaveInFlight = true
+        let generation = sourceSaveChannel.beginInFlight()
         Task { [weak self] in
             var failed = false
             do {
@@ -924,24 +866,22 @@ final class ProjectSession {
                 failed = true
                 self?.onSaveError?("原文保存失败：\(error.localizedDescription)")
             }
-            guard let self else { return }
-            self.sourceSaveInFlight = false
+            guard let self, self.sourceSaveChannel.generation == generation else { return }
+            self.sourceSaveChannel.endInFlight()
             if failed {
                 self.isSourceDirty = true
+                self.sourceSaveChannel.clearQueued()
+                return
             }
-            if !self.savesQuiesced, self.sourceSaveQueued {
-                self.sourceSaveQueued = false
+            if !self.savesQuiesced, self.sourceSaveChannel.takeFlag() {
                 self.saveSourceAsync()
-            } else {
-                self.resumeSourceSaveWaiters()
             }
         }
     }
 
     func saveSource() {
         guard !isReadOnly else { return }
-        sourceSaveTask?.cancel()
-        sourceSaveTask = nil
+        sourceSaveChannel.cancelDebounce()
         do {
             try store.saveSource(sourceText, projectID: project.id)
             isSourceDirty = false

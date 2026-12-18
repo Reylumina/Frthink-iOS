@@ -9,11 +9,7 @@ struct TramaApp: App {
         #else
         let mockStream = false
         #endif
-        let appStore = AppStore(installMockProvider: mockStream)
-        appStore.onCancelProjectSync = { projectID in
-            CommitCoordinator.cancelPendingSync(projectID: projectID)
-        }
-        return appStore
+        return AppStore(installMockProvider: mockStream)
     }()
 
     var body: some Scene {

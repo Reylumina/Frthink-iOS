@@ -151,8 +151,10 @@ struct ProjectPayload: Codable {
     var chapters: [Chapter]
     /// 码字机对话。
     var messages: [ChatMessage]
-    /// 世界书（人物卡、事件卡、仿写模板、长期规则）。
-    var world: WorldBook
+    /// 长期规则归纳状态（自动/手动摘要历史与已处理消息键）。
+    var ruleSummary: RuleSummaryState
+    /// 项目级语料样本。
+    var corpus: [CorpusEntry]
     /// 当前选中的正文锚点：续写从这里之后开始。nil 表示从正文末尾续写。
     var continuationAnchor: Int?
     /// 续写时发送**整篇正文**还是只发末尾一段。原版 `bodyPromptSendWhole`。
@@ -191,11 +193,12 @@ struct ProjectPayload: Codable {
     var sceneBoundaryOffset: Int?
 
     init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         manuscript: String = "",
         chapters: [Chapter] = [],
         messages: [ChatMessage] = [],
-        world: WorldBook = WorldBook(),
+        ruleSummary: RuleSummaryState = RuleSummaryState(),
+        corpus: [CorpusEntry] = [],
         continuationAnchor: Int? = nil,
         assistantSupplement: String = "",
         sceneBoundaryOffset: Int? = nil,
@@ -216,7 +219,8 @@ struct ProjectPayload: Codable {
         self.manuscript = manuscript
         self.chapters = chapters
         self.messages = messages
-        self.world = world
+        self.ruleSummary = ruleSummary
+        self.corpus = corpus
         self.continuationAnchor = continuationAnchor
         self.assistantSupplement = assistantSupplement
         self.sceneBoundaryOffset = sceneBoundaryOffset
@@ -237,11 +241,12 @@ struct ProjectPayload: Codable {
     /// 兼容早期存档：可选字段缺失时按默认值回填，避免整本书解码失败。
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
+        schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 2
         manuscript = (try? c.decode(String.self, forKey: .manuscript)) ?? ""
         chapters = (try? c.decode([Chapter].self, forKey: .chapters)) ?? []
         messages = (try? c.decode([ChatMessage].self, forKey: .messages)) ?? []
-        world = (try? c.decode(WorldBook.self, forKey: .world)) ?? WorldBook()
+        ruleSummary = (try? c.decode(RuleSummaryState.self, forKey: .ruleSummary)) ?? RuleSummaryState()
+        corpus = (try? c.decode([CorpusEntry].self, forKey: .corpus)) ?? []
         continuationAnchor = try? c.decodeIfPresent(Int.self, forKey: .continuationAnchor)
         assistantSupplement = (try? c.decode(String.self, forKey: .assistantSupplement)) ?? ""
         sceneBoundaryOffset = try? c.decodeIfPresent(Int.self, forKey: .sceneBoundaryOffset)

@@ -351,61 +351,39 @@ extension SelfCheck {
             return "四类档案分化 + 常驻世界观 + 触发词带入 + 世界更新模型设置 ok"
         }
 
-        // 验证关键事件层、旧档全字段导入、场景门控伏笔、多目标关系与泛化认知冲突核查。
+        // 验证关键事件层、场景门控伏笔、多目标关系与泛化认知冲突核查。
         check("narrative.episodicEventsForeshadowingAndAntiDrift") {
             let t0 = Date(timeIntervalSince1970: 1_796_500_000)
 
-            var world = WorldBook()
-            world.characters = [
-                CharacterCard(
-                    id: "c_lin",
-                    name: "林昭",
-                    identity: "旧书店店主",
-                    relationshipAttitudes: "沈清秋：表面恭敬，实则防备\n赵二: 暗中互通消息",
-                    customEntries: [
-                        CharacterCard.CustomEntry(id: "ce1", title: "随身武器", body: "断水匕首")
-                    ],
-                    memories: [
-                        CharacterMemory(
-                            id: "m1",
-                            content: "十年前码头失火",
-                            evidence: "左手掌心留有旧疤",
-                            createdAt: 1_700_000_000_000
-                        )
-                    ]
-                ),
-                CharacterCard(id: "c_shen", name: "沈清秋", identity: "南城掌柜"),
-                CharacterCard(id: "c_zhao", name: "赵二", identity: "漕帮暗桩"),
-            ]
-            world.events = [
-                EventCard(
-                    id: "ev_dock",
-                    title: "雾港码头密会",
-                    scene: "雾港老码头",
-                    characters: ["林昭", "沈清秋"],
-                    cause: "匿名信约见",
-                    development: "双方交换半枚玄铁令",
-                    consequence: "",
-                    updatedAt: t0
-                )
-            ]
-            let imported = LegacyArchiveImporter.importFromPayload(
-                ProjectPayload(manuscript: "第一章\n林昭站在雾港老码头。", world: world),
-                projectID: "episodic_import",
-                projectTitle: "雾港夜行",
-                now: t0
+            let rootID = "root"
+            let initDelta = PlotNodeDelta(
+                entityPageUpserts: [
+                    EntityPage(id: "c_lin", kind: .character, name: "林昭", identity: "旧书店店主"),
+                    EntityPage(id: "c_shen", kind: .character, name: "沈清秋", identity: "南城掌柜"),
+                    EntityPage(id: "c_zhao", kind: .character, name: "赵二", identity: "漕帮暗桩"),
+                ],
+                factEvents: [
+                    WorldFactEvent(entityID: "c_lin", attribute: "relation:沈清秋", value: "表面恭敬，实则防备", nodeID: rootID, createdAt: t0),
+                    WorldFactEvent(entityID: "c_lin", attribute: "relation:赵二", value: "暗中互通消息", nodeID: rootID, createdAt: t0),
+                ],
+                episodicEvents: [
+                    EpisodicEvent(
+                        id: "ev_dock",
+                        title: "雾港码头密会",
+                        scene: "雾港老码头",
+                        participantEntityIDs: ["c_lin", "c_shen"],
+                        cause: "匿名信约见",
+                        development: "双方交换半枚玄铁令",
+                        status: .ongoing,
+                        nodeID: rootID,
+                        updatedAt: t0
+                    )
+                ]
             )
-            let importedState = try imported.workspace.materializedState()
-            let importedFacts = importedState.facts(for: "c_lin")
-            try expect(
-                importedState.episodicEvents["legacy_evt_ev_dock"]?.status == .ongoing
-                    && importedState.episodicEvents["legacy_evt_ev_dock"]?.participantEntityIDs == ["c_lin", "c_shen"]
-                    && importedFacts.contains(where: { $0.attribute == "relation:沈清秋" })
-                    && importedFacts.contains(where: { $0.attribute == "relation:赵二" })
-                    && importedFacts.contains(where: { $0.attribute == "custom:随身武器" && $0.value == "断水匕首" })
-                    && importedFacts.contains(where: { $0.attribute == "memory:1" && $0.value.contains("十年前码头失火") }),
-                "旧档导入应完整迁移 EventCard、customEntries、memories 与多目标关系槽位"
+            let initialWorkspace = NarrativeState(
+                storyGraph: StoryGraph.makeInitial(rootID: rootID, initialDelta: initDelta, now: t0)
             )
+            let importedState = try initialWorkspace.materializedState()
 
             let excerpt = "沈清秋在松鹤楼低声拆穿了假信，林昭这才明白旧案另有主谋。"
             let deltaJSON = """
@@ -721,9 +699,6 @@ extension SelfCheck {
             defer { try? FileManager.default.removeItem(at: root) }
             let files = FileStore(root: root)
 
-            var world = WorldBook()
-            world.styleTemplate = "白描短句"
-            world.characters = [CharacterCard(id: "c_ghost", name: "旧人物", identity: "旧档残余")]
             let payload = ProjectPayload(
                 manuscript: "雾港夜雨中，林昭收起了铜钥匙。\n\n远处传来沈清秋的脚步声。",
                 messages: [
@@ -733,8 +708,7 @@ extension SelfCheck {
                     ChatMessage(id: "m3", role: .assistant, content: "短回复", createdAt: t0),
                     ChatMessage(id: "m4", role: .user, content: "继续", createdAt: t0),
                     ChatMessage(id: "m5", role: .assistant, content: "收到", createdAt: t0),
-                ],
-                world: world
+                ]
             )
             let session = ProjectSession(
                 project: Project(id: "conflict-book", title: "冲突修复验证"),
@@ -771,7 +745,7 @@ extension SelfCheck {
             )
             session.noteNarrativeStateUpdated(ws)
 
-            session.payload.world.styleTemplate = ""
+            session.updateStyleTemplate("")
             session.syncCorpusLibrariesIntoNarrativeState([])
             let afterDefaultSync = session.ensureNarrativeState()
             try expect(

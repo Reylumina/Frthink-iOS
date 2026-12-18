@@ -46,6 +46,23 @@ enum Theme {
     static let bubbleFill = Color(uiColor: .systemGray5)
     static let bubbleForeground = Color(uiColor: .label)
 
+    // MARK: - 图表数据色（经 OKLab / CVD 校验，DESIGN §1.3）
+
+    enum Chart {
+        /// 常规输入（钴蓝）。
+        static let prompt = dynamic(light: 0x2A78D6, dark: 0x3987E5)
+        /// 缓存命中（青碧）。
+        static let cached = dynamic(light: 0x138F63, dark: 0x199E70)
+        /// 模型输出（赤陶）。
+        static let completion = dynamic(light: 0xD45B2A, dark: 0xD95926)
+
+        private static func dynamic(light: UInt32, dark: UInt32) -> Color {
+            Color(uiColor: UIColor { traits in
+                UIColor(identityHex: traits.userInterfaceStyle == .dark ? dark : light)
+            })
+        }
+    }
+
     // MARK: - 内容身份色
 
     /// 内容身份色：书封和一级分类图标共用的一套纸色。

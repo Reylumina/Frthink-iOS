@@ -224,7 +224,7 @@ enum NarrativeViewSupport {
         session: ProjectSession,
         store: AppStore
     ) -> Int {
-        let raw = session.payload.world.longTermRules.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = session.payload.ruleSummary.rulesText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, raw != "暂无长期规则。" else { return 0 }
 
         let workspace = session.ensureNarrativeState(

@@ -46,7 +46,7 @@ enum ArchiveImportStage: Equatable {
         case .downloading:
             return "文件在 iCloud 中，正在下载…"
         case .decoding:
-            return "解压并校验存档结构…"
+            return "校验并解析存档结构…"
         case .restoring(let index, let total, let title):
             let safeTitle = title.isEmpty ? Project.untitledTitle : title
             return "第 \(index + 1)/\(total) 本：\(safeTitle)"
