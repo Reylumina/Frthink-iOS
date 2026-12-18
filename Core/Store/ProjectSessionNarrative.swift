@@ -391,8 +391,8 @@ extension ProjectSession {
     ) -> NarrativeState {
         let exemplars = collectStyleExemplars(settingsCorpusLibraries: settingsCorpusLibraries)
         let style = StyleDistillation(
-            exemplars: exemplars,
-            centroidExemplar: exemplars.first
+            centroidExemplar: exemplars.first,
+            exemplars: exemplars
         )
         var workspace = NarrativeState(
             storyGraph: StoryGraph.makeInitial(now: now),
