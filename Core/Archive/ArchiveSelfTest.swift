@@ -3,6 +3,15 @@ import Foundation
 
 /// Trama 原生 v2 存档编解码的最小冒烟自检。
 enum ArchiveSelfTest {
+    static func run() -> String {
+        do {
+            try runAll()
+            return "Trama v2 存档编解码自检通过"
+        } catch {
+            return "自检失败：\(error.localizedDescription)"
+        }
+    }
+
     static func runAll() throws {
         let project = Project(id: "self-test-book", title: "测试书稿")
         let payload = ProjectPayload(
