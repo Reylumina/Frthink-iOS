@@ -385,7 +385,7 @@ extension SelfCheck {
             let sampleTool = LLMToolDefinition(
                 name: NarrativeReadTools.grepManuscriptName,
                 description: "测试工具",
-                parametersSchema: #"{"type":"object","properties":{}}"#
+                parametersJSON: #"{"type":"object","properties":{}}"#
             )
             var req = LLMRequest(
                 model: "deepseek-chat",

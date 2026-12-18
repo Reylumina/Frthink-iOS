@@ -419,7 +419,7 @@ extension SelfCheck {
             )
 
             // 验证事件与多目标关系在一跳召回、工具读取和分支切换中的隔离表现，以及伏笔场景相关性门控。
-            var ws = imported.workspace
+            var ws = initialWorkspace
             ws.applyLedgerDelta(
                 PlotNodeDelta(
                     factEvents: [
